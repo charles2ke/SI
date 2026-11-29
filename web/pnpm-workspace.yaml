@@ -2,7 +2,8 @@ allowBuilds:
   sharp: false
   unrs-resolver: false
 
-# eslint-config-next 16.4 shims these plugins for ESLint 10; drop once they declare support.
+# These plugins don't declare ESLint 10 support yet. eslint-config-next 16.4 shims import and
+# react for it and passes jsx-a11y through unshimmed. Drop once they declare support.
 peerDependencyRules:
   allowedVersions:
     eslint-plugin-import>eslint: "10"
