@@ -73,6 +73,20 @@ def test_routing(monkeypatch):
     assert len(gateway.list_models()) == 5
 
 
+def test_cache_eligibility_uses_supported_sampling(monkeypatch):
+    gateway = Gateway()
+    assert gateway.can_cache("mock")
+    assert gateway.can_cache("openai:gpt-6-luna")
+    assert gateway.can_cache("anthropic:claude-sonnet-4-20250514")
+    assert not gateway.can_cache("anthropic:claude-sonnet-5-5")
+    assert gateway.can_cache("gemini:gemini-2.5-flash")
+    assert not gateway.can_cache("gemini:gemini-3.5-flash-lite")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    assert not gateway.can_cache("auto")
+
+
 @pytest.mark.parametrize(("provider", "env", "policy"), [
     ("openai", "OPENAI_MODEL", "fastest"),
     ("anthropic", "ANTHROPIC_MODEL", "best"),

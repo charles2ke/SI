@@ -219,9 +219,12 @@ async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
     reservation = await reserve(redis, key.project_id, estimate, estimate * 0.0001)
     cache_key = "si:cache:v1:" + key.project_id + ":" + hashlib.sha256(
         json.dumps(body.model_dump(mode="json"), sort_keys=True).encode()).hexdigest()
+    gateway = Gateway()
+    cache_eligible = False
     cached = None
     try:
-        if body.temperature == 0 and not streaming:
+        cache_eligible = body.temperature == 0 and not streaming and gateway.can_cache(body.model)
+        if cache_eligible:
             cached = await redis.get(cache_key)
         if cached:
             result_data = json.loads(cached)
@@ -234,7 +237,7 @@ async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
             session.commit()
             return result_data
         started = time.perf_counter()
-        result = await Gateway().chat(body)
+        result = await gateway.chat(body)
         result.content = guard.post(result.content or "")
     except GuardrailError as exc:
         await reservation.reconcile(
@@ -271,7 +274,7 @@ async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
                 "usage": {"prompt_tokens": result.input_tokens,
                           "completion_tokens": result.output_tokens,
                           "total_tokens": result.input_tokens + result.output_tokens}}
-    if body.temperature == 0 and not streaming:
+    if cache_eligible and gateway.supports_temperature(result.model):
         try:
             await redis.set(cache_key, json.dumps(response), ex=settings.cache_ttl)
         except RedisError as exc:

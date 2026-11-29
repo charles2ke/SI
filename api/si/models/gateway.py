@@ -233,6 +233,15 @@ class Gateway:
         ] if automatic else []
         return list(dict.fromkeys([primary, *self.fallback_models, *alternatives]))
 
+    def can_cache(self, model: str) -> bool:
+        return all(self.supports_temperature(candidate) for candidate in self._candidates(model))
+
+    @staticmethod
+    def supports_temperature(model: str) -> bool:
+        provider, name = Gateway._resolve(model)
+        legacy = _LEGACY_SAMPLING.get(provider)
+        return legacy is None or bool(legacy.match(name))
+
     async def chat(self, request: ChatRequest) -> ChatResponse:
         self._check_request_schemas(request)
         for model in self._candidates(request.model):
