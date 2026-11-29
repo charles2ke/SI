@@ -166,7 +166,7 @@ Provider credentials stay on the backend; the console uses only the project API 
 ## Development and CI
 
 Toolchain: [uv](https://docs.astral.sh/uv/), Python 3.12+ (CI tests 3.12 and 3.15;
-Docker images use 3.15), Node.js 20.19+ (CI and images use 26), and pnpm 12.
+Docker images use 3.15), Node.js 20.19+, 22.13+, or 24+ (CI and images use 26), and pnpm 12.
 `web/package.json` pins pnpm through `packageManager`; recent pnpm releases switch to it.
 
 ```sh
