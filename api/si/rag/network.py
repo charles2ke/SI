@@ -9,7 +9,7 @@ import socket
 from collections.abc import Collection
 from urllib.parse import urljoin, urlsplit
 
-import httpx
+import httpx2
 
 
 class UnsafeURLError(ValueError):
@@ -42,7 +42,7 @@ async def safe_fetch(
     proxies are intentionally ignored, otherwise they could bypass IP pinning.
     """
     async with asyncio.timeout(timeout):
-        async with httpx.AsyncClient(
+        async with httpx2.AsyncClient(
             trust_env=False, follow_redirects=False, timeout=timeout
         ) as client:
             for redirect in range(max_redirects + 1):
@@ -74,9 +74,9 @@ async def safe_fetch(
                     for ip in ips
                 ):
                     raise UnsafeURLError("Non-public network destinations are forbidden")
-                pinned = httpx.URL(url).copy_with(host=sorted(ips)[0])
+                pinned = httpx2.URL(url).copy_with(host=min(ips))
                 request_headers = dict(headers or {})
-                request_headers["Host"] = httpx.URL(url).netloc.decode("ascii")
+                request_headers["Host"] = httpx2.URL(url).netloc.decode("ascii")
                 request = client.build_request(
                     method,
                     pinned,

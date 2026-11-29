@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-import httpx
+import httpx2
 from sqlalchemy import create_engine, func, inspect, select, text
 
 from si.db import Agent, Audit, Chunk, EvalRun, Run, Span
@@ -156,11 +156,11 @@ def test_ingest_url_maps_fetch_failures(client, monkeypatch):
     assert blocked.status_code == 422 and blocked.json()["detail"] == "Host is not allowlisted"
     assert client.post(path, json={"url": "file:///etc/passwd"}).status_code == 422
 
-    request = httpx.Request("GET", "https://example.com/")
+    request = httpx2.Request("GET", "https://example.com/")
     for error, status, detail in [
-        (httpx.HTTPStatusError("missing", request=request, response=httpx.Response(404, request=request)),
+        (httpx2.HTTPStatusError("missing", request=request, response=httpx2.Response(404, request=request)),
          502, "URL returned HTTP 404"),
-        (httpx.ConnectError("refused", request=request), 502, "URL could not be fetched"),
+        (httpx2.ConnectError("refused", request=request), 502, "URL could not be fetched"),
         (TimeoutError(), 502, "URL could not be fetched"),
     ]:
         async def failing_fetch(url, *, allowed_hosts, max_bytes, error=error):
@@ -196,8 +196,9 @@ def test_evals_record_config_and_list_newest_first(client, database):
 
 
 def test_eval_metadata_migration_round_trip(tmp_path, monkeypatch):
-    from alembic import command
     from alembic.config import Config
+
+    from alembic import command
 
     engine = create_engine(f"sqlite:///{tmp_path / 'migrate.db'}")
     monkeypatch.setattr("si.db.engine", engine)

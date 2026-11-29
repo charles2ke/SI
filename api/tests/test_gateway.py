@@ -1,7 +1,7 @@
 import json
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
 from si.models import ChatRequest, Gateway, GatewayError, Message, ToolCall, ToolSpec
@@ -90,12 +90,18 @@ async def test_provider_catalog_defaults_are_environment_configurable(monkeypatc
         payload = json.loads(req.content)
         if provider == "gemini":
             assert "account-supported-model:generateContent" in str(req.url)
-            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
+            assert "temperature" not in payload["generationConfig"]
+            return httpx2.Response(200, json={"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
         assert payload["model"] == "account-supported-model"
         if provider == "anthropic":
-            return httpx.Response(200, json={"content": [{"type": "text", "text": "ok"}]})
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
-    gateway = Gateway(transport=httpx.MockTransport(handle))
+            assert "temperature" not in payload and "thinking" not in payload
+            return httpx2.Response(200, json={"content": [{"type": "text", "text": "ok"}]})
+        limit = "max_completion_tokens" if provider == "openai" else "max_tokens"
+        assert {"max_tokens", "max_completion_tokens"} & set(payload) == {limit}
+        assert payload[limit] == 512 and payload["temperature"] == 0
+        assert "reasoning_effort" not in payload
+        return httpx2.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+    gateway = Gateway(transport=httpx2.MockTransport(handle))
     expected = f"{provider}:account-supported-model"
     assert gateway.route(policy) == expected
     assert expected in {item["id"] for item in gateway.list_models()}
@@ -115,24 +121,26 @@ async def test_openai_payload_usage_and_function_result(monkeypatch):
         assert data["messages"][-2]["tool_calls"][0]["function"]["arguments"] == '{"expression": "2+3"}'
         assert data["tools"][0]["function"]["parameters"]["type"] == "object"
         assert data["response_format"]["json_schema"]["schema"] == {"type": "object"}
-        return httpx.Response(200, json={"choices": [{"message": {
+        assert data["reasoning_effort"] == "none" and data["temperature"] == 0
+        assert data["max_completion_tokens"] == 512 and "max_tokens" not in data
+        return httpx2.Response(200, json={"choices": [{"message": {
             "content": None, "tool_calls": [{
                 "id": "calc-2", "function": {"name": "calculator", "arguments": '{"expression":"3+4"}'},
             }],
         }}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
     req = request(
-        model="openai:gpt-4o-mini", response_schema={"type": "object"},
+        model="openai:gpt-6-luna", response_schema={"type": "object"},
         tools=[ToolSpec(name="calculator", description="math", parameters={"type": "object"})],
     )
     req.messages += [
         Message(role="assistant", content="", tool_calls=[ToolCall(id="calc-1", name="calculator", arguments={"expression": "2+3"})]),
         Message(role="tool", content="5", tool_call_id="calc-1"),
     ]
-    response = await Gateway(transport=httpx.MockTransport(handle)).chat(req)
+    response = await Gateway(transport=httpx2.MockTransport(handle)).chat(req)
     assert response.tool_calls[0].arguments == {"expression": "3+4"}
     assert response.content == ""
     assert response.input_tokens == 10 and response.output_tokens == 5
-    assert response.cost == pytest.approx(4.5 / 1_000_000)
+    assert response.cost == pytest.approx(3.5 / 1_000_000)
 
 
 @pytest.mark.asyncio
@@ -144,17 +152,19 @@ async def test_provider_function_normalization(monkeypatch, provider):
         if provider == "anthropic":
             assert data["messages"][-1]["content"][0]["type"] == "tool_result"
             assert data["tools"][0]["input_schema"] == {"type": "object"}
-            return httpx.Response(200, json={
+            return httpx2.Response(200, json={
                 "content": [{"type": "text", "text": "done"}, {
                     "type": "tool_use", "id": "a1", "name": "calculator", "input": {"expression": "1+1"},
                 }], "usage": {"input_tokens": 2, "output_tokens": 3},
             })
         assert data["contents"][-1]["parts"][0]["functionResponse"]["name"] == "calculator"
         assert data["generationConfig"]["responseMimeType"] == "application/json"
-        return httpx.Response(200, json={
+        assert data["generationConfig"]["responseJsonSchema"] == {"type": "object"}
+        assert data["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"] == {"type": "object"}
+        return httpx2.Response(200, json={
             "candidates": [{"content": {"parts": [{"text": "done"}, {
                 "functionCall": {"name": "calculator", "args": {"expression": "1+1"}},
-            }]}}], "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 3},
+            }]}}], "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1, "thoughtsTokenCount": 2},
         })
     req = request(model=f"{provider}:custom", response_schema={"type": "object"},
                   tools=[ToolSpec(name="calculator", description="math", parameters={"type": "object"})])
@@ -162,10 +172,76 @@ async def test_provider_function_normalization(monkeypatch, provider):
         Message(role="assistant", content="", tool_calls=[ToolCall(id="c1", name="calculator", arguments={})]),
         Message(role="tool", content="2", tool_call_id="c1"),
     ]
-    response = await Gateway(transport=httpx.MockTransport(handle)).chat(req)
+    response = await Gateway(transport=httpx2.MockTransport(handle)).chat(req)
     assert response.content == "done"
     assert response.tool_calls[0].name == "calculator"
     assert response.input_tokens == 2 and response.output_tokens == 3
+
+
+@pytest.mark.parametrize(("model", "sampled"), [
+    ("anthropic:claude-sonnet-5-5", False), ("anthropic:claude-opus-4-7", False),
+    ("anthropic:claude-sonnet-4-6", True), ("anthropic:claude-haiku-4-5-20251001", True),
+    ("anthropic:claude-sonnet-4-20250514", True), ("anthropic:claude-3-5-haiku-20241022", True),
+    ("gemini:gemini-3.5-flash-lite", False), ("gemini:gemini-2.5-flash", True),
+])
+def test_temperature_sent_only_to_models_that_honour_it(model, sampled):
+    provider, name = model.split(":")
+    payload = Gateway()._payload(request(temperature=0.2), provider, name)
+    assert ("temperature" in (payload["generationConfig"] if provider == "gemini" else payload)) is sampled
+
+
+@pytest.mark.asyncio
+async def test_anthropic_default_replays_thinking_blocks(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    thinking = [{"type": "thinking", "thinking": "", "signature": "sig"}, {"type": "redacted_thinking", "data": "x"}]
+    text = {"type": "text", "text": "checking"}
+    late = {"type": "thinking", "thinking": "", "signature": "late"}
+    tool_use = {"type": "tool_use", "id": "t1", "name": "calculator", "input": {"expression": "1+1"}}
+    payloads = []
+    def handle(req):
+        payloads.append(json.loads(req.content))
+        return httpx2.Response(200, json={"content": [*thinking, text, late, tool_use]})
+    gateway = Gateway(transport=httpx2.MockTransport(handle))
+    req = request(model="anthropic:claude-sonnet-5-5")
+    first = await gateway.chat(req)
+    # A block after text would get a different prefix in the rebuilt turn, so it is not kept.
+    assert first.thinking_blocks == thinking and first.content == "checking"
+    req.messages += [
+        Message(role="assistant", content=first.content, tool_calls=first.tool_calls,
+                thinking_blocks=[*first.thinking_blocks, {"type": "document"}]),
+        Message(role="tool", content="2", tool_call_id="t1"),
+    ]
+    await gateway.chat(req)
+    assert payloads[0]["thinking"] == {"type": "between_tools"} and "temperature" not in payloads[0]
+    assert payloads[1]["messages"][1] == {"role": "assistant", "content": [*thinking, text, tool_use]}
+
+
+@pytest.mark.asyncio
+async def test_gemini_thought_signatures_round_trip(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    payloads = []
+    def handle(req):
+        payloads.append(json.loads(req.content))
+        return httpx2.Response(200, json={"candidates": [{"content": {"parts": [
+            {"functionCall": {"name": "calculator", "args": {"expression": "1+1"}}, "thoughtSignature": "c2ln"},
+            {"functionCall": {"name": "calculator", "args": {"expression": "2+2"}}},
+        ]}}]})
+    gateway = Gateway(transport=httpx2.MockTransport(handle))
+    req = request(model="gemini:gemini-3.5-flash-lite")
+    req.messages += [
+        Message(role="assistant", content="", tool_calls=[ToolCall(id="other-1", name="calculator")]),
+        Message(role="tool", content="5", tool_call_id="other-1"),
+    ]
+    first = await gateway.chat(req)
+    assert [call.signature for call in first.tool_calls] == ["c2ln", None]
+    req.messages += [
+        Message(role="assistant", content="", tool_calls=first.tool_calls),
+        *[Message(role="tool", content="2", tool_call_id=call.id) for call in first.tool_calls],
+    ]
+    await gateway.chat(req)
+    assert payloads[0]["contents"][1]["parts"][0]["thoughtSignature"] == "skip_thought_signature_validator"
+    signed, parallel = payloads[1]["contents"][3]["parts"]
+    assert signed["thoughtSignature"] == "c2ln" and "thoughtSignature" not in parallel
 
 
 @pytest.mark.asyncio
@@ -174,12 +250,12 @@ async def test_retries_fallback_and_safe_errors(monkeypatch):
     attempts = []
     def handle(req):
         attempts.append(req)
-        return httpx.Response(503, text="private provider response")
-    gateway = Gateway(transport=httpx.MockTransport(handle), retries=1, backoff=0, fallback_models=["mock"])
+        return httpx2.Response(503, text="private provider response")
+    gateway = Gateway(transport=httpx2.MockTransport(handle), retries=1, backoff=0, fallback_models=["mock"])
     assert (await gateway.chat(request(model="openai:test"))).model == "mock"
     assert len(attempts) == 2
     with pytest.raises(GatewayError, match="All configured"):
-        await Gateway(transport=httpx.MockTransport(handle), retries=0).chat(request(model="openai:test"))
+        await Gateway(transport=httpx2.MockTransport(handle), retries=0).chat(request(model="openai:test"))
 
 
 @pytest.mark.asyncio
@@ -188,9 +264,9 @@ async def test_no_retry_on_auth_error(monkeypatch):
     attempts = []
     def handle(req):
         attempts.append(req)
-        return httpx.Response(401)
+        return httpx2.Response(401)
     with pytest.raises(GatewayError):
-        await Gateway(transport=httpx.MockTransport(handle), retries=3).chat(request(model="openai:test"))
+        await Gateway(transport=httpx2.MockTransport(handle), retries=3).chat(request(model="openai:test"))
     assert len(attempts) == 1
 
 
@@ -210,8 +286,8 @@ async def test_real_stream_payload_and_deltas(monkeypatch, provider):
         else:
             assert data["stream"] is True
             events = [{"choices": [{"delta": {"content": text}}]} for text in ("one", "two")]
-        return httpx.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n")
-    chunks = [chunk async for chunk in Gateway(transport=httpx.MockTransport(handle)).stream(request(model=f"{provider}:test"))]
+        return httpx2.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n")
+    chunks = [chunk async for chunk in Gateway(transport=httpx2.MockTransport(handle)).stream(request(model=f"{provider}:test"))]
     assert chunks == ["one", "two"]
 
 
@@ -222,11 +298,11 @@ async def test_compatible_embedding_dimensions_and_order(monkeypatch):
     def handle(req):
         assert str(req.url) == "https://local.example/v1/embeddings"
         assert json.loads(req.content)["dimensions"] == 64
-        return httpx.Response(200, json={"data": [
+        return httpx2.Response(200, json={"data": [
             {"index": 1, "embedding": [1.0] * 64}, {"index": 0, "embedding": [0.0] * 64},
         ]})
-    assert await Gateway(transport=httpx.MockTransport(handle)).embed(["a", "b"]) == [[0.0] * 64, [1.0] * 64]
-    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={
+    assert await Gateway(transport=httpx2.MockTransport(handle)).embed(["a", "b"]) == [[0.0] * 64, [1.0] * 64]
+    transport = httpx2.MockTransport(lambda req: httpx2.Response(200, json={
         "data": [{"index": 0, "embedding": [1.0] * 128}],
     }))
     with pytest.raises(GatewayError, match="64 finite"):
@@ -261,7 +337,7 @@ async def test_nested_remote_schema_refs_never_fetch(monkeypatch, keyword, locat
         "tools": [ToolSpec(name="tool", description="test", parameters=schema)],
     }
     req = request(model="openai:test", **options)
-    gateway = Gateway(transport=httpx.MockTransport(unexpected_network))
+    gateway = Gateway(transport=httpx2.MockTransport(unexpected_network))
     with pytest.raises(GatewayError, match="Only local schema"):
         if mode == "chat":
             await gateway.chat(req)
@@ -320,7 +396,7 @@ async def test_gemini_tool_ids_are_unique_across_responses(monkeypatch):
         {"functionCall": {"name": "calculator", "args": {"expression": "1+1"}}},
         {"functionCall": {"name": "calculator", "args": {"expression": "2+2"}}},
     ]}}]}
-    gateway = Gateway(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=payload)))
+    gateway = Gateway(transport=httpx2.MockTransport(lambda req: httpx2.Response(200, json=payload)))
     first = await gateway.chat(request(model="gemini:test"))
     second = await gateway.chat(request(model="gemini:test"))
     identifiers = [call.id for response in (first, second) for call in response.tool_calls]
@@ -346,7 +422,7 @@ async def test_unsafe_schema_features_rejected_before_provider(monkeypatch, sche
     options: dict[str, Any] = {"response_schema": schema} if target == "response" else {
         "tools": [ToolSpec(name="tool", description="test", parameters=schema)],
     }
-    gateway = Gateway(transport=httpx.MockTransport(unexpected_network))
+    gateway = Gateway(transport=httpx2.MockTransport(unexpected_network))
     with pytest.raises(GatewayError, match="not supported"):
         await gateway.chat(request(model="openai:test", **options))
 
@@ -357,9 +433,9 @@ async def test_automatic_routing_falls_back_to_other_configured_provider(monkeyp
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     def handle(req):
         if "openai" in req.url.host:
-            return httpx.Response(503)
-        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "fallback"}]}}]})
-    result = await Gateway(transport=httpx.MockTransport(handle), retries=0).chat(request(model="cheapest"))
+            return httpx2.Response(503)
+        return httpx2.Response(200, json={"candidates": [{"content": {"parts": [{"text": "fallback"}]}}]})
+    result = await Gateway(transport=httpx2.MockTransport(handle), retries=0).chat(request(model="cheapest"))
     assert result.model.startswith("gemini:")
     assert result.content == "fallback"
 
@@ -368,6 +444,6 @@ async def test_automatic_routing_falls_back_to_other_configured_provider(monkeyp
 async def test_stream_does_not_silently_hide_provider_error(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     body = 'data: {"error": {"message": "private"}}\n\n'
-    transport = httpx.MockTransport(lambda req: httpx.Response(200, text=body))
+    transport = httpx2.MockTransport(lambda req: httpx2.Response(200, text=body))
     with pytest.raises(GatewayError, match="streams failed"):
         _ = [chunk async for chunk in Gateway(transport=transport).stream(request(model="openai:test"))]

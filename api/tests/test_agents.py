@@ -3,6 +3,7 @@ import os
 import signal
 
 import pytest
+from jsonschema import ValidationError
 from sqlalchemy import select
 
 from si.agents import AgentExecutor
@@ -137,6 +138,20 @@ async def test_tool_call_respond_and_scoped_memory(agent_session):
     assert len(gateway.requests) == 2
 
 
+async def test_provider_replay_state_persists_between_steps(agent_session):
+    thinking = [{"type": "thinking", "thinking": "", "signature": "sig"}]
+    call = ToolCall(id="call1", name="calculator", arguments={"expression": "2+3"}, signature="c2ln")
+    gateway = ScriptedGateway([
+        ChatResponse(content="", model="mock", tool_calls=[call], thinking_blocks=thinking),
+        response("5"),
+    ])
+    run = create_run(agent_session)
+    assert (await AgentExecutor(agent_session, gateway).run(run.id)).status == "completed"
+    assistant = gateway.requests[1].messages[-2]
+    assert assistant.thinking_blocks == thinking
+    assert assistant.tool_calls[0].signature == "c2ln"
+
+
 async def test_approval_resume_does_not_replay_calls(agent_session):
     session = agent_session
     agent = session.get(Agent, "agent")
@@ -208,7 +223,7 @@ async def test_step_limit_is_durable_across_approval(agent_session):
 
 async def test_tool_arguments_validated(agent_session):
     tools = await build_tools(agent_session, None, "test-one", [], ["calculator"])
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         await tools["calculator"].call({"expression": "1", "unexpected": True})
 
 

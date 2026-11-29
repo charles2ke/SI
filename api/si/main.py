@@ -132,7 +132,7 @@ async def ready(redis: RedisDep):
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
         await redis.ping()
-    except Exception:
+    except Exception:  # noqa: BLE001 - any dependency failure means not ready
         return JSONResponse({"status": "unavailable"}, status_code=503)
     return {"status": "ready"}
 
@@ -179,10 +179,10 @@ async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
     try:
         payload = await request.json()
         if not isinstance(payload, dict):
-            raise ValueError("Expected an object")
+            raise TypeError("Expected an object")
         streaming = payload.pop("stream", False)
         if not isinstance(streaming, bool):
-            raise ValueError("stream must be a boolean")
+            raise TypeError("stream must be a boolean")
         if "max_completion_tokens" in payload:
             payload["max_tokens"] = payload.pop("max_completion_tokens")
         response_format = payload.pop("response_format", None)
@@ -368,7 +368,7 @@ async def ingest_document(collection_id: str, file: UploadFile, session: DB, key
 
 @app.post("/v1/collections/{collection_id}/urls")
 async def ingest_url(collection_id: str, body: UrlIngest, session: DB, key: Key, redis: RedisDep):
-    import httpx
+    import httpx2
 
     from si.agents.runtime import ProjectGateway
     from si.rag import RAGService
@@ -376,11 +376,11 @@ async def ingest_url(collection_id: str, body: UrlIngest, session: DB, key: Key,
     try:
         chunks = await RAGService(session, ProjectGateway(session, key.project_id, redis)).ingest_url(
             key.project_id, collection_id, body.url)
-    except (ValueError, httpx.InvalidURL) as exc:
+    except (ValueError, httpx2.InvalidURL) as exc:
         raise HTTPException(422, str(exc)) from exc
-    except httpx.HTTPStatusError as exc:
+    except httpx2.HTTPStatusError as exc:
         raise HTTPException(502, f"URL returned HTTP {exc.response.status_code}") from exc
-    except (httpx.HTTPError, TimeoutError) as exc:
+    except (httpx2.HTTPError, TimeoutError) as exc:
         raise HTTPException(502, "URL could not be fetched") from exc
     audit(session, key, "document.ingest_url", collection_id)
     session.commit()

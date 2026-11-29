@@ -1,6 +1,6 @@
 import calendar
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any
 
@@ -46,7 +46,7 @@ return 0
 
 
 async def check_request_rate(redis: Any, project_id: str) -> None:
-    minute = int(datetime.now(timezone.utc).timestamp()) // 60
+    minute = int(datetime.now(UTC).timestamp()) // 60
     try:
         exceeded = await redis.eval(
             REQUEST_RATE, 1, f"si:{{{project_id}}}:http-rate:{minute}", settings.rate_limit,
@@ -77,7 +77,7 @@ class Reservation:
 
 
 async def reserve(redis: Any, project_id: str, tokens: int, cost: float) -> Reservation:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     month = now.strftime("%Y-%m")
     expiry = calendar.timegm((now.year + (now.month == 12), now.month % 12 + 1, 1, 0, 0, 0))
     keys = [f"si:{{{project_id}}}:rate:{int(now.timestamp()) // 60}",
