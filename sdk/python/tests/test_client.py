@@ -40,26 +40,31 @@ def test_errors_are_not_success():
 
 
 def test_stream_error():
-    with client(lambda _: httpx.Response(200, text='data: {"error":"failed"}\n\n')) as sdk:
-        with pytest.raises(SIError, match="failed"):
-            list(sdk.stream("hello"))
+    with (
+        client(lambda _: httpx.Response(200, text='data: {"error":"failed"}\n\n')) as sdk,
+        pytest.raises(SIError, match="failed"),
+    ):
+        list(sdk.stream("hello"))
 
 
 def test_run_waits_and_reports_failure(monkeypatch):
     monkeypatch.setattr("si_sdk.client.time.sleep", lambda _: None)
     responses = iter([{"id": "r1", "status": "queued"},
                       {"id": "r1", "status": "failed", "error": "Tool unavailable"}])
-    with client(lambda _: httpx.Response(200, json=next(responses))) as sdk:
-        with pytest.raises(SIError, match="Tool unavailable"):
-            sdk.run_agent("a1", "hello")
+    with (
+        client(lambda _: httpx.Response(200, json=next(responses))) as sdk,
+        pytest.raises(SIError, match="Tool unavailable"),
+    ):
+        sdk.run_agent("a1", "hello")
 
 
 def test_interrupted_run_is_not_success():
-    with client(lambda _: httpx.Response(
-        200, json={"id": "r1", "status": "interrupted", "error": "Worker stopped"},
-    )) as sdk:
-        with pytest.raises(SIError, match="interrupted"):
-            sdk.run_agent("a1", "hello")
+    interrupted = {"id": "r1", "status": "interrupted", "error": "Worker stopped"}
+    with (
+        client(lambda _: httpx.Response(200, json=interrupted)) as sdk,
+        pytest.raises(SIError, match="interrupted"),
+    ):
+        sdk.run_agent("a1", "hello")
 
 
 def test_ingest_closes_file(tmp_path):
@@ -80,8 +85,8 @@ def test_cli_target_is_required():
     assert args.threshold == 1
     assert args.model == "mock"
     assert parser().parse_args([
-        "eval", "run", "dataset.json", "--prompt", "p1", "--model", "openai:gpt-4o-mini",
-    ]).model == "openai:gpt-4o-mini"
+        "eval", "run", "dataset.json", "--prompt", "p1", "--model", "openai:gpt-6-luna",
+    ]).model == "openai:gpt-6-luna"
 
 
 def test_approval_payload():

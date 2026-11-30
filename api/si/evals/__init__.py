@@ -255,7 +255,7 @@ async def evaluate(
                 before_call=before_call, after_call=after_call, project_id=project_id,
             )
             result.update(output=actual, expected=item["expected"], score=value, passed=value >= threshold)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - a failing item is recorded, not fatal
             session.rollback()
             value = 0.0
             result.update(score=0.0, passed=False, error=str(exc)[:2000])

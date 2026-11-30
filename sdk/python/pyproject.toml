@@ -3,16 +3,16 @@ name = "si-sdk"
 version = "0.1.0"
 description = "Python client and CLI for Super Intelligence"
 requires-python = ">=3.12"
-dependencies = ["httpx==0.28.1"]
+dependencies = ["httpx==0.29.0"]
 
 [project.scripts]
 si = "si_sdk.cli:main"
 
 [dependency-groups]
-dev = ["pytest==8.4.2", "ruff==0.14.0", "mypy==1.18.2"]
+dev = ["pytest==9.2.0", "ruff==0.17.6", "mypy==2.4.1"]
 
 [build-system]
-requires = ["uv_build==0.13.1"]
+requires = ["uv_build==0.13.10"]
 build-backend = "uv_build"
 
 [tool.ruff]

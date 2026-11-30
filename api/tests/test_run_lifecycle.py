@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select
@@ -319,7 +319,7 @@ def test_approve_conflict_is_reported_not_server_error(client, database):
 def test_list_runs_filters_orders_and_omits_transcripts(client, database):
     first_agent = make_agent(database, name="First")
     second_agent = make_agent(database, name="Second")
-    start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    start = datetime(2025, 1, 1, tzinfo=UTC)
     oldest = make_run(database, first_agent, status="completed", created_at=start,
                       messages=[{"role": "user", "content": "secret transcript"}],
                       events=[{"type": "completed", "data": {}}])

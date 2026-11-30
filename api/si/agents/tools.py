@@ -272,7 +272,7 @@ def unknown_tools(names: list[str]) -> list[str]:
 def mcp_servers() -> dict[str, str]:
     servers = json.loads(os.getenv("SI_MCP_SERVERS", "{}"))
     if not isinstance(servers, dict):
-        raise ValueError("SI_MCP_SERVERS must map server names to URLs")
+        raise ValueError("SI_MCP_SERVERS must map server names to URLs")  # noqa: TRY004 - callers handle config errors as ValueError
     return servers
 
 

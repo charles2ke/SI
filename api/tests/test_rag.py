@@ -2,7 +2,7 @@ import asyncio
 import socket
 from types import SimpleNamespace
 
-import httpx
+import httpx2
 import pytest
 from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
@@ -150,13 +150,13 @@ async def test_network_pins_dns_and_rechecks_redirect(monkeypatch):
 
     def respond(request):
         requests.append(request)
-        return httpx.Response(302, headers={"location": "http://private.example"})
+        return httpx2.Response(302, headers={"location": "http://private.example"})
 
-    client_type = httpx.AsyncClient
+    client_type = httpx2.AsyncClient
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
     monkeypatch.setattr(
-        httpx, "AsyncClient",
-        lambda **kwargs: client_type(transport=httpx.MockTransport(respond), **kwargs),
+        httpx2, "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx2.MockTransport(respond), **kwargs),
     )
     with pytest.raises(UnsafeURLError, match="Non-public"):
         await safe_fetch("https://public.example", allowed_hosts={"public.example", "private.example"})
@@ -170,12 +170,12 @@ async def test_network_enforces_byte_limit(monkeypatch):
     async def resolve(host, port, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
 
-    client_type = httpx.AsyncClient
+    client_type = httpx2.AsyncClient
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
     monkeypatch.setattr(
-        httpx, "AsyncClient",
+        httpx2, "AsyncClient",
         lambda **kwargs: client_type(
-            transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b"large")),
+            transport=httpx2.MockTransport(lambda request: httpx2.Response(200, content=b"large")),
             **kwargs,
         ),
     )

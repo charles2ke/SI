@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select, update
@@ -37,7 +37,7 @@ class _Preempted(Exception):
 def append_event(run: Any, kind: str, data: Any) -> None:
     run.events = [
         *(run.events or []),
-        {"type": kind, "data": data, "at": datetime.now(timezone.utc).isoformat()},
+        {"type": kind, "data": data, "at": datetime.now(UTC).isoformat()},
     ]
 
 
@@ -268,7 +268,7 @@ class AgentExecutor:
                 events=[
                     *(run.events or []),
                     {"type": "approval", "data": approval,
-                     "at": datetime.now(timezone.utc).isoformat()},
+                     "at": datetime.now(UTC).isoformat()},
                 ],
             )
         )
@@ -300,7 +300,7 @@ class AgentExecutor:
             try:
                 async with asyncio.timeout(30):
                     result = await tool.call(pending["arguments"])
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - tool failures are returned to the model
                 result = {"error": str(exc)[:2000]}
         self._trace(run, "tool", name, pending["arguments"], {"result": str(result)[:100_000]}, started)
         content = json.dumps({"untrusted_tool_result": result}, default=str)
@@ -407,6 +407,8 @@ class AgentExecutor:
                 assistant: dict[str, Any] = {"role": "assistant", "content": response.content or ""}
                 if calls:
                     assistant["tool_calls"] = calls
+                if response.thinking_blocks:
+                    assistant["thinking_blocks"] = response.thinking_blocks
                 run.messages = [*run.messages, assistant]
                 if calls:
                     run.pending_tool = {**calls[0], "approved": None, "remaining": calls[1:]}
@@ -433,7 +435,7 @@ class AgentExecutor:
         except asyncio.CancelledError:
             self._interrupt(run_id)
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any failure settles the run as failed
             return self._settle(run_id, exc)
 
 

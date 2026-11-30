@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from jsonschema import ValidationError
 
 from si.evals import evaluate, regex_match, score
 from si.models import ChatResponse
@@ -35,7 +36,7 @@ async def test_llm_judge_rejects_bad_score():
         async def chat(self, request):
             return ChatResponse(model="mock", content='{"score": 5, "reason": "bad"}')
 
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         await score("llm_judge", "actual", "expected", gateway=InvalidJudge())
 
 

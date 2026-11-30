@@ -33,6 +33,17 @@ after content has already been emitted.
 The public API deliberately buffers then emits SSE to enforce whole-response
 guardrails and exact usage before exposing content; it is not token-time streaming.
 
+Reasoning models return state that later tool-call turns must carry. The gateway
+keeps the Anthropic thinking blocks that open an assistant turn and the Gemini thought
+signatures on function calls; agent runs store both with their messages and replay
+them unchanged. Newer Claude models (including Sonnet 5.5) reject a thinking block
+whose conversation prefix changed, so thinking blocks that come later in a turn are
+dropped, losing their reasoning without an error. Gemini 3 rejects a step whose first
+call has no signature, so calls created elsewhere get Google's
+`skip_thought_signature_validator` placeholder. `/v1/chat/completions` does not carry
+this state. Anthropic requests use API version 2023-06-01, which still accepts
+`temperature` for older Claude models; OpenAI requests send `max_completion_tokens`.
+
 The API derives project scope from a hashed API key, not a client-supplied project ID.
 Project ownership is checked before accessing collections, agents, runs, prompts,
 memory, traces and evaluations. Admins manage keys; developers mutate application

@@ -40,6 +40,13 @@ prompt versions, approvals and evaluation payloads. Models are listed at
 ## Hosted or local models
 
 Set a provider's key in `.env`, restart API/worker, then select its model identifier.
+The built-in hosted IDs are `openai:gpt-6-luna`, `anthropic:claude-sonnet-5-5` and
+`gemini:gemini-3.5-flash-lite`. Other `provider:model` IDs are passed through and
+priced with that provider's built-in estimate. The gateway turns off up-front
+reasoning only for the built-in OpenAI and Anthropic models. Other models keep their
+provider's thinking defaults, which may spend part of `max_tokens`, and other OpenAI
+reasoning models may reject `temperature`. Claude 4.7+ and Gemini 3+ models always
+run at their default temperature.
 Compatible endpoints use `OPENAI_COMPATIBLE_BASE_URL` (including `/v1` when required
 by that server) and an optional key. For a host Ollama/vLLM service, use a
 container-reachable hostname instead of `localhost`; containers' localhost refers
@@ -76,7 +83,7 @@ scorers have different expected-value formats:
 | `json_schema` | A JSON-schema object; the output must parse as valid JSON |
 | `llm_judge` | Desired answer/criteria, compared by a model returning score 0–1 |
 
-Use `--model openai:gpt-4o-mini` (with a configured key) for prompt evaluation or a
+Use `--model openai:gpt-6-luna` (with a configured key) for prompt evaluation or a
 hosted judge. The default mock judge is deterministic but **does not measure quality**.
 Schema references and regex keywords may be restricted to prevent remote fetching
 or unbounded validation; use simple inline schemas.

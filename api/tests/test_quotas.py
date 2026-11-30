@@ -3,8 +3,8 @@ import uuid
 
 import pytest
 from fastapi import HTTPException
-from redis.exceptions import ConnectionError
 from redis.asyncio import Redis
+from redis.exceptions import ConnectionError
 
 from si.quotas import reserve
 

@@ -1,3 +1,6 @@
+import pytest
+
+
 def test_cors_allows_console_and_rejects_unknown_origins(client):
     headers = {"Origin": "http://localhost:3000", "Access-Control-Request-Method": "POST",
                "Access-Control-Request-Headers": "content-type,x-api-key,last-event-id"}
@@ -43,6 +46,33 @@ def test_deterministic_cache_accounts_usage(client, redis):
     assert first.json() == second.json()
     assert redis.usage[0] == used[0]
     assert abs(redis.usage[1] - used[1]) < 1e-9
+
+
+@pytest.mark.parametrize("model", [
+    "anthropic:claude-sonnet-5-5",
+    "gemini:gemini-3.5-flash-lite",
+])
+def test_cache_bypassed_when_zero_temperature_is_not_honored(client, redis, monkeypatch, model):
+    from si.models import ChatResponse
+
+    calls = []
+
+    async def chat(self, request):
+        calls.append(request.model)
+        return ChatResponse(content=f"response {len(calls)}", model=request.model)
+
+    monkeypatch.setattr("si.models.Gateway.chat", chat)
+    body = {"model": model, "messages": [{"role": "user", "content": "Hello"}], "temperature": 0}
+
+    first = client.post("/v1/chat/completions", json=body)
+    second = client.post("/v1/chat/completions", json=body)
+
+    assert first.status_code == second.status_code == 200
+    first_content = first.json()["choices"][0]["message"]["content"]
+    second_content = second.json()["choices"][0]["message"]["content"]
+    assert first_content != second_content
+    assert calls == [model, model]
+    assert redis.values == {}
 
 
 def test_prompts_version_and_safe_render(client):

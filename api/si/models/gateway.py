@@ -6,7 +6,10 @@ Override catalog IDs with OPENAI_MODEL, ANTHROPIC_MODEL, GEMINI_MODEL, and
 OPENAI_COMPATIBLE_MODEL (bare provider model IDs). Provider releases may retire
 built-in examples; use an ID available to your account, or an explicit
 ``provider:model`` request. Catalog prices/ranks remain approximate even when
-IDs are overridden. Paid-provider availability is not verified by this module.
+IDs are overridden. Built-in IDs and list prices (USD per 1M tokens) follow
+provider announcements as of November 2026. Reasoning settings in
+``_REQUEST_OPTIONS`` apply only to the exact model IDs listed there.
+Paid-provider availability is not verified by this module.
 No prompt or credentials are included in provider error messages.
 """
 
@@ -20,7 +23,7 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
-import httpx
+import httpx2
 import jsonschema
 from referencing import Registry
 from referencing.exceptions import Unresolvable
@@ -29,19 +32,34 @@ from .schemas import ChatRequest, ChatResponse, ToolCall
 
 _DEFAULT_MODELS: dict[str, dict[str, Any]] = {
     "mock": {"provider": "mock", "input_price": 0.0, "output_price": 0.0, "speed": 0, "quality": 0},
-    "openai:gpt-4o-mini": {
-        "provider": "openai", "input_price": 0.15, "output_price": 0.60, "speed": 1, "quality": 2,
+    "openai:gpt-6-luna": {
+        "provider": "openai", "input_price": 0.10, "output_price": 0.50, "speed": 1, "quality": 2,
     },
-    "anthropic:claude-sonnet-4-20250514": {
-        "provider": "anthropic", "input_price": 3.0, "output_price": 15.0, "speed": 3, "quality": 3,
+    "anthropic:claude-sonnet-5-5": {
+        "provider": "anthropic", "input_price": 2.0, "output_price": 10.0, "speed": 3, "quality": 3,
     },
-    "gemini:gemini-2.5-flash": {
+    "gemini:gemini-3.5-flash-lite": {
         "provider": "gemini", "input_price": 0.30, "output_price": 2.50, "speed": 2, "quality": 1,
     },
     "compatible:default": {
         "provider": "compatible", "input_price": 0.0, "output_price": 0.0, "speed": 1, "quality": 1,
     },
 }
+# Top-level OpenAI/Anthropic request fields for exact model IDs, including when selected through
+# MODEL_ENV. Both defaults are reasoning models; these settings turn off up-front reasoning so
+# temperature, tool calls, and small token budgets keep working as with earlier defaults.
+_REQUEST_OPTIONS: dict[str, dict[str, Any]] = {
+    "openai:gpt-6-luna": {"reasoning_effort": "none"},
+    "anthropic:claude-sonnet-5-5": {"thinking": {"type": "between_tools"}},
+}
+# Claude 4.7+ rejects non-default sampling values and Google recommends the default for Gemini 3+,
+# so temperature is sent only to older models that still honour it.
+_LEGACY_SAMPLING = {
+    "anthropic": re.compile(r"claude-(3-|(opus|sonnet|haiku)-4-([0-6](\D|$)|\d{8}))"),
+    "gemini": re.compile(r"gemini-[12]\.|gemma-"),
+}
+# Google's documented placeholder for replayed function calls that have no thought signature.
+_SKIP_SIGNATURE = "skip_thought_signature_validator"
 MODEL_ENV = {
     "openai": "OPENAI_MODEL",
     "anthropic": "ANTHROPIC_MODEL",
@@ -144,7 +162,7 @@ class Gateway:
         policy: str = "cheapest",
         retries: int = 2,
         fallback_models: list[str] | None = None,
-        transport: httpx.AsyncBaseTransport | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
         timeout: float = 30.0,
         backoff: float = 0.1,
     ) -> None:
@@ -215,6 +233,15 @@ class Gateway:
         ] if automatic else []
         return list(dict.fromkeys([primary, *self.fallback_models, *alternatives]))
 
+    def can_cache(self, model: str) -> bool:
+        return all(self.supports_temperature(candidate) for candidate in self._candidates(model))
+
+    @staticmethod
+    def supports_temperature(model: str) -> bool:
+        provider, name = Gateway._resolve(model)
+        legacy = _LEGACY_SAMPLING.get(provider)
+        return legacy is None or bool(legacy.match(name))
+
     async def chat(self, request: ChatRequest) -> ChatResponse:
         self._check_request_schemas(request)
         for model in self._candidates(request.model):
@@ -226,7 +253,7 @@ class Gateway:
                             request.response_schema, registry=Registry(),
                         ).validate(json.loads(response.content))
                     return response
-                except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError,
+                except (httpx2.HTTPError, ValueError, KeyError, IndexError, TypeError,
                         jsonschema.ValidationError, jsonschema.SchemaError, Unresolvable,
                         RecursionError, GatewayError) as exc:
                     if not self._retryable(exc):
@@ -287,15 +314,17 @@ class Gateway:
 
     @staticmethod
     def _retryable(exc: Exception) -> bool:
-        if isinstance(exc, httpx.HTTPStatusError):
+        if isinstance(exc, httpx2.HTTPStatusError):
             return exc.response.status_code in (408, 409, 429) or exc.response.status_code >= 500
-        return isinstance(exc, httpx.TransportError)
+        return isinstance(exc, httpx2.TransportError)
 
     def _endpoint(self, provider: str, name: str, *, stream: bool = False) -> tuple[str, dict[str, str]]:
         key = os.getenv(KEYS[provider], "")
         if not self._available(provider):
             raise GatewayError("Provider is not configured")
         if provider == "anthropic":
+            # Version 2026-10-21 rejects every sampling parameter; 2023-06-01 still lets older
+            # Claude models honour temperature.
             return "https://api.anthropic.com/v1/messages", {
                 "x-api-key": key, "anthropic-version": "2023-06-01",
             }
@@ -309,8 +338,13 @@ class Gateway:
         return f"{base.rstrip('/')}/chat/completions", headers
 
     def _payload(self, request: ChatRequest, provider: str, name: str) -> dict[str, Any]:
+        legacy = _LEGACY_SAMPLING.get(provider)
+        sampling = {"temperature": request.temperature} if legacy is None or legacy.match(name) else {}
+        # OpenAI deprecated max_tokens (reasoning models reject it); compatible servers may only know it.
+        limit = "max_completion_tokens" if provider == "openai" else "max_tokens"
         common: dict[str, Any] = {
-            "model": name, "temperature": request.temperature, "max_tokens": request.max_tokens,
+            "model": name, limit: request.max_tokens, **sampling,
+            **_REQUEST_OPTIONS.get(f"{provider}:{name}", {}),
         }
         if provider in ("openai", "compatible"):
             messages = []
@@ -346,6 +380,9 @@ class Gateway:
                 if message.role == "tool":
                     blocks.append({"type": "tool_result", "tool_use_id": message.tool_call_id, "content": message.content})
                 else:
+                    if message.role == "assistant":
+                        blocks.extend(block for block in message.thinking_blocks or []
+                                      if block.get("type") in ("thinking", "redacted_thinking"))
                     if message.content:
                         blocks.append({"type": "text", "text": message.content})
                     blocks.extend({"type": "tool_use", "id": c.id, "name": c.name, "input": c.arguments}
@@ -375,22 +412,30 @@ class Gateway:
             else:
                 if message.content:
                     parts.append({"text": message.content})
-                parts.extend({"functionCall": {"name": c.name, "args": c.arguments}} for c in message.tool_calls or [])
+                for index, call in enumerate(message.tool_calls or []):
+                    part: dict[str, Any] = {"functionCall": {"name": call.name, "args": call.arguments}}
+                    # Gemini 3+ rejects a step whose first call lacks a signature; calls created
+                    # elsewhere (other providers, OpenAI-compatible clients) get the placeholder.
+                    signature = call.signature or (_SKIP_SIGNATURE if index == 0 else None)
+                    if signature:
+                        part["thoughtSignature"] = signature
+                    parts.append(part)
             contents.append({"role": "model" if message.role == "assistant" else "user", "parts": parts})
         payload: dict[str, Any] = {
             "contents": contents,
-            "generationConfig": {"temperature": request.temperature, "maxOutputTokens": request.max_tokens},
+            "generationConfig": {"maxOutputTokens": request.max_tokens, **sampling},
         }
         system = "\n".join(m.content for m in request.messages if m.role == "system")
         if system:
             payload["systemInstruction"] = {"parts": [{"text": system}]}
         if request.tools:
             payload["tools"] = [{"functionDeclarations": [
-                {"name": t.name, "description": t.description, "parameters": t.parameters} for t in request.tools
+                {"name": t.name, "description": t.description, "parametersJsonSchema": t.parameters}
+                for t in request.tools
             ]}]
         if request.response_schema is not None:
             payload["generationConfig"].update({
-                "responseMimeType": "application/json", "responseSchema": request.response_schema,
+                "responseMimeType": "application/json", "responseJsonSchema": request.response_schema,
             })
         return payload
 
@@ -399,15 +444,24 @@ class Gateway:
         if provider == "mock":
             return self._mock(request)
         url, headers = self._endpoint(provider, name)
-        async with httpx.AsyncClient(transport=self.transport, timeout=self.timeout) as client:
+        async with httpx2.AsyncClient(transport=self.transport, timeout=self.timeout) as client:
             response = await client.post(url, headers=headers, json=self._payload(request, provider, name))
             response.raise_for_status()
             data = response.json()
         calls: list[ToolCall] = []
+        thinking: list[dict[str, Any]] = []
         if provider == "anthropic":
             content = "".join(block.get("text", "") for block in data["content"] if block["type"] == "text")
             calls = [ToolCall(id=b["id"], name=b["name"], arguments=_arguments(b["input"]))
                      for b in data["content"] if b["type"] == "tool_use"]
+            # Newer Claude models, Sonnet 5.5 included, reject a thinking block whose conversation
+            # prefix changed. Replay rebuilds the turn as thinking, text, then tool calls, so only
+            # blocks that opened it keep their prefix; later ones are dropped, losing their reasoning
+            # without an error.
+            for block in data["content"]:
+                if block["type"] not in ("thinking", "redacted_thinking"):
+                    break
+                thinking.append(block)
             usage = data.get("usage", {})
             input_tokens, output_tokens = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
         elif provider == "gemini":
@@ -415,10 +469,13 @@ class Gateway:
             content = "".join(p.get("text", "") for p in parts)
             response_id = uuid.uuid4().hex
             calls = [ToolCall(id=f"gemini-{response_id}-{i}", name=p["functionCall"]["name"],
-                              arguments=_arguments(p["functionCall"].get("args", {})))
+                              arguments=_arguments(p["functionCall"].get("args", {})),
+                              signature=p.get("thoughtSignature"))
                      for i, p in enumerate(parts) if "functionCall" in p]
             usage = data.get("usageMetadata", {})
-            input_tokens, output_tokens = usage.get("promptTokenCount", 0), usage.get("candidatesTokenCount", 0)
+            # Gemini reports thinking tokens apart from candidate tokens; both count as output.
+            input_tokens = usage.get("promptTokenCount", 0)
+            output_tokens = usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
         else:
             message = data["choices"][0]["message"]
             content = message.get("content") or ""
@@ -429,7 +486,7 @@ class Gateway:
             input_tokens, output_tokens = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
         info = self.model_info(request.model)
         cost = (input_tokens * info["input_price"] + output_tokens * info["output_price"]) / 1_000_000
-        return ChatResponse(content=content, model=request.model, tool_calls=calls,
+        return ChatResponse(content=content, model=request.model, tool_calls=calls, thinking_blocks=thinking,
                             input_tokens=input_tokens, output_tokens=output_tokens, cost=cost)
 
     @staticmethod
@@ -478,25 +535,27 @@ class Gateway:
                     payload = self._payload(request, provider, name)
                     if provider != "gemini":
                         payload["stream"] = True
-                    async with httpx.AsyncClient(transport=self.transport, timeout=self.timeout) as client:
-                        async with client.stream("POST", url, headers=headers, json=payload) as response:
-                            response.raise_for_status()
-                            async for event in self._events(response):
-                                if "error" in event or event.get("type") == "error":
-                                    raise GatewayError("Provider reported a stream error")
-                                if provider == "anthropic":
-                                    text = event.get("delta", {}).get("text", "")
-                                elif provider == "gemini":
-                                    text = "".join(p.get("text", "") for candidate in event.get("candidates", [])
-                                                   for p in candidate.get("content", {}).get("parts", []))
-                                else:
-                                    text = "".join(c.get("delta", {}).get("content") or ""
-                                                   for c in event.get("choices", []))
-                                if text:
-                                    emitted = True
-                                    yield text
+                    async with (
+                        httpx2.AsyncClient(transport=self.transport, timeout=self.timeout) as client,
+                        client.stream("POST", url, headers=headers, json=payload) as response,
+                    ):
+                        response.raise_for_status()
+                        async for event in self._events(response):
+                            if "error" in event or event.get("type") == "error":
+                                raise GatewayError("Provider reported a stream error")
+                            if provider == "anthropic":
+                                text = event.get("delta", {}).get("text", "")
+                            elif provider == "gemini":
+                                text = "".join(p.get("text", "") for candidate in event.get("candidates", [])
+                                               for p in candidate.get("content", {}).get("parts", []))
+                            else:
+                                text = "".join(c.get("delta", {}).get("content") or ""
+                                               for c in event.get("choices", []))
+                            if text:
+                                emitted = True
+                                yield text
                     return
-                except (httpx.HTTPError, ValueError, KeyError, TypeError, GatewayError) as exc:
+                except (httpx2.HTTPError, ValueError, KeyError, TypeError, GatewayError) as exc:
                     if emitted:
                         raise GatewayError("Provider stream interrupted after partial output") from None
                     if not self._retryable(exc):
@@ -506,7 +565,7 @@ class Gateway:
         raise GatewayError("All configured model streams failed") from None
 
     @staticmethod
-    async def _events(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
+    async def _events(response: httpx2.Response) -> AsyncIterator[dict[str, Any]]:
         lines: list[str] = []
         async for line in response.aiter_lines():
             if line.startswith("data:"):
@@ -540,7 +599,7 @@ class Gateway:
         url, headers = self._endpoint(provider, name)
         url = url.removesuffix("/chat/completions") + "/embeddings"
         try:
-            async with httpx.AsyncClient(transport=self.transport, timeout=self.timeout) as client:
+            async with httpx2.AsyncClient(transport=self.transport, timeout=self.timeout) as client:
                 response = await client.post(url, headers=headers, json={
                     "model": name, "input": texts, "dimensions": 64,
                 })
@@ -553,5 +612,5 @@ class Gateway:
                        for v in vectors):
                     raise GatewayError("Embedding vectors must contain 64 finite numbers")
                 return vectors
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        except (httpx2.HTTPError, ValueError, KeyError, TypeError) as exc:
             raise GatewayError("Embedding provider request failed") from exc

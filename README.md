@@ -2,7 +2,7 @@
 
 A local-first MVP for building AI applications: a model gateway, project-scoped
 knowledge bases, tool-using agents, prompt versions, evaluations, and traces.
-Python 3.12 / FastAPI / PostgreSQL + pgvector / Redis / Next.js.
+Python 3.12+ / FastAPI / PostgreSQL 16 + pgvector / Redis 8 / Next.js 16.
 Licensed under the existing **AGPL-3.0** [LICENSE](LICENSE).
 
 ## Quickstart — no model keys required
@@ -143,7 +143,8 @@ Changing the embedding model/dimension requires re-ingestion and a schema migrat
 The public chat API buffers a completion before sending SSE chunks so post-generation
 guardrails and accounting finish before emission; the gateway also exposes upstream
 streaming for integrations that can safely apply incremental policies.
-Model policy metadata and USD prices are estimates, not billing statements.
+Model policy metadata and USD list prices (as of November 2026) are estimates, not
+billing statements.
 HTTP requests and model calls each have a project-scoped minute limit; token/cost
 budgets are reserved for model work, not ordinary reads.
 Provider credentials stay on the backend; the console uses only the project API key.
@@ -163,6 +164,10 @@ Provider credentials stay on the backend; the console uses only the project API 
   than bypassing ingestion, ownership, or safety checks.
 
 ## Development and CI
+
+Toolchain: [uv](https://docs.astral.sh/uv/), Python 3.12+ (CI tests 3.12 and 3.15;
+Docker images use 3.15), Node.js 20.19+, 22.13+, or 24+ (CI and images use 26), and pnpm 12.
+`web/package.json` pins pnpm through `packageManager`; recent pnpm releases switch to it.
 
 ```sh
 cd api

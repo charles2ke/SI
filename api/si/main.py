@@ -132,7 +132,7 @@ async def ready(redis: RedisDep):
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
         await redis.ping()
-    except Exception:
+    except Exception:  # noqa: BLE001 - any dependency failure means not ready
         return JSONResponse({"status": "unavailable"}, status_code=503)
     return {"status": "ready"}
 
@@ -179,10 +179,10 @@ async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
     try:
         payload = await request.json()
         if not isinstance(payload, dict):
-            raise ValueError("Expected an object")
+            raise TypeError("Expected an object")
         streaming = payload.pop("stream", False)
         if not isinstance(streaming, bool):
-            raise ValueError("stream must be a boolean")
+            raise TypeError("stream must be a boolean")
         if "max_completion_tokens" in payload:
             payload["max_tokens"] = payload.pop("max_completion_tokens")
         response_format = payload.pop("response_format", None)
@@ -219,9 +219,12 @@ async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
     reservation = await reserve(redis, key.project_id, estimate, estimate * 0.0001)
     cache_key = "si:cache:v1:" + key.project_id + ":" + hashlib.sha256(
         json.dumps(body.model_dump(mode="json"), sort_keys=True).encode()).hexdigest()
+    gateway = Gateway()
+    cache_eligible = False
     cached = None
     try:
-        if body.temperature == 0 and not streaming:
+        cache_eligible = body.temperature == 0 and not streaming and gateway.can_cache(body.model)
+        if cache_eligible:
             cached = await redis.get(cache_key)
         if cached:
             result_data = json.loads(cached)
@@ -234,7 +237,7 @@ async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
             session.commit()
             return result_data
         started = time.perf_counter()
-        result = await Gateway().chat(body)
+        result = await gateway.chat(body)
         result.content = guard.post(result.content or "")
     except GuardrailError as exc:
         await reservation.reconcile(
@@ -271,7 +274,7 @@ async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
                 "usage": {"prompt_tokens": result.input_tokens,
                           "completion_tokens": result.output_tokens,
                           "total_tokens": result.input_tokens + result.output_tokens}}
-    if body.temperature == 0 and not streaming:
+    if cache_eligible and gateway.supports_temperature(result.model):
         try:
             await redis.set(cache_key, json.dumps(response), ex=settings.cache_ttl)
         except RedisError as exc:
@@ -368,7 +371,7 @@ async def ingest_document(collection_id: str, file: UploadFile, session: DB, key
 
 @app.post("/v1/collections/{collection_id}/urls")
 async def ingest_url(collection_id: str, body: UrlIngest, session: DB, key: Key, redis: RedisDep):
-    import httpx
+    import httpx2
 
     from si.agents.runtime import ProjectGateway
     from si.rag import RAGService
@@ -376,11 +379,11 @@ async def ingest_url(collection_id: str, body: UrlIngest, session: DB, key: Key,
     try:
         chunks = await RAGService(session, ProjectGateway(session, key.project_id, redis)).ingest_url(
             key.project_id, collection_id, body.url)
-    except (ValueError, httpx.InvalidURL) as exc:
+    except (ValueError, httpx2.InvalidURL) as exc:
         raise HTTPException(422, str(exc)) from exc
-    except httpx.HTTPStatusError as exc:
+    except httpx2.HTTPStatusError as exc:
         raise HTTPException(502, f"URL returned HTTP {exc.response.status_code}") from exc
-    except (httpx.HTTPError, TimeoutError) as exc:
+    except (httpx2.HTTPError, TimeoutError) as exc:
         raise HTTPException(502, "URL could not be fetched") from exc
     audit(session, key, "document.ingest_url", collection_id)
     session.commit()
