@@ -23,14 +23,19 @@ It demonstrates tool calls and echoes/combines observations; it is **not an LLM*
 In the console:
 
 1. In **Knowledge**, create a collection, upload `examples/knowledge.txt`, and
-   search it to see scored passages.
+   search it to see scored passages. Each upload is listed as a document you can
+   remove; collections can be renamed.
 2. In **Agents**, create an agent using `mock`, check the `rag_search` and
    `calculator` tools, and select that collection.
 3. Run `What is SI? Also calculate 2 + 3.`; follow the run timeline, then choose
    **View traces** to see that run's spans.
 4. In **Evals**, run `examples/eval.json` against the agent with the `contains` scorer.
 5. In **Prompts**, save a template such as `Answer this: {input}` and render it.
-6. Try streaming chat in the **Playground**.
+6. Try streaming chat in the **Playground**; **Options** sets a system prompt,
+   temperature and max tokens.
+7. In **Memory**, browse what agent sessions remember and forget entries. In
+   **Settings**, see your key and usage against budgets; admin keys also manage
+   API keys and read the audit log.
 
 Runs that call a sensitive tool pause with **Approve** and **Reject** buttons.
 Active runs can be cancelled; runs interrupted by a worker failure can be resumed.
@@ -90,10 +95,18 @@ uv run --project sdk/python si run list --status waiting_approval
 uv run --project sdk/python si run approve RUN_ID   # or reject, cancel, resume, events
 uv run --project sdk/python si traces --run RUN_ID --kind tool
 uv run --project sdk/python si collection ingest-url COLLECTION_ID URL  # host must be in HTTP_ALLOWED_HOSTS
+uv run --project sdk/python si collection documents COLLECTION_ID      # or rename, delete-document
+uv run --project sdk/python si memory sessions      # or list, add, delete, clear
+uv run --project sdk/python si whoami               # this key's name, role and project
+uv run --project sdk/python si usage                # budgets and per-minute limits
+uv run --project sdk/python si key create "CI" --role viewer  # admin; key printed once
+uv run --project sdk/python si audit --action api_key.        # admin; newest first
 ```
 
 `si --help` and `si COMMAND --help` list every command, including `get`/`delete`
-for collections and agents, prompt `create`/`render`, and `eval list`/`get`.
+for collections and agents, `agent update` (changes only the given fields),
+`agent create --file` (a JSON definition), `key list`/`revoke`, prompt
+`create`/`render`, and `eval list`/`get`.
 
 The agent run endpoint queues work in Redis; the separate worker executes it.
 Run events are available as SSE at `/v1/runs/{id}/events`. Sensitive tools pause
@@ -107,11 +120,11 @@ stops a run and `POST /v1/runs/{id}/resume` requeues an interrupted one. See the
 | Layer | Location | MVP implementation |
 |---|---|---|
 | Models | `api/si/models` | Mock, OpenAI, Anthropic, Gemini, OpenAI-compatible REST adapters; policies, retries/fallback, tool calls, schemas, usage |
-| Context | `api/si/rag` | txt/md/pdf/html ingestion, overlapping chunks, 64-dimensional embeddings, vector + full-text RRF, URL connector, reranker seam |
+| Context | `api/si/rag` | txt/md/pdf/html ingestion tracked per document, overlapping chunks, 64-dimensional embeddings, vector + full-text RRF, URL connector, reranker seam |
 | Agents | `api/si/agents` | Persisted definitions, tool catalog, bounded tool loop, session/long-term memory, approvals, cancel/resume, MCP client, ARQ jobs |
-| Developer tools | `sdk/python`, `web` | SDK/CLI, streaming playground, agent editor and run controls, knowledge upload/URL import/search, prompt versions, filtered traces, evals |
+| Developer tools | `sdk/python`, `web` | SDK/CLI, streaming playground with options, agent editor and run controls, knowledge upload/URL import/search/document management, memory browser, settings (usage, keys, audit log), prompt versions, filtered traces, evals |
 | Observability | `api/si/tracing`, `api/si/evals` | Persisted spans/results, exact/contains/regex/schema/LLM-judge scorers |
-| Governance | `api/si/guardrails`, auth/quotas | Regex PII redaction, injection/block filters, hashed project keys/RBAC, audit, Redis limits/budgets/cache |
+| Governance | `api/si/guardrails`, auth/quotas | Regex PII redaction, injection/block filters, hashed project keys/RBAC, queryable audit log, Redis limits/budgets/cache, usage reporting |
 
 See [architecture](docs/architecture.md) and
 [getting started](docs/getting-started.md) for interfaces, limitations, and operations.
@@ -146,7 +159,9 @@ streaming for integrations that can safely apply incremental policies.
 Model policy metadata and USD list prices (as of November 2026) are estimates, not
 billing statements.
 HTTP requests and model calls each have a project-scoped minute limit; token/cost
-budgets are reserved for model work, not ordinary reads.
+budgets are reserved for model work, not ordinary reads. Over a limit, the API
+returns 429 with a `Retry-After` header (seconds until that window or budget
+resets); `GET /v1/usage` and `si usage` report current consumption.
 Provider credentials stay on the backend; the console uses only the project API key.
 
 ## Extension points

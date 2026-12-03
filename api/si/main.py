@@ -17,7 +17,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from redis.exceptions import RedisError
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import and_, delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -27,9 +27,13 @@ from si.config import settings
 from si.db import (
     Agent,
     APIKey,
+    Audit,
     Chunk,
     Collection,
+    Document,
     EvalRun,
+    Memory,
+    Project,
     PromptVersion,
     Run,
     Span,
@@ -38,11 +42,13 @@ from si.db import (
     new_id,
 )
 from si.quotas import get_redis, reserve
+from si.quotas import usage as quota_usage
 from si.schemas import (
     AgentCreate,
     AgentPatch,
     Approval,
     CollectionCreate,
+    CollectionUpdate,
     EvalCreate,
     KeyCreate,
     MemoryCreate,
@@ -76,6 +82,8 @@ app.add_middleware(
                    os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",") if origin.strip()],
     allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["Authorization", "Content-Type", "X-API-Key", "Last-Event-ID"],
+    # Browsers hide non-safelisted response headers unless they are exposed.
+    expose_headers=["Retry-After"],
 )
 DB = Annotated[Session, Depends(get_session)]
 Key = Annotated[APIKey, Depends(require_key)]
@@ -160,6 +168,52 @@ def revoke_key(key_id: str, session: DB, key: Admin):
     item.revoked = True
     audit(session, key, "api_key.revoke", item.id)
     session.commit()
+
+
+@app.get("/v1/me")
+def me(session: DB, key: Key):
+    project = session.get(Project, key.project_id)
+    return {"id": key.id, "name": key.name, "role": key.role, "project_id": key.project_id,
+            "project_name": project.name if project else None}
+
+
+@app.get("/v1/usage")
+async def usage(key: Key, redis: RedisDep):
+    return await quota_usage(redis, key.project_id)
+
+
+@app.get("/v1/audit")
+def audit_log(
+    session: DB,
+    key: Admin,
+    action: Annotated[str | None, Query(max_length=200)] = None,
+    key_id: Annotated[str | None, Query(max_length=36)] = None,
+    resource_id: Annotated[str | None, Query(max_length=200)] = None,
+    before: Annotated[str | None, Query(max_length=36)] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+):
+    statement = (
+        select(Audit, APIKey.name)
+        .outerjoin(APIKey, APIKey.id == Audit.key_id)
+        .where(Audit.project_id == key.project_id)
+    )
+    if action:
+        # A prefix such as "api_key." selects a whole resource family.
+        statement = statement.where(Audit.action.startswith(action, autoescape=True))
+    if key_id:
+        statement = statement.where(Audit.key_id == key_id)
+    if resource_id:
+        statement = statement.where(Audit.resource_id == resource_id)
+    if before:
+        cursor = owned(session, Audit, before, key.project_id)
+        statement = statement.where(or_(
+            Audit.created_at < cursor.created_at,
+            and_(Audit.created_at == cursor.created_at, Audit.id < cursor.id),
+        ))
+    rows = session.execute(
+        statement.order_by(Audit.created_at.desc(), Audit.id.desc()).limit(limit)
+    ).all()
+    return [{**serialize(item), "key_name": name} for item, name in rows]
 
 
 @app.get("/v1/models")
@@ -305,12 +359,25 @@ async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
     return StreamingResponse(stream(), media_type="text/event-stream")
 
 
+def counts_by_collection(session: Session, model: Any, project_id: str) -> dict[str, int]:
+    return {collection_id: count for collection_id, count in session.execute(
+        select(model.collection_id, func.count()).where(model.project_id == project_id)
+        .group_by(model.collection_id))}
+
+
+def collection_detail(session: Session, item: Collection) -> dict[str, Any]:
+    def count(model: Any) -> int:
+        return session.scalar(
+            select(func.count()).select_from(model).where(model.collection_id == item.id)) or 0
+    return {**serialize(item), "chunks": count(Chunk), "documents": count(Document)}
+
+
 @app.get("/v1/collections")
 def collections(session: DB, key: Key):
-    counts = {collection_id: count for collection_id, count in session.execute(
-        select(Chunk.collection_id, func.count()).where(Chunk.project_id == key.project_id)
-        .group_by(Chunk.collection_id))}
-    return [{**item, "chunks": counts.get(item["id"], 0)}
+    chunks = counts_by_collection(session, Chunk, key.project_id)
+    documents = counts_by_collection(session, Document, key.project_id)
+    return [{**item, "chunks": chunks.get(item["id"], 0),
+             "documents": documents.get(item["id"], 0)}
             for item in list_owned(session, Collection, key.project_id)]
 
 
@@ -326,10 +393,16 @@ def create_collection(body: CollectionCreate, session: DB, key: Key):
 
 @app.get("/v1/collections/{collection_id}")
 def get_collection(collection_id: str, session: DB, key: Key):
+    return collection_detail(session, owned(session, Collection, collection_id, key.project_id))
+
+
+@app.patch("/v1/collections/{collection_id}")
+def update_collection(collection_id: str, body: CollectionUpdate, session: DB, key: Key):
     item = owned(session, Collection, collection_id, key.project_id)
-    chunks = session.scalar(
-        select(func.count()).select_from(Chunk).where(Chunk.collection_id == item.id))
-    return {**serialize(item), "chunks": chunks or 0}
+    item.name = body.name
+    audit(session, key, "collection.update", item.id)
+    session.commit()
+    return collection_detail(session, item)
 
 
 @app.delete("/v1/collections/{collection_id}", status_code=204)
@@ -344,29 +417,49 @@ def delete_collection(collection_id: str, session: DB, key: Key):
         if item.id in (agent.collection_ids or []))
     if users:
         raise HTTPException(409, "Collection is used by agents: " + ", ".join(users[:10]))
+    # Chunks reference documents, which reference the collection.
     session.execute(delete(Chunk).where(Chunk.collection_id == item.id))
+    session.execute(delete(Document).where(Document.collection_id == item.id))
     session.delete(item)
     audit(session, key, "collection.delete", item.id)
     session.commit()
 
 
+@app.get("/v1/collections/{collection_id}/documents")
+def documents(collection_id: str, session: DB, key: Key):
+    item = owned(session, Collection, collection_id, key.project_id)
+    return [serialize(document) for document in session.scalars(
+        select(Document).where(Document.collection_id == item.id)
+        .order_by(Document.created_at.desc(), Document.id.desc()))]
+
+
 @app.post("/v1/collections/{collection_id}/documents")
 async def ingest_document(collection_id: str, file: UploadFile, session: DB, key: Key, redis: RedisDep):
     from si.agents.runtime import ProjectGateway
-    from si.rag import ingest
+    from si.rag import RAGService
     owned(session, Collection, collection_id, key.project_id)
     content = await file.read(10 * 1024 * 1024 + 1)
     if len(content) > 10 * 1024 * 1024:
         raise HTTPException(413, "Document exceeds 10 MiB")
     try:
-        result = await ingest(session, key.project_id, collection_id,
-                              file.filename or "document.txt", content,
-                              gateway=ProjectGateway(session, key.project_id, redis))
+        document = await RAGService(session, ProjectGateway(session, key.project_id, redis)).add_document(
+            key.project_id, collection_id, file.filename or "document.txt", content)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     audit(session, key, "document.ingest", collection_id)
     session.commit()
-    return result
+    return {"chunks": document.chunks, "document": serialize(document)}
+
+
+@app.delete("/v1/collections/{collection_id}/documents/{document_id}", status_code=204)
+def delete_document(collection_id: str, document_id: str, session: DB, key: Key):
+    item = owned(session, Document, document_id, key.project_id)
+    if item.collection_id != collection_id:
+        raise HTTPException(404, "Resource not found")
+    session.execute(delete(Chunk).where(Chunk.document_id == item.id))
+    session.delete(item)
+    audit(session, key, "document.delete", item.id)
+    session.commit()
 
 
 @app.post("/v1/collections/{collection_id}/urls")
@@ -377,7 +470,7 @@ async def ingest_url(collection_id: str, body: UrlIngest, session: DB, key: Key,
     from si.rag import RAGService
     owned(session, Collection, collection_id, key.project_id)
     try:
-        chunks = await RAGService(session, ProjectGateway(session, key.project_id, redis)).ingest_url(
+        document = await RAGService(session, ProjectGateway(session, key.project_id, redis)).import_url(
             key.project_id, collection_id, body.url)
     except (ValueError, httpx2.InvalidURL) as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -387,7 +480,7 @@ async def ingest_url(collection_id: str, body: UrlIngest, session: DB, key: Key,
         raise HTTPException(502, "URL could not be fetched") from exc
     audit(session, key, "document.ingest_url", collection_id)
     session.commit()
-    return {"chunks": chunks, "url": body.url}
+    return {"chunks": document.chunks, "url": body.url, "document": serialize(document)}
 
 
 @app.post("/v1/collections/{collection_id}/search")
@@ -440,12 +533,38 @@ def tools(key: Key):
 
 
 @app.get("/v1/memory")
-def memory(session_id: str, session: DB, key: Key):
+def memory(session_id: str, session: DB, key: Key,
+           limit: Annotated[int, Query(ge=1, le=100)] = 20):
     from si.agents.memory import MemoryStore
     try:
-        return [serialize(item) for item in MemoryStore(session).load(key.project_id, session_id)]
+        return [serialize(item)
+                for item in MemoryStore(session).load(key.project_id, session_id, limit)]
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/v1/memory/sessions")
+def memory_sessions(session: DB, key: Key, limit: Annotated[int, Query(ge=1, le=500)] = 100):
+    from si.agents.memory import MemoryStore
+    return MemoryStore(session).sessions(key.project_id, limit)
+
+
+@app.delete("/v1/memory/{memory_id}", status_code=204)
+def forget(memory_id: str, session: DB, key: Key):
+    item = owned(session, Memory, memory_id, key.project_id)
+    session.delete(item)
+    audit(session, key, "memory.delete", item.id)
+    session.commit()
+
+
+@app.delete("/v1/memory")
+def clear_memory(session_id: Annotated[str, Query(min_length=1, max_length=200)],
+                 session: DB, key: Key, include_long_term: bool = False):
+    from si.agents.memory import MemoryStore
+    deleted = MemoryStore(session).clear(key.project_id, session_id, include_long_term)
+    audit(session, key, "memory.clear", session_id)
+    session.commit()
+    return {"deleted": deleted}
 
 
 @app.post("/v1/memory", status_code=201)

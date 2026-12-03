@@ -4,7 +4,7 @@ import { Api, streamChat } from "../src/lib/api";
 type Body = Record<string, unknown> | null;
 type Handler = (path: string, method: string, body: Body, query: URLSearchParams) => unknown | Promise<unknown>;
 /** Return from a mock handler to send a non-200 response. */
-class Reply { constructor(readonly status: number, readonly body?: unknown) {} }
+class Reply { constructor(readonly status: number, readonly body?: unknown, readonly headers?: Record<string, string>) {} }
 
 async function connect(page: Page) {
   await page.goto("/");
@@ -19,7 +19,7 @@ async function mock(page: Page, handler?: Handler) {
     const url = new URL(req.url());
     const data = req.headers()["content-type"]?.includes("application/json") ? req.postDataJSON() : null;
     const result = await handler?.(url.pathname, req.method(), data, url.searchParams);
-    if (result instanceof Reply) { await route.fulfill(result.body === undefined ? { status: result.status } : { status: result.status, json: result.body }); return; }
+    if (result instanceof Reply) { await route.fulfill({ status: result.status, headers: result.headers, ...(result.body === undefined ? {} : { json: result.body }) }); return; }
     await route.fulfill({ json: result ?? (url.pathname === "/v1/models" ? { data: [{ id: "local-model" }] } : { data: [] }) });
   });
 }
@@ -227,20 +227,39 @@ test("reject, cancel, resume, trace, and delete agent runs", async ({ page }, te
 });
 
 test("manage collections, import knowledge, and search with scores", async ({ page }, testInfo) => {
-  let collections: Record<string, unknown>[] = [{ id: "collection-0", name: "Archive", chunks: 4 }];
+  let collections: Record<string, unknown>[] = [{ id: "collection-0", name: "Archive", chunks: 4, documents: 1 }];
+  let documents: Record<string, unknown>[] = [];
   let deletes = 0;
-  const grow = (chunks: number) => {
-    collections = collections.map(row => row.id === "collection-1" ? { ...row, chunks: Number(row.chunks) + chunks } : row);
-    return chunks;
+  const recount = () => { collections = collections.map(row => row.id === "collection-1" ? { ...row, chunks: documents.reduce((total, doc) => total + Number(doc.chunks), 0), documents: documents.length } : row); };
+  const add = (document: Record<string, unknown>) => {
+    documents = [{ id: `doc-${documents.length + 1}`, collection_id: "collection-1", created_at: "2025-01-02T10:00:00", ...document }, ...documents];
+    recount();
+    return documents[0];
   };
   await mock(page, (path, method, body) => {
-    if (path === "/v1/collections" && method === "POST") { expect(body).toEqual({ name: "Research" }); collections = [...collections, { id: "collection-1", name: "Research", chunks: 0 }]; return collections[1]; }
+    if (path === "/v1/collections" && method === "POST") { expect(body).toEqual({ name: "Research" }); collections = [...collections, { id: "collection-1", name: "Research", chunks: 0, documents: 0 }]; return collections[1]; }
     if (path === "/v1/collections") return { data: collections };
-    if (path === "/v1/collections/collection-1/documents") return { chunks: grow(2) };
-    if (path === "/v1/collections/collection-1/urls") { expect(body).toEqual({ url: "https://docs.example.com/guide" }); return { url: "https://docs.example.com/guide", chunks: grow(3) }; }
+    // Archive predates document tracking: 1 of its 4 chunks has no document.
+    if (path === "/v1/collections/collection-0/documents") return [{ id: "doc-0", collection_id: "collection-0", name: "handbook.pdf", source: "upload", bytes: 3 * 1024 ** 2, chunks: 3, created_at: "2025-01-01T09:00:00" }];
+    if (path === "/v1/collections/collection-1/documents" && method === "POST") return { chunks: 2, document: add({ name: "notes.txt", source: "upload", bytes: 25, chunks: 2 }) };
+    if (path === "/v1/collections/collection-1/documents") return documents;
+    if (path === "/v1/collections/collection-1/documents/doc-1" && method === "DELETE") { documents = documents.filter(doc => doc.id !== "doc-1"); recount(); return new Reply(204); }
+    if (path === "/v1/collections/collection-1/urls") {
+      expect(body).toEqual({ url: "https://docs.example.com/guide" });
+      return { url: "https://docs.example.com/guide", chunks: 3, document: add({ name: "https://docs.example.com/guide", source: "url", bytes: 2048, chunks: 3 }) };
+    }
+    if (path === "/v1/collections/collection-0/search") return [{ id: "chunk-legacy", text: "Expenses are reimbursed monthly.", score: 0.7, document_id: null, document_name: null }];
     if (path === "/v1/collections/collection-1/search") {
       expect(body).toEqual({ query: "What is SI?", limit: 3 });
-      return [{ id: "chunk-1", text: "SI connects intelligence.", score: 0.9 }, { id: "chunk-2", text: "Agents use tools.", score: 0.41 }];
+      return [
+        { id: "chunk-1", text: "SI connects intelligence.", score: 0.9, document_id: "doc-1", document_name: "notes.txt" },
+        { id: "chunk-2", text: "Agents use tools.", score: 0.41, document_id: "doc-2", document_name: "https://docs.example.com/guide" },
+      ];
+    }
+    if (path === "/v1/collections/collection-1" && method === "PATCH") {
+      expect(body).toEqual({ name: "Research notes" });
+      collections = collections.map(row => row.id === "collection-1" ? { ...row, name: "Research notes" } : row);
+      return collections.find(row => row.id === "collection-1");
     }
     if (path === "/v1/collections/collection-1" && method === "DELETE") {
       deletes += 1;
@@ -250,27 +269,58 @@ test("manage collections, import knowledge, and search with scores", async ({ pa
   });
   await connect(page); await go(page, "Knowledge");
   await expect(page.getByRole("heading", { name: "Archive", exact: true })).toBeVisible();
+  const documentList = page.getByRole("region", { name: "Documents" });
+  await expect(documentList.getByRole("row").nth(1)).toContainText(/handbook\.pdf\s*Upload\s*3\s*3\.0 MB/);
+  await expect(documentList).toContainText("1 chunk was indexed before SI tracked documents.");
+  await page.getByLabel("Search query").fill("expenses");
+  await page.getByRole("button", { name: "Search knowledge" }).click();
+  const legacy = page.getByRole("region", { name: "Search results" }).getByRole("listitem");
+  await expect(legacy).toHaveCount(1);
+  await expect(legacy).toContainText(/Score 0\.700\s*Indexed before document tracking\s*Expenses are reimbursed monthly\./);
+  await expect(legacy).not.toContainText("chunk-legacy");
   await page.getByLabel("Collection name").fill("Research");
   await page.getByRole("button", { name: "Create collection" }).click();
   await expect(page.getByRole("heading", { name: "Research", exact: true })).toBeVisible();
+  await expect(documentList).toContainText("No documents yet.");
   await page.getByLabel("Document", { exact: true }).setInputFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("SI connects intelligence.") });
   await page.getByRole("button", { name: "Upload document" }).click();
   await expect(page.getByRole("status").filter({ hasText: "Document uploaded" })).toHaveText("Document uploaded. 2 chunks indexed.");
-  await expect(page.getByRole("button", { name: /^Research/ })).toContainText("2 chunks · collection-1");
+  await expect(page.getByRole("button", { name: /^Research/ })).toContainText("1 document · 2 chunks · collection-1");
   await page.getByLabel("Web page URL").fill("https://docs.example.com/guide");
   await page.getByRole("button", { name: "Import URL" }).click();
   await expect(page.getByRole("status").filter({ hasText: "Imported" })).toHaveText("Imported https://docs.example.com/guide. 3 chunks indexed.");
-  await expect(page.getByRole("button", { name: /^Research/ })).toContainText("5 chunks");
+  await expect(page.getByRole("button", { name: /^Research/ })).toContainText("2 documents · 5 chunks");
+  const listed = documentList.getByRole("row");
+  await expect(listed).toHaveCount(3);
+  await expect(listed.nth(1)).toContainText(/https:\/\/docs\.example\.com\/guide\s*Web page\s*3\s*2\.0 KB/);
+  await expect(listed.nth(2)).toContainText(/notes\.txt\s*Upload\s*2\s*25 B/);
+  await expect(documentList).not.toContainText("indexed before SI tracked documents");
   await page.getByLabel("Search query").fill("What is SI?");
   await page.getByLabel("Results", { exact: true }).fill("3");
   await page.getByRole("button", { name: "Search knowledge" }).click();
   const results = page.getByRole("region", { name: "Search results" }).getByRole("listitem");
   await expect(results).toHaveCount(2);
   await expect(results.first()).toContainText("Score 0.900");
+  await expect(results.first()).toContainText("notes.txt");
   await expect(results.first()).toContainText("SI connects intelligence.");
   await expect(results.nth(1)).toContainText("Score 0.410");
+  await expect(results.nth(1)).toContainText("https://docs.example.com/guide");
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({ path: testInfo.outputPath("knowledge-desktop.png"), fullPage: true });
+  await fitsMobile(page);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.getByRole("button", { name: "Rename", exact: true }).click();
+  await expect(page.getByLabel("New name")).toHaveValue("Research");
+  await page.getByLabel("New name").fill("Research notes");
+  await page.getByRole("button", { name: "Save name" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Renamed" })).toHaveText("Renamed to Research notes.");
+  await expect(page.getByRole("heading", { name: "Research notes", exact: true })).toBeVisible();
+  await expect(page.getByLabel("New name")).toHaveCount(0);
+  await page.getByRole("button", { name: "Remove notes.txt" }).click();
+  await page.getByRole("group", { name: "Remove notes.txt" }).getByRole("button", { name: "Remove document" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Removed" })).toHaveText("Removed notes.txt.");
+  await expect(listed).toHaveCount(2);
+  await expect(page.getByRole("button", { name: /^Research notes/ })).toContainText("1 document · 3 chunks · collection-1");
   await page.getByRole("button", { name: "Delete collection", exact: true }).click();
   await page.getByRole("button", { name: "Delete collection and chunks" }).click();
   await expect(page.getByRole("alert").filter({ hasText: "409" })).toContainText("Collection is used by agents: Researcher");
@@ -514,6 +564,337 @@ test("browse, render, version, and create prompts", async ({ page }, testInfo) =
   await expect(page.getByRole("status").filter({ hasText: "Saved" })).toHaveText("Saved support.reply v1.");
   await expect(page.getByRole("heading", { name: "support.reply" })).toBeVisible();
   await expect(template).toHaveText("Reply to {input}");
+  await fitsMobile(page);
+});
+
+test("settings show the key, usage, API keys, and a paged audit log", async ({ page }, testInfo) => {
+  let keys: Record<string, unknown>[] = [
+    { id: "key-admin", project_id: "project-1", name: "Local admin", role: "admin", revoked: false },
+    { id: "key-ci", project_id: "project-1", name: "CI pipeline", role: "developer", revoked: false },
+    { id: "key-old", project_id: "project-1", name: "Old laptop", role: "viewer", revoked: true },
+  ];
+  const entry = (n: number) => ({ id: `audit-${String(n).padStart(3, "0")}`, project_id: "project-1", key_id: "key-admin", key_name: "Local admin", action: "chat.completion", resource_id: `5091b223-b34e-4389-bc2b-${String(n).padStart(12, "0")}`, created_at: "2025-01-02T10:00:00" });
+  const audits: string[] = [];
+  await mock(page, (path, method, body, query) => {
+    if (path === "/v1/me") return { id: "key-admin", name: "Local admin", role: "admin", project_id: "project-1", project_name: "Default project" };
+    if (path === "/v1/usage") return {
+      period: "2025-01", resets_at: "2025-02-01T00:00:00+00:00",
+      tokens: { used: 850000, limit: 1000000, remaining: 150000 }, cost: { used: 12.5, limit: 100, remaining: 87.5 },
+      requests_per_minute: { used: 3, limit: 120 }, model_calls_per_minute: { used: 120, limit: 120 },
+    };
+    if (path === "/v1/api-keys" && method === "POST") {
+      expect(body).toEqual({ name: "Nightly evals", role: "viewer" });
+      keys = [...keys, { id: "key-new", project_id: "project-1", name: "Nightly evals", role: "viewer", revoked: false }];
+      return new Reply(201, { id: "key-new", name: "Nightly evals", role: "viewer", key: "si-example-new-key" });
+    }
+    if (path === "/v1/api-keys") return keys;
+    if (path === "/v1/api-keys/key-ci" && method === "DELETE") { keys = keys.map(row => row.id === "key-ci" ? { ...row, revoked: true } : row); return new Reply(204); }
+    if (path === "/v1/audit") {
+      audits.push(query.toString());
+      if (query.get("action") === "api_key.") return [{ ...entry(1), action: "api_key.create", resource_id: "key-new" }];
+      if (query.get("before") === "audit-050") return Array.from({ length: 5 }, (_, i) => entry(51 + i));
+      return Array.from({ length: 50 }, (_, i) => entry(1 + i));
+    }
+  });
+  await connect(page); await go(page, "Settings");
+  const identity = page.getByRole("region", { name: "This key" });
+  await expect(identity).toContainText(/Name\s*Local admin\s*Role\s*admin/);
+  await expect(identity).toContainText("Everything a developer can do, plus API keys and the audit log.");
+  await expect(identity).toContainText(/Project\s*Default project\s*Key ID\s*key-admin/);
+  const tokens = page.getByRole("meter", { name: "Tokens this month" });
+  // Any digit-group separator, so the check holds in every locale.
+  await expect(tokens).toHaveAttribute("aria-valuetext", /^850.000 of 1.000.000$/);
+  await expect(tokens).toHaveClass(/\bhigh\b/);
+  await expect(page.getByRole("meter", { name: "Cost this month" })).toHaveAttribute("aria-valuetext", "$12.50 of $100.00");
+  await expect(page.getByRole("meter", { name: "API requests this minute" })).toHaveAttribute("aria-valuetext", "3 of 120");
+  await expect(page.getByRole("meter", { name: "Model calls this minute" })).toHaveClass(/\bfull\b/);
+
+  const keyList = page.getByRole("region", { name: "API keys", exact: true });
+  const keyRows = keyList.getByRole("row");
+  await expect(keyRows).toHaveCount(4);
+  await expect(keyRows.nth(1)).toContainText(/Local admin\s*this key\s*admin\s*Active/);
+  await expect(keyRows.nth(1).getByRole("button")).toHaveCount(0);
+  await expect(keyRows.nth(3)).toContainText(/Old laptop\s*viewer\s*Revoked/);
+  await expect(keyRows.nth(3).getByRole("button")).toHaveCount(0);
+  await keyList.getByLabel("Key name").fill("Nightly evals");
+  await keyList.getByLabel("Role").selectOption("viewer");
+  await expect(keyList).toContainText("Read-only: can list and inspect everything but change nothing.");
+  await keyList.getByRole("button", { name: "Create key" }).click();
+  const issued = page.getByRole("region", { name: "New API key" });
+  await expect(issued.getByLabel("Copy this key now. SI will not show it again.")).toHaveValue("si-example-new-key");
+  await expect(keyRows).toHaveCount(5);
+  await expect(keyList.getByLabel("Key name")).toHaveValue("");
+
+  const audit = page.getByRole("region", { name: "Audit log" });
+  const auditRows = audit.getByRole("row");
+  await expect(auditRows).toHaveCount(51);
+  // Long resource ids must not squeeze actions into mid-word breaks.
+  expect(await lineCount(auditRows.nth(1).locator("code").first())).toBe(1);
+  await audit.getByLabel("Action").fill("api_key.");
+  await audit.getByRole("button", { name: "Apply filter" }).click();
+  await expect(auditRows).toHaveCount(2);
+  await expect(auditRows.nth(1)).toContainText(/api_key\.create\s*Local admin\s*key-new/);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("settings-desktop.png"), fullPage: true });
+  await fitsMobile(page);
+  await page.screenshot({ path: testInfo.outputPath("settings-mobile.png"), fullPage: true });
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  await issued.getByRole("button", { name: "I’ve stored it" }).click();
+  await expect(issued).toHaveCount(0);
+  await keyList.getByRole("button", { name: "Revoke CI pipeline" }).click();
+  await keyList.getByRole("group", { name: "Revoke CI pipeline" }).getByRole("button", { name: "Revoke key" }).click();
+  await expect(keyList.getByRole("status")).toHaveText("Revoked CI pipeline.");
+  await expect(keyRows.filter({ hasText: "CI pipeline" })).toContainText("Revoked");
+  await expect(keyList.getByRole("button", { name: /^Revoke / })).toHaveCount(1);
+
+  await audit.getByRole("button", { name: "Clear", exact: true }).click();
+  await expect(audit.getByLabel("Action")).toHaveValue("");
+  await expect(auditRows).toHaveCount(51);
+  await audit.getByRole("button", { name: "Load older entries" }).click();
+  await expect(auditRows).toHaveCount(56);
+  await expect(audit).toContainText("Showing 55 entries.");
+  await expect(audit.getByRole("button", { name: "Load older entries" })).toHaveCount(0);
+  expect(audits).toEqual(["limit=50", "action=api_key.&limit=50", "limit=50", "limit=50&before=audit-050"]);
+});
+
+test("settings for a non-admin key skip admin endpoints and explain rate limits", async ({ page }) => {
+  const paths: string[] = [];
+  await mock(page, path => {
+    paths.push(path);
+    if (path === "/v1/me") return { id: "key-viewer", name: "Dashboard", role: "viewer", project_id: "project-1", project_name: "Default project" };
+    // Browsers hide Retry-After from cross-origin scripts unless the API exposes it.
+    if (path === "/v1/usage") return new Reply(429, { detail: "Rate limit exceeded" }, { "Retry-After": "30", "Access-Control-Expose-Headers": "Retry-After" });
+  });
+  await connect(page); await go(page, "Settings");
+  await expect(page.getByRole("region", { name: "This key" })).toContainText("Read-only: can list and inspect everything but change nothing.");
+  await expect(page.getByRole("region", { name: "Administration" })).toContainText("Managing API keys and reading the audit log need an admin key. This is a viewer key.");
+  await expect(page.getByRole("region", { name: "Usage" }).getByRole("alert")).toHaveText("API 429: Rate limit exceeded (retry after 30s)");
+  await expect(page.getByRole("meter")).toHaveCount(0);
+  expect(paths).not.toContain("/v1/api-keys");
+  expect(paths).not.toContain("/v1/audit");
+});
+
+test("browse, add, forget, and clear session memory", async ({ page }, testInfo) => {
+  type Memory = { id: string; session_id: string; role: string; content: string; long_term: boolean; created_at: string };
+  let memories: Memory[] = [
+    { id: "m-1", session_id: "onboarding", role: "user", content: "The customer prefers email follow-ups.", long_term: true, created_at: "2025-01-01T09:00:00" },
+    { id: "m-2", session_id: "support-42", role: "user", content: "My name is Ada.", long_term: false, created_at: "2025-01-02T10:00:00" },
+    { id: "m-3", session_id: "support-42", role: "assistant", content: "Nice to meet you, Ada.", long_term: false, created_at: "2025-01-02T10:00:05" },
+    { id: "m-4", session_id: "support-42", role: "user", content: "I work at Example Corp.", long_term: true, created_at: "2025-01-02T10:01:00" },
+  ];
+  const sessions = () => {
+    const groups = new Map<string, { session_id: string; memories: number; long_term: number; last_at: string }>();
+    for (const row of memories) {
+      const group = groups.get(row.session_id) ?? { session_id: row.session_id, memories: 0, long_term: 0, last_at: "" };
+      groups.set(row.session_id, { ...group, memories: group.memories + 1, long_term: group.long_term + Number(row.long_term), last_at: row.created_at > group.last_at ? row.created_at : group.last_at });
+    }
+    return [...groups.values()].sort((a, b) => b.last_at.localeCompare(a.last_at));
+  };
+  await mock(page, (path, method, body, query) => {
+    if (path === "/v1/memory/sessions") return sessions();
+    if (path === "/v1/memory" && method === "GET") {
+      expect(query.get("limit")).toBe("100");
+      return memories.filter(row => row.session_id === query.get("session_id") || row.long_term);
+    }
+    if (path === "/v1/memory" && method === "POST") {
+      expect(body).toEqual({ session_id: "support-42", content: "Prefers short answers.", role: "assistant", long_term: true });
+      const row = { id: "m-5", created_at: "2025-01-02T10:02:00", ...body } as Memory;
+      memories = [...memories, row]; return new Reply(201, row);
+    }
+    if (path === "/v1/memory/m-2" && method === "DELETE") { memories = memories.filter(row => row.id !== "m-2"); return new Reply(204); }
+    if (path === "/v1/memory" && method === "DELETE") {
+      expect(Object.fromEntries(query)).toEqual({ session_id: "support-42", include_long_term: "true" });
+      const before = memories.length;
+      memories = memories.filter(row => row.session_id !== "support-42");
+      return { deleted: before - memories.length };
+    }
+  });
+  await connect(page); await go(page, "Memory");
+  const session = (id: string) => page.getByRole("button", { name: new RegExp(`^${id}`) });
+  await expect(page.getByRole("heading", { name: "support-42", exact: true })).toBeVisible();
+  await expect(session("support-42")).toHaveClass(/selected/);
+  await expect(session("support-42")).toContainText("3 memories · 1 long-term");
+  await expect(session("onboarding")).toContainText("1 memory · 1 long-term");
+  await expect(page.getByText("3 memories stored in this session.")).toBeVisible();
+  const recalled = page.getByRole("list", { name: "Recalled memories" }).getByRole("listitem");
+  await expect(recalled).toHaveCount(4);
+  await expect(recalled.first()).toContainText("long-term · from onboarding");
+  await expect(recalled.first()).toContainText("The customer prefers email follow-ups.");
+  await expect(recalled.nth(3).locator(".badge.shared")).toHaveText("long-term");
+
+  // The label's text includes the textarea's mirrored value, so match the prefix.
+  await page.getByLabel(/^Content/).fill("Prefers short answers.");
+  await page.getByLabel("Role").selectOption("assistant");
+  await page.getByRole("checkbox", { name: /^Long-term/ }).check();
+  await page.getByRole("button", { name: "Save memory" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Memory saved." })).toBeVisible();
+  await expect(recalled).toHaveCount(5);
+  await expect(recalled.nth(4)).toContainText(/assistant\s*long-term.*Prefers short answers\./);
+  await expect(session("support-42")).toContainText("4 memories · 2 long-term");
+  await expect(page.getByLabel(/^Content/)).toHaveValue("");
+  await expect(page.getByRole("checkbox", { name: /^Long-term/ })).not.toBeChecked();
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("memory-desktop.png"), fullPage: true });
+  await fitsMobile(page);
+  await page.screenshot({ path: testInfo.outputPath("memory-mobile.png"), fullPage: true });
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  await page.getByRole("button", { name: "Forget “My name is Ada.”" }).click();
+  await page.getByRole("group", { name: "Forget “My name is Ada.”" }).getByRole("button", { name: "Forget memory" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Memory forgotten." })).toBeVisible();
+  await expect(recalled).toHaveCount(4);
+  await expect(page.getByRole("list", { name: "Recalled memories" })).not.toContainText("My name is Ada.");
+
+  const clearing = page.getByRole("region", { name: "Clear this session" });
+  await clearing.getByRole("checkbox", { name: "Also delete long-term memories created in this session" }).check();
+  await clearing.getByRole("button", { name: "Clear session" }).click();
+  await clearing.getByRole("button", { name: "Delete all its memories" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Deleted" })).toHaveText("Deleted 3 memories.");
+  await expect(session("support-42")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "support-42", exact: true })).toBeVisible();
+  await expect(page.getByText("Session memory count unavailable.")).toBeVisible();
+  await expect(recalled).toHaveCount(1);
+  await expect(recalled.first()).toContainText("long-term · from onboarding");
+  await expect(clearing.getByRole("checkbox")).not.toBeChecked();
+
+  await page.getByLabel("Session ID").fill("support-99");
+  await page.getByRole("button", { name: "Open session" }).click();
+  await expect(page.getByRole("heading", { name: "support-99", exact: true })).toBeVisible();
+  await expect(page.getByLabel("Session ID")).toHaveValue("");
+});
+
+test("refresh reloads recalled memories and unknown sessions have no empty count", async ({ page }) => {
+  let added = false;
+  const sessions = Array.from({ length: 100 }, (_, i) => ({ session_id: `session-${i}`, memories: 1, long_term: 0 }));
+  await mock(page, (path, method, _body, query) => {
+    if (path === "/v1/memory/sessions") return sessions;
+    if (path === "/v1/memory" && method === "GET") {
+      const session = query.get("session_id");
+      const entries = [{ id: "m-1", session_id: session, role: "user", content: "Existing memory", long_term: false }];
+      if (session === "session-0" && added) entries.push({ id: "m-2", session_id: session, role: "user", content: "New memory", long_term: false });
+      return entries;
+    }
+  });
+  await connect(page); await go(page, "Memory");
+  await expect(page.getByRole("heading", { name: "session-0", exact: true })).toBeVisible();
+  const recalled = page.getByRole("list", { name: "Recalled memories" });
+  await expect(recalled).toContainText("Existing memory");
+  added = true;
+  sessions[0].memories = 2;
+  await page.getByRole("button", { name: "Refresh ↻" }).click();
+  await expect(page.getByText("2 memories stored in this session.")).toBeVisible();
+  await expect(recalled).toContainText("New memory");
+
+  await page.getByLabel("Session ID").fill("session-old");
+  await page.getByRole("button", { name: "Open session" }).click();
+  await expect(page.getByRole("heading", { name: "session-old", exact: true })).toBeVisible();
+  await expect(page.getByText("Session memory count unavailable.")).toBeVisible();
+  await expect(recalled).toContainText("Existing memory");
+  await expect(page.getByText("Nothing stored in this session yet.")).toHaveCount(0);
+});
+
+test("memory mutations lock session navigation and drafts until they finish", async ({ page }) => {
+  let release: (() => void) | undefined;
+  let pending: Promise<void> = Promise.resolve();
+  let reordered = false;
+  let failSave = false;
+  const rows = [
+    { session_id: "session-a", memories: 1, long_term: 0 },
+    { session_id: "session-b", memories: 1, long_term: 0 },
+  ];
+  await mock(page, async (path, method, _body, query) => {
+    if (path === "/v1/memory/sessions") return reordered ? [...rows].reverse() : rows;
+    if (path === "/v1/memory" && method === "GET") return [{ id: "m-1", session_id: query.get("session_id"), role: "user", content: "Existing memory", long_term: false }];
+    if ((path === "/v1/memory" && method !== "GET") || (path === "/v1/memory/m-1" && method === "DELETE")) {
+      await pending;
+      reordered = true;
+      if (method === "POST" && failSave) return new Reply(500, { detail: "Save failed" });
+      return method === "DELETE" && path === "/v1/memory" ? { deleted: 1 } : method === "POST" ? new Reply(201, {}) : new Reply(204);
+    }
+  });
+  await connect(page); await go(page, "Memory");
+  await expect(page.getByRole("heading", { name: "session-a", exact: true })).toBeVisible();
+  const content = page.getByLabel(/^Content/);
+  const sessionId = page.getByLabel("Session ID");
+  const sessionB = page.getByRole("button", { name: /^session-b/ });
+  const clearing = page.getByRole("region", { name: "Clear this session" });
+
+  for (const operation of ["save", "forget", "clear", "failed save"]) {
+    pending = new Promise<void>(resolve => { release = resolve; });
+    failSave = operation === "failed save";
+    await content.fill("Draft for session A");
+    await sessionId.fill("session-c");
+    if (operation === "save" || operation === "failed save") await page.getByRole("button", { name: "Save memory" }).click();
+    if (operation === "forget") {
+      await page.getByRole("button", { name: "Forget “Existing memory”" }).click();
+      await page.getByRole("group", { name: "Forget “Existing memory”" }).getByRole("button", { name: "Forget memory" }).click();
+    }
+    if (operation === "clear") {
+      await clearing.getByRole("button", { name: "Clear session" }).click();
+      await clearing.getByRole("button", { name: "Delete session memories" }).click();
+    }
+    await expect(sessionB).toBeDisabled();
+    await expect(sessionId).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Open session" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Refresh ↻" })).toBeDisabled();
+    await expect(content).toBeDisabled();
+    await expect(page.getByLabel("Role")).toBeDisabled();
+    await expect(page.getByRole("checkbox", { name: /^Long-term/ })).toBeDisabled();
+    await expect(clearing.getByRole("checkbox")).toBeDisabled();
+    release!();
+    await expect(sessionB).toBeEnabled();
+    await expect(page.getByRole("heading", { name: "session-a", exact: true })).toBeVisible();
+    await expect(sessionId).toHaveValue("session-c");
+    await expect(content).toHaveValue(operation === "save" ? "" : "Draft for session A");
+    if (failSave) await expect(page.getByRole("alert").filter({ hasText: "Save failed" })).toBeVisible();
+  }
+  await sessionB.click();
+  await content.fill("Draft for session B");
+  await expect(page.getByRole("heading", { name: "session-b", exact: true })).toBeVisible();
+  await expect(content).toHaveValue("Draft for session B");
+});
+
+test("playground options shape requests and the conversation can be cleared", async ({ page }, testInfo) => {
+  const bodies: Body[] = [];
+  await mock(page);
+  await page.route("**/v1/chat/completions", async route => {
+    bodies.push(route.request().postDataJSON());
+    await route.fulfill({ contentType: "text/event-stream", body: `data: {"choices":[{"delta":{"content":"Answer ${bodies.length}."}}]}\n\ndata: [DONE]\n\n` });
+  });
+  await connect(page);
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("local-model");
+  await expect(page.getByRole("button", { name: "Clear conversation" })).toBeDisabled();
+  await page.getByText("Options", { exact: true }).click();
+  await page.getByLabel("System prompt").fill("Answer in one sentence.");
+  await page.getByLabel("Temperature").fill("3");
+  await page.getByLabel("Max tokens").fill("256");
+  await expect(page.locator("details.options summary")).toContainText("system prompt · temperature 3 · max 256 tokens");
+  await page.getByLabel("Message", { exact: true }).fill("Hello");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "Temperature" })).toHaveText("Temperature must be between 0 and 2.");
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue("Hello");
+  expect(bodies).toEqual([]);
+
+  await page.getByLabel("Temperature").fill("0.7");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(page.getByRole("log")).toContainText("Answer 1.");
+  await expect(page.getByRole("alert").filter({ hasText: "Temperature" })).toHaveCount(0);
+  await page.getByLabel("Message", { exact: true }).fill("And then?");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(page.getByRole("log")).toContainText("Answer 2.");
+  const system = { role: "system", content: "Answer in one sentence." };
+  expect(bodies).toEqual([
+    { model: "local-model", stream: true, temperature: 0.7, max_tokens: 256, messages: [system, { role: "user", content: "Hello" }] },
+    { model: "local-model", stream: true, temperature: 0.7, max_tokens: 256, messages: [system, { role: "user", content: "Hello" }, { role: "assistant", content: "Answer 1." }, { role: "user", content: "And then?" }] },
+  ]);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("playground-options.png"), fullPage: true });
+
+  await page.getByRole("button", { name: "Clear conversation" }).click();
+  await expect(page.getByRole("heading", { name: "What will you build today?" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Clear conversation" })).toBeDisabled();
+  await expect(page.getByLabel("System prompt")).toHaveValue("Answer in one sentence.");
   await fitsMobile(page);
 });
 

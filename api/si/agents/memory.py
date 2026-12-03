@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import case, delete, func, or_, select
 
 from si.db import Memory
 
@@ -39,3 +39,33 @@ class MemoryStore:
         )
         self.session.add(memory)
         return memory
+
+    def sessions(self, project_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        """Sessions that hold memory, most recently active first."""
+        last = func.max(Memory.created_at)
+        rows = self.session.execute(
+            select(
+                Memory.session_id,
+                func.count(),
+                func.sum(case((Memory.long_term.is_(True), 1), else_=0)),
+                last,
+            )
+            .where(Memory.project_id == project_id)
+            .group_by(Memory.session_id)
+            .order_by(last.desc(), Memory.session_id)
+            .limit(limit)
+        ).all()
+        return [
+            {"session_id": session_id, "memories": count, "long_term": int(long_term or 0),
+             "last_at": last_at}
+            for session_id, count, long_term, last_at in rows
+        ]
+
+    def clear(self, project_id: str, session_id: str, include_long_term: bool = False) -> int:
+        """Delete a session's memories; long-term ones survive unless explicitly included."""
+        statement = delete(Memory).where(
+            Memory.project_id == project_id, Memory.session_id == session_id
+        )
+        if not include_long_term:
+            statement = statement.where(Memory.long_term.is_(False))
+        return self.session.execute(statement).rowcount

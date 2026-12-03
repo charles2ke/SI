@@ -47,17 +47,24 @@ this state. Anthropic requests use API version 2023-06-01, which still accepts
 The API derives project scope from a hashed API key, not a client-supplied project ID.
 Project ownership is checked before accessing collections, agents, runs, prompts,
 memory, traces and evaluations. Admins manage keys; developers mutate application
-resources; viewers are read-only. Mutations record audit entries.
+resources; viewers are read-only. `GET /v1/me` reports the calling key's identity
+and role. Mutations record audit entries, which admins read newest first through
+`GET /v1/audit`.
 
-Alembic creates the schema and pgvector extension. Chunks store 64-dimensional
-vectors; Postgres combines cosine similarity and native full-text ranking through
-reciprocal-rank fusion. SQLite is a fast unit-test/local-development fallback, not
-the deployment retrieval engine. Collection and memory boundaries remain explicit.
+Alembic creates the schema and pgvector extension. Each upload or URL import is a
+document that owns its chunks, so removing a document removes its passages; chunks
+ingested before migration `0004` have no document and are deleted with their
+collection. Chunks store 64-dimensional vectors; Postgres combines cosine similarity
+and native full-text ranking through reciprocal-rank fusion. SQLite is a fast
+unit-test/local-development fallback, not the deployment retrieval engine.
+Collection and memory boundaries remain explicit.
 
 Redis holds project limits, monthly reservations/accounting, deterministic response
 cache entries, and ARQ jobs. Budget reservation occurs before model work; actual
 usage is reconciled afterward. The API fails closed when governance storage is
-unavailable. Cached responses remain project-scoped.
+unavailable. Cached responses remain project-scoped. Exceeding a limit returns 429
+with `Retry-After`, which CORS exposes to the console; `GET /v1/usage` reads the
+same counters.
 
 The worker persists run transitions and observations. Sensitive tool calls pause
 until an authenticated approver resumes them. Interrupted side-effecting work must
@@ -108,7 +115,8 @@ stateDiagram-v2
   `waiting_approval` runs, once per pending call; otherwise it returns 409.
 - **Deleting** an agent also deletes its runs and their trace spans, and is refused
   with 409 while it has queued, running, waiting or cancelling runs. Deleting a
-  collection deletes its chunks, and is refused with 409 while an agent uses it.
+  collection deletes its documents and chunks, and is refused with 409 while an
+  agent uses it.
 
 `GET /v1/runs` lists runs newest first without transcripts or events; filter by
 `agent_id`, `status` or `session_id`. `GET /v1/tools` describes the built-in tools,

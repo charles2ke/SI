@@ -144,14 +144,38 @@ label.inline select { width: auto; margin: 0; padding: 7px 10px; }
 .results small { display: inline; margin-left: 10px; }
 .results p { white-space: pre-wrap; }
 .score span { font-size: 12px; margin-left: 12px; }
-.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; margin: 12px 0; }
+/* position: relative keeps absolutely positioned sr-only headers inside the scroll area. */
+.table-wrap { position: relative; overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; margin: 12px 0; }
 table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 12px; }
 th, td { text-align: left; vertical-align: top; padding: 9px 11px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 th.fit, td.fit { width: 1%; white-space: nowrap; overflow-wrap: normal; }
+/* Names break only between words; "anywhere" lets auto-layout tables squeeze them mid-word. */
+td.words { overflow-wrap: break-word; }
 th.share { width: 22%; }
 th { color: var(--muted); font-weight: 500; background: #151819; }
 tbody tr:last-child td { border-bottom: 0; }
 td .badge { margin-left: 0; }
+code { font-family: "Courier New", monospace; font-size: 12px; overflow-wrap: anywhere; }
+.panel-heading .actions, .section-heading .actions { margin-top: 0; }
+.options { border-bottom: 1px solid var(--line); padding: 0 21px; }
+.options summary { cursor: pointer; padding: 12px 0; font-size: 12px; color: #c5cac6; }
+.options summary small { display: inline; margin-left: 10px; }
+.options > label:first-of-type { margin-top: 4px; }
+.usage { margin: 18px 0; }
+.usage-label { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; font-size: 12px; }
+.meter { height: 6px; border-radius: 3px; background: #262b2b; overflow: hidden; margin-top: 8px; }
+.meter span { display: block; height: 100%; background: var(--accent); }
+.meter.high span { background: #f7d58a; }
+.meter.full span { background: #ff8f7a; }
+.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 10px 18px; margin: 0; font-size: 13px; }
+.facts dt { color: var(--muted); font-size: 12px; }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+.facts .badge { margin-left: 0; }
+.secret { border: 1px solid #4b5b34; background: #1c2318; border-radius: 8px; padding: 15px; margin: 14px 0; }
+.secret label { margin: 12px 0; }
+.badge.shared { color: #b6d4ff; background: #1f2b3a; }
+.memories .badge + .badge { margin-left: 8px; }
+.memories .section-heading { margin-bottom: 4px; }
 @media (min-width: 1400px) { main { padding-top: 46px; } .messages { min-height: 390px; } }
 @media (max-width: 1000px) { .sidebar { width: 190px; } main { padding: 28px 23px 16px; } header { padding: 0 23px; } .split { grid-template-columns: 1fr; } .connection input { max-width: none; flex: 1; } }
 @media (max-width: 650px) { .shell { display: block; } .sidebar { width: 100%; height: auto; position: static; padding: 16px; border-right: 0; border-bottom: 1px solid var(--line); } .brand { font-size: 16px; } .workspace, .sidebar > .eyebrow, .sidebar-bottom { display: none; } nav { display: flex; overflow-x: auto; gap: 3px; margin-top: 18px; } nav button { padding: 9px; font-size: 11px; gap: 6px; } nav button span { font-size: 15px; width: auto; } header { height: 52px; padding: 0 18px; } main { padding: 27px 16px 16px; } h1 { font-size: 29px; } .page-heading p { font-size: 12px; } .section-number { display: none; } .connection { padding: 14px; gap: 9px; } .connection > div { width: 100%; } .connection input { width: 100%; flex: auto; } .panel-heading { padding: 15px; flex-wrap: wrap; } .messages { padding: 14px; } .chat-empty { padding-top: 20px; } .chat-empty h2 { font-size: 21px; } .composer { margin: 10px; } .composer small { max-width: 145px; } .padded { padding: 18px; } .two-columns { grid-template-columns: 1fr; gap: 17px; } footer span { display: none; } }

@@ -11,6 +11,8 @@
 6. Run a question plus arithmetic, follow its timeline, and choose **View traces**
    to see that run's spans.
 7. Run an eval with `contains` and the pairs in `examples/eval.json`.
+8. Open **Memory** to browse session memory, and **Settings** for usage, API keys
+   and the audit log (the bootstrap key is an admin key).
 
 `docker compose logs -f api worker` shows request logs and worker status.
 If a run remains queued, check worker connectivity to Redis and readiness of the API.
@@ -55,6 +57,21 @@ live paid-provider behavior requires credentials and a separate smoke test.
 
 Keep embeddings fixed for each collection. The default mock embedding is suitable
 only for this deterministic demo. Re-ingest after changing the embedding backend.
+
+## Knowledge documents
+
+Uploading a file (`POST /v1/collections/{id}/documents`) or importing a page
+(`POST /v1/collections/{id}/urls`) returns the stored `document`: its `name` (the
+filename or URL), `source` (`upload` or `url`), `bytes` and `chunks`. List a
+collection's documents, newest first, with `GET /v1/collections/{id}/documents`;
+`DELETE /v1/collections/{id}/documents/{document_id}` removes one and its passages.
+Collections report `documents` and `chunks` counts, and `PATCH /v1/collections/{id}`
+with `{"name": "..."}` renames one. Search results include each passage's
+`document_id` and `document_name`. Chunks ingested before migration `0004` belong to
+no document: search returns them with null `document_id` and `document_name`, the
+console counts them separately and labels them "Indexed before document tracking", and
+they are deleted with their collection. The console's **Knowledge** tab and
+`si collection documents|delete-document|rename` do the same.
 
 ## Prompt versions and evaluation
 
@@ -105,6 +122,30 @@ long-term entries. Memory never crosses the authenticated project's boundary.
 Writes apply guardrails and record an audit action; viewers cannot write.
 Long-term memory is shared within a project, not private to an individual API key.
 
+`GET /v1/memory/sessions` lists sessions that hold memory, most recently active
+first, with their memory and long-term counts. `DELETE /v1/memory/{id}` forgets one
+entry. `DELETE /v1/memory?session_id=SESSION` clears a session and returns the
+number deleted; long-term entries created in that session survive unless you add
+`include_long_term=true`. Deletions are audited and need a developer or admin key.
+The console's **Memory** tab and `si memory sessions|list|add|delete|clear` do the
+same.
+
+## Keys, usage and audit
+
+`GET /v1/me` (`si whoami`) shows the calling key's name, role and project.
+`GET /v1/usage` (`si usage`) reports this month's tokens and cost against
+`SI_MONTHLY_TOKENS` and `SI_MONTHLY_COST`, when they reset, and the per-minute
+request and model-call windows (the report counts its own request). A request over
+any limit gets 429 with `Retry-After` in seconds; the SDK raises `SIError` with
+`status_code` and `retry_after`.
+
+Admin keys manage keys through `/v1/api-keys` (`si key list|create|revoke`) and read
+the audit log, newest first, at `GET /v1/audit` (`si audit`). Filter with `action`
+(an exact action or a prefix such as `api_key.`), `key_id` or `resource_id`, and
+pass the last entry's id as `before` for older entries (`limit` up to 500). Each
+entry names the key that made it. The console's **Settings** tab shows all of this;
+other roles see only their own identity and usage.
+
 ## Approvals and outbound tools
 
 Only allow public hosts you trust with `HTTP_ALLOWED_HOSTS`. Sensitive HTTP, Python
@@ -134,11 +175,14 @@ approval. This MVP does not launch stdio servers or implement OAuth discovery.
 - Use migrations (`cd api && uv run alembic upgrade head`) rather than editing
   deployment tables manually. Migration `0002` records each evaluation's
   configuration and creation time; evaluations from before it have no timestamp.
-- Project API keys are returned once; keys can be revoked through the admin API.
+  Migration `0004` tracks documents; chunks ingested before it have no document.
+- Project API keys are returned once; admins revoke them through the API, the
+  console's **Settings** tab, or `si key revoke`.
 - Redis quotas/cache/jobs and Postgres application records have separate persistent
   volumes. Back up both for durable run state; Redis data is not the audit source.
 - Changing Postgres credentials after initialization also requires rotating them
   inside Postgres. Environment changes alone do not change the existing DB user.
-- CORS permits the configured console origin; it is not an authentication boundary.
+- CORS permits the configured console origin and exposes `Retry-After` to it; it
+  is not an authentication boundary.
 - `NEXT_PUBLIC_API_URL` is baked into the web build; rebuild when changing it.
 - Configure budgets and outbound allowlists before exposing any public endpoint.

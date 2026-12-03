@@ -69,9 +69,24 @@ class Collection(Base, Scoped):
     name: Mapped[str] = mapped_column(String(200))
 
 
+class Document(Base, Scoped):
+    __tablename__ = "documents"
+    collection_id: Mapped[str] = mapped_column(ForeignKey("collections.id"), index=True)
+    # The uploaded filename, or the URL for imported pages.
+    name: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(String(20))
+    bytes: Mapped[int] = mapped_column(Integer, default=0)
+    chunks: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class Chunk(Base, Scoped):
     __tablename__ = "chunks"
     collection_id: Mapped[str] = mapped_column(ForeignKey("collections.id"), index=True)
+    # Null for chunks indexed before documents were tracked (migration 0004).
+    document_id: Mapped[str | None] = mapped_column(
+        ForeignKey("documents.id"), nullable=True, index=True
+    )
     text: Mapped[str] = mapped_column(Text)
     embedding: Mapped[Any] = mapped_column(JSON().with_variant(Vector(64), "postgresql"))
 
