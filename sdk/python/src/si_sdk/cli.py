@@ -18,6 +18,21 @@ RUN_STATUSES = [
 ]
 
 
+def agent_options(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--file", type=Path, help="JSON agent definition; flags override it")
+    command.add_argument("--model")
+    command.add_argument("--system-prompt")
+    tools = command.add_mutually_exclusive_group()
+    tools.add_argument("--tool", action="append", dest="tools", help="Repeat for each tool")
+    tools.add_argument("--no-tools", action="store_const", const=[], dest="tools")
+    collections = command.add_mutually_exclusive_group()
+    collections.add_argument("--collection", action="append", dest="collection_ids",
+                             help="Repeat for each collection id")
+    collections.add_argument("--no-collections", action="store_const", const=[],
+                             dest="collection_ids")
+    command.add_argument("--max-steps", type=int)
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="si")
     root.add_argument("--api-url", default=None)
@@ -25,6 +40,15 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="command", required=True)
     commands.add_parser("models", help="List available models")
     commands.add_parser("tools", help="List built-in tools and configured MCP servers")
+    commands.add_parser("whoami", help="Show this API key's name, role, and project")
+    commands.add_parser("usage", help="Monthly token/cost budgets and per-minute rate windows")
+    audit = commands.add_parser("audit", help="Project audit log, newest first (admin keys)")
+    # Not dest="action": that name selects subcommands in execute().
+    audit.add_argument("--action", dest="action_prefix", help="Action or prefix, e.g. api_key.")
+    audit.add_argument("--key", dest="key_id", help="Only entries made with this key id")
+    audit.add_argument("--resource", dest="resource_id")
+    audit.add_argument("--before", metavar="ENTRY_ID", help="Older entries; pass the last id seen")
+    audit.add_argument("--limit", type=int, default=100)
     traces = commands.add_parser("traces", help="List recent trace spans")
     traces.add_argument("--run", dest="run_id")
     traces.add_argument("--kind", help="Span kind, e.g. model, tool, gateway, embedding, request")
@@ -40,8 +64,16 @@ def parser() -> argparse.ArgumentParser:
     collections.add_parser("list")
     collections.add_parser("get").add_argument("collection_id")
     collections.add_parser("create").add_argument("name")
+    rename = collections.add_parser("rename")
+    rename.add_argument("collection_id")
+    rename.add_argument("name")
     collections.add_parser("delete", help="Delete a collection no agent uses").add_argument(
         "collection_id")
+    collections.add_parser("documents", help="List a collection's documents").add_argument(
+        "collection_id")
+    remove = collections.add_parser("delete-document", help="Remove a document and its chunks")
+    remove.add_argument("collection_id")
+    remove.add_argument("document_id")
     ingest_url = collections.add_parser(
         "ingest-url", help="Fetch a URL on the server's HTTP_ALLOWED_HOSTS into a collection")
     ingest_url.add_argument("collection_id")
@@ -56,13 +88,13 @@ def parser() -> argparse.ArgumentParser:
     agents.add_parser("get").add_argument("agent_id")
     agents.add_parser("delete", help="Delete an agent and its run history").add_argument(
         "agent_id")
-    create = agents.add_parser("create")
-    create.add_argument("name")
-    create.add_argument("--model", default="mock")
-    create.add_argument("--system-prompt")
-    create.add_argument("--tool", action="append", default=[], dest="tools")
-    create.add_argument("--collection", action="append", default=[], dest="collection_ids")
-    create.add_argument("--max-steps", type=int)
+    create = agents.add_parser("create", help="Create an agent from flags and/or a JSON file")
+    create.add_argument("name", nargs="?", help="Required unless --file provides one")
+    agent_options(create)
+    update = agents.add_parser("update", help="Change only the given agent fields")
+    update.add_argument("agent_id")
+    update.add_argument("--name")
+    agent_options(update)
     run = agents.add_parser("run")
     run.add_argument("agent_id")
     run.add_argument("input")
@@ -85,6 +117,32 @@ def parser() -> argparse.ArgumentParser:
     resume.add_argument("run_id")
     resume.add_argument("--no-wait", action="store_true")
     resume.add_argument("--timeout", type=float, default=120)
+
+    memories = commands.add_parser("memory", help="Browse and forget conversation memory")
+    memory = memories.add_subparsers(dest="action", required=True)
+    memory.add_parser("sessions", help="Sessions with memory, most recent first").add_argument(
+        "--limit", type=int, default=100)
+    recall = memory.add_parser("list", help="A session's memories plus long-term ones")
+    recall.add_argument("session_id")
+    recall.add_argument("--limit", type=int, default=20)
+    add = memory.add_parser("add")
+    add.add_argument("session_id")
+    add.add_argument("content")
+    add.add_argument("--role", choices=["user", "assistant"], default="user")
+    add.add_argument("--long-term", action="store_true", help="Share with every session")
+    memory.add_parser("delete").add_argument("memory_id")
+    clear = memory.add_parser("clear", help="Delete a session's memories")
+    clear.add_argument("session_id")
+    clear.add_argument("--include-long-term", action="store_true",
+                       help="Also delete long-term memories created in this session")
+
+    keys = commands.add_parser("key", help="Manage project API keys (admin keys)")
+    key = keys.add_subparsers(dest="action", required=True)
+    key.add_parser("list")
+    issue = key.add_parser("create", help="Issue a key; it is printed only once")
+    issue.add_argument("name")
+    issue.add_argument("--role", choices=["admin", "developer", "viewer"], default="developer")
+    key.add_parser("revoke").add_argument("key_id")
 
     prompts = commands.add_parser("prompt").add_subparsers(dest="action", required=True)
     prompts.add_parser("list")
@@ -128,16 +186,22 @@ def variables(pairs: list[str]) -> dict[str, str]:
     return values
 
 
-def agent_definition(args: argparse.Namespace) -> dict[str, Any]:
-    definition: dict[str, Any] = {
-        "name": args.name, "model": args.model,
-        "tools": args.tools, "collection_ids": args.collection_ids,
+def agent_fields(args: argparse.Namespace) -> dict[str, Any]:
+    """Agent fields from --file, overridden by any flags given on the command line."""
+    fields: Any = json.loads(args.file.read_text()) if args.file else {}
+    if not isinstance(fields, dict):
+        # The CLI reports ValueError as a usage error (exit 2); TypeError would escape.
+        raise ValueError(f"{args.file} must contain a JSON object")  # noqa: TRY004
+    flags = {
+        "name": args.name, "model": args.model, "system_prompt": args.system_prompt,
+        "tools": args.tools, "collection_ids": args.collection_ids, "max_steps": args.max_steps,
     }
-    if args.system_prompt is not None:
-        definition["system_prompt"] = args.system_prompt
-    if args.max_steps is not None:
-        definition["max_steps"] = args.max_steps
-    return definition
+    fields.update({name: value for name, value in flags.items() if value is not None})
+    if args.action == "create" and not fields.get("name"):
+        raise ValueError("Agent name required: pass NAME or a --file that sets name")
+    if args.action == "update" and not fields:
+        raise ValueError("Nothing to update: pass --file or at least one field flag")
+    return fields
 
 
 def report_run(run: dict[str, Any]) -> int:
@@ -173,21 +237,36 @@ def execute(client: Client, args: argparse.Namespace) -> int:
     printed: dict[tuple[str, str | None], Callable[[], Any]] = {
         ("models", None): client.models,
         ("tools", None): client.tools,
+        ("whoami", None): client.me,
+        ("usage", None): client.usage,
+        ("audit", None): lambda: client.audit(
+            action=args.action_prefix, key_id=args.key_id, resource_id=args.resource_id,
+            before=args.before, limit=args.limit),
         ("traces", None): lambda: client.traces(args.run_id, args.kind),
         ("ingest", None): lambda: client.ingest(args.collection, args.file),
         ("collection", "list"): client.collections,
         ("collection", "get"): lambda: client.get_collection(args.collection_id),
         ("collection", "create"): lambda: client.create_collection(args.name),
+        ("collection", "rename"): lambda: client.rename_collection(args.collection_id, args.name),
+        ("collection", "documents"): lambda: client.documents(args.collection_id),
         ("collection", "ingest-url"): lambda: client.ingest_url(args.collection_id, args.url),
         ("collection", "search"): lambda: client.search(args.collection_id, args.query,
                                                          args.limit),
         ("agent", "list"): client.agents,
         ("agent", "get"): lambda: client.get_agent(args.agent_id),
-        ("agent", "create"): lambda: client.create_agent(**agent_definition(args)),
+        ("agent", "create"): lambda: client.create_agent(**agent_fields(args)),
+        ("agent", "update"): lambda: client.update_agent(args.agent_id, **agent_fields(args)),
         ("run", "list"): lambda: client.runs(agent_id=args.agent, status=args.status,
                                              session_id=args.session, limit=args.limit),
         ("run", "get"): lambda: client.get_run(args.run_id),
         ("run", "cancel"): lambda: client.cancel_run(args.run_id),
+        ("memory", "sessions"): lambda: client.memory_sessions(args.limit),
+        ("memory", "list"): lambda: client.memory(args.session_id, limit=args.limit),
+        ("memory", "add"): lambda: client.remember(args.session_id, args.content,
+                                                   role=args.role, long_term=args.long_term),
+        ("memory", "clear"): lambda: client.clear_memory(
+            args.session_id, include_long_term=args.include_long_term),
+        ("key", "list"): client.api_keys,
         ("prompt", "list"): client.prompts,
         ("prompt", "versions"): lambda: client.prompt_versions(args.name),
         ("prompt", "create"): lambda: client.create_prompt(
@@ -209,6 +288,18 @@ def execute(client: Client, args: argparse.Namespace) -> int:
     elif command == ("collection", "delete"):
         client.delete_collection(args.collection_id)
         print(f"Deleted collection {args.collection_id}", file=sys.stderr)
+    elif command == ("collection", "delete-document"):
+        client.delete_document(args.collection_id, args.document_id)
+        print(f"Deleted document {args.document_id}", file=sys.stderr)
+    elif command == ("memory", "delete"):
+        client.delete_memory(args.memory_id)
+        print(f"Deleted memory {args.memory_id}", file=sys.stderr)
+    elif command == ("key", "create"):
+        show(client.create_api_key(args.name, args.role))
+        print("Store this key now; SI will not show it again.", file=sys.stderr)
+    elif command == ("key", "revoke"):
+        client.revoke_api_key(args.key_id)
+        print(f"Revoked key {args.key_id}", file=sys.stderr)
     elif command == ("agent", "delete"):
         client.delete_agent(args.agent_id)
         print(f"Deleted agent {args.agent_id}", file=sys.stderr)

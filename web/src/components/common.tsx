@@ -90,11 +90,11 @@ export function useAction() {
   return { busy, error, notice, perform, setError, setNotice };
 }
 
-/** Two-step button for destructive actions. */
-export function ConfirmButton({ label, confirm, onConfirm, disabled }: { label: string; confirm: string; onConfirm: () => void; disabled?: boolean }) {
+/** Two-step button for destructive actions; `name` tells repeated buttons apart for assistive technology. */
+export function ConfirmButton({ label, confirm, onConfirm, disabled, name }: { label: string; confirm: string; onConfirm: () => void; disabled?: boolean; name?: string }) {
   const [asking, setAsking] = useState(false);
-  if (!asking) return <button type="button" className="danger" disabled={disabled} onClick={() => setAsking(true)}>{label}</button>;
-  return <span className="confirm" role="group" aria-label={label}>
+  if (!asking) return <button type="button" className="danger" aria-label={name} disabled={disabled} onClick={() => setAsking(true)}>{label}</button>;
+  return <span className="confirm" role="group" aria-label={name ?? label}>
     <button type="button" className="danger solid" disabled={disabled} onClick={() => { setAsking(false); onConfirm(); }}>{confirm}</button>
     <button type="button" autoFocus onClick={() => setAsking(false)}>Go back</button>
   </span>;

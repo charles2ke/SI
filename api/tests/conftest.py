@@ -25,6 +25,12 @@ class FakeRedis:
     async def get(self, key):
         return self.values.get(key)
 
+    async def mget(self, keys):
+        # Quota keys look like si:{project}:<counter>:<window>; counters here are global.
+        counters = {"rate": self.rate, "tokens": self.usage[0], "cost": self.usage[1],
+                    "http-rate": self.http_rate}
+        return [self.values.get(key, counters.get(key.split(":")[2])) for key in keys]
+
     async def set(self, key, value, **kwargs):
         self.values[key] = value
 

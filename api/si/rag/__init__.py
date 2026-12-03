@@ -128,16 +128,18 @@ class RAGService:
         if found != set(collection_ids):
             raise ValueError("Collection not found in project")
 
-    async def ingest(
-        self, project_id: str, collection_id: str, filename: str, data: bytes
-    ) -> int:
-        from si.db import Chunk
+    async def add_document(
+        self, project_id: str, collection_id: str, filename: str, data: bytes,
+        *, name: str | None = None, source: str = "upload",
+    ) -> Any:
+        """Index a document and record it; nothing is written unless every chunk embeds."""
+        from si.db import Chunk, Document
 
         started = time.monotonic()
         self._collections(project_id, [collection_id])
         pieces = chunk_text(parse_document(filename, data))
         # Bound embedding batches, not one provider request per document.
-        staged = []
+        embedded = []
         for start in range(0, len(pieces), 64):
             batch = pieces[start : start + 64]
             vectors = await self._embed(project_id, batch)
@@ -145,23 +147,40 @@ class RAGService:
                 raise ValueError("Embedding count does not match input")
             for piece, vector in zip(batch, vectors, strict=True):
                 self._validate_vector(vector)
-                staged.append(
-                    Chunk(
-                        project_id=project_id,
-                        collection_id=collection_id,
-                        text=piece,
-                        embedding=vector,
-                    )
-                )
-        self.session.add_all(staged)
+                embedded.append((piece, vector))
+        document = Document(
+            project_id=project_id, collection_id=collection_id, name=name or filename,
+            source=source, bytes=len(data), chunks=len(embedded),
+        )
+        self.session.add(document)
+        # Chunks reference the document row, so it must be inserted first.
+        self.session.flush()
+        self.session.add_all(
+            Chunk(
+                project_id=project_id,
+                collection_id=collection_id,
+                document_id=document.id,
+                text=piece,
+                embedding=vector,
+            )
+            for piece, vector in embedded
+        )
         self._span(
-            project_id, "ingestion", filename[:200], started,
-            {"collection_id": collection_id, "bytes": len(data)}, {"chunks": len(staged)},
+            project_id, "ingestion", document.name[:200], started,
+            {"collection_id": collection_id, "document_id": document.id, "bytes": len(data)},
+            {"chunks": len(embedded)},
         )
         self.session.commit()
-        return len(staged)
+        return document
 
-    async def ingest_url(self, project_id: str, collection_id: str, url: str) -> int:
+    async def ingest(
+        self, project_id: str, collection_id: str, filename: str, data: bytes
+    ) -> int:
+        document = await self.add_document(project_id, collection_id, filename, data)
+        return document.chunks
+
+    async def import_url(self, project_id: str, collection_id: str, url: str) -> Any:
+        """Fetch an allowlisted page and record it as a document named by its URL."""
         self._collections(project_id, [collection_id])
         data, content_type = await safe_fetch(
             url, allowed_hosts=allowed_hosts(), max_bytes=MAX_DOCUMENT_BYTES
@@ -169,12 +188,30 @@ class RAGService:
         filename = "document.pdf" if "application/pdf" in content_type else "document.html"
         if content_type.startswith("text/plain"):
             filename = "document.txt"
-        return await self.ingest(project_id, collection_id, filename, data)
+        return await self.add_document(
+            project_id, collection_id, filename, data, name=url, source="url",
+        )
+
+    async def ingest_url(self, project_id: str, collection_id: str, url: str) -> int:
+        document = await self.import_url(project_id, collection_id, url)
+        return document.chunks
 
     @staticmethod
     def _validate_vector(vector: list[float]) -> None:
         if len(vector) != 64 or not all(math.isfinite(value) for value in vector):
             raise ValueError("Expected a finite 64-dimensional embedding")
+
+    def _document_names(self, document_ids: set[Any]) -> dict[Any, str]:
+        from si.db import Document
+
+        if not document_ids:
+            return {}
+        return {
+            identifier: name
+            for identifier, name in self.session.execute(
+                select(Document.id, Document.name).where(Document.id.in_(document_ids))
+            )
+        }
 
     async def search(
         self,
@@ -259,12 +296,16 @@ class RAGService:
             [[row.id for row in semantic], [row.id for row in lexical]], limit=candidates
         )
         results = [
-            {"id": identifier, "text": by_id[identifier].text, "score": score}
+            {"id": identifier, "text": by_id[identifier].text, "score": score,
+             "document_id": by_id[identifier].document_id}
             for identifier, score in ranked
         ]
         if self.reranker:
             results = self.reranker(query, results)
         results = results[:limit]
+        names = self._document_names({row.get("document_id") for row in results} - {None})
+        for row in results:
+            row["document_name"] = names.get(row.get("document_id"))
         self._span(
             project_id, "retrieval", "hybrid_search", started,
             {"collection_ids": collection_ids, "query": query, "limit": limit},

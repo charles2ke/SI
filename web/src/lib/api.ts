@@ -13,7 +13,8 @@ export class Api {
       const body = await response.text();
       try { const value = JSON.parse(body); detail = typeof value.detail === "string" ? value.detail : JSON.stringify(value.detail || value.error || value); }
       catch { detail = body || detail; }
-      throw new Error(`API ${response.status}: ${detail}`);
+      const retry = response.status === 429 ? response.headers.get("Retry-After") : null;
+      throw new Error(`API ${response.status}: ${detail}${retry && /^\d+$/.test(retry) ? ` (retry after ${retry}s)` : ""}`);
     }
     return response;
   }

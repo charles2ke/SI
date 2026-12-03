@@ -96,6 +96,7 @@ def test_http_reads_are_rate_limited(client, redis):
     redis.http_rate = settings.rate_limit
     response = client.get("/v1/agents")
     assert response.status_code == 429
+    assert 1 <= int(response.headers["retry-after"]) <= 60
     assert redis.usage == [0, 0]
 
 

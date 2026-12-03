@@ -93,8 +93,8 @@ async def test_reranker(rag):
 
 async def test_postgres_hybrid_uses_separate_vector_and_lexical_rankings():
     statements = []
-    first = SimpleNamespace(id="semantic", text="meaning")
-    second = SimpleNamespace(id="lexical", text="query")
+    first = SimpleNamespace(id="semantic", text="meaning", document_id=None)
+    second = SimpleNamespace(id="lexical", text="query", document_id=None)
     results = iter([["collection"], [first, second], [second]])
 
     class Results(list):
@@ -190,10 +190,15 @@ def test_rag_http_api_ingest_search(client, redis):
         files={"file": ("notes.txt", b"SI supports retrieval", "text/plain")},
     )
     assert uploaded.status_code == 200, uploaded.text
-    assert uploaded.json() == {"chunks": 1}
+    document = uploaded.json()["document"]
+    assert uploaded.json()["chunks"] == 1
+    assert (document["name"], document["source"], document["chunks"]) == ("notes.txt", "upload", 1)
+    assert document["bytes"] == len(b"SI supports retrieval")
     found = client.post(
         f"/v1/collections/{collection['id']}/search", json={"query": "retrieval"}
     )
     assert found.status_code == 200, found.text
     assert found.json()[0]["text"] == "SI supports retrieval"
+    assert found.json()[0]["document_id"] == document["id"]
+    assert found.json()[0]["document_name"] == "notes.txt"
     assert redis.usage[0] > 0

@@ -22,3 +22,9 @@ def test_untrusted_origin_is_rejected():
     })
     assert response.status_code == 400
     assert "access-control-allow-origin" not in response.headers
+
+
+def test_console_can_read_retry_after():
+    response = TestClient(app).get("/health", headers={"Origin": "http://localhost:3000"})
+    assert response.headers["access-control-allow-origin"] == "http://localhost:3000"
+    assert "retry-after" in response.headers["access-control-expose-headers"].lower()

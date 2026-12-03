@@ -2,14 +2,20 @@
 
 import { useEffect, useRef, useState } from "react";
 import { list, type Api, type Row } from "@/lib/api";
-import { ConfirmButton, ErrorBox, Notice, ResourceStatus, plural, segment, useAction, useResource } from "@/components/common";
+import { ConfirmButton, ErrorBox, Notice, ResourceStatus, clip, plural, segment, time, useAction, useResource } from "@/components/common";
 
 const chunks = (collection: Row | undefined) => typeof collection?.chunks === "number" ? plural(collection.chunks, "chunk") : "";
+const documentCount = (collection: Row | undefined) => typeof collection?.documents === "number" ? plural(collection.documents, "document") : "";
+function size(value: unknown) {
+  const bytes = Number(value) || 0;
+  return bytes < 1024 ? `${bytes} B` : bytes < 1024 ** 2 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+}
 
 export function Knowledge({ api }: { api: Api }) {
   const collections = useResource(api, "/v1/collections");
   const [id, setId] = useState("");
   const [name, setName] = useState("");
+  const [renaming, setRenaming] = useState<string | null>(null);
   const [url, setUrl] = useState("");
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState("5");
@@ -21,11 +27,19 @@ export function Knowledge({ api }: { api: Api }) {
   useEffect(() => { selectedRef.current = selected; }, [selected]);
   const collection = collections.rows.find(row => String(row.id) === selected);
   const base = `/v1/collections/${segment(selected)}`;
+  const documents = useResource(api, selected ? `${base}/documents` : null);
+  const tracked = documents.rows.reduce((total, row) => total + (Number(row.chunks) || 0), 0);
+  // Compare only settled counts; mid-refresh, one list can be newer than the other.
+  const untracked = typeof collection?.chunks === "number" && documents.value !== null && !documents.loading && !collections.loading ? collection.chunks - tracked : 0;
 
   function choose(next: string) {
     searchRequest.current += 1;
     selectedRef.current = next || String(collections.rows[0]?.id || "");
-    setId(next); setResults(null); action.setError(""); action.setNotice("");
+    setId(next); setResults(null); setRenaming(null); action.setError(""); action.setNotice("");
+  }
+  /** Refresh counts, and the document list if the user is still looking at the changed collection. */
+  async function refreshAfter(target: string) {
+    await Promise.all([collections.refresh(), selectedRef.current === target ? documents.refresh() : undefined]);
   }
   function create() {
     void action.perform(async () => {
@@ -35,21 +49,40 @@ export function Knowledge({ api }: { api: Api }) {
       return `Created ${String(created.name)}.`;
     });
   }
+  function rename() {
+    const next = (renaming ?? "").trim();
+    void action.perform(async () => {
+      const updated = await api.request(base, { method: "PATCH", body: JSON.stringify({ name: next }) }) as Row;
+      setRenaming(null);
+      await collections.refresh();
+      return `Renamed to ${String(updated.name)}.`;
+    });
+  }
   function upload(form: HTMLFormElement) {
     const data = new FormData(form);
+    const target = selected;
     void action.perform(async () => {
       const uploaded = await api.request(`${base}/documents`, { method: "POST", body: data }) as Row;
       form.reset();
-      await collections.refresh();
+      await refreshAfter(target);
       return `Document uploaded. ${plural(Number(uploaded?.chunks ?? 0), "chunk")} indexed.`;
     });
   }
   function importUrl() {
+    const target = selected;
     void action.perform(async () => {
       const imported = await api.request(`${base}/urls`, { method: "POST", body: JSON.stringify({ url }) }) as Row;
       setUrl("");
-      await collections.refresh();
+      await refreshAfter(target);
       return `Imported ${String(imported.url ?? url)}. ${plural(Number(imported.chunks ?? 0), "chunk")} indexed.`;
+    });
+  }
+  function removeDocument(document: Row) {
+    const target = selected;
+    void action.perform(async () => {
+      await api.request(`${base}/documents/${segment(document.id)}`, { method: "DELETE" });
+      await refreshAfter(target);
+      return `Removed ${clip(document.name, 80)}.`;
     });
   }
   function search() {
@@ -79,17 +112,25 @@ export function Knowledge({ api }: { api: Api }) {
       </form>
       <div className="run-section">
         {!collections.loading && !collections.rows.length && <p className="muted">No collections yet.</p>}
-        {collections.rows.map(row => <button key={String(row.id)} className={`list-item ${selected === row.id ? "selected" : ""}`} onClick={() => choose(String(row.id))}><strong>{String(row.name)}</strong><small>{[chunks(row), String(row.id)].filter(Boolean).join(" · ")}</small></button>)}
+        {collections.rows.map(row => <button key={String(row.id)} className={`list-item ${selected === row.id ? "selected" : ""}`} onClick={() => choose(String(row.id))}><strong>{String(row.name)}</strong><small>{[documentCount(row), chunks(row), String(row.id)].filter(Boolean).join(" · ")}</small></button>)}
       </div>
     </div>
     <div className="panel padded">
       <div className="section-heading">
         <h2>{collection ? String(collection.name) : "Explore your knowledge"}</h2>
-        {collection && <ConfirmButton key={selected} label="Delete collection" confirm="Delete collection and chunks" disabled={action.busy} onConfirm={remove} />}
+        {collection && <div className="actions">
+          <button type="button" disabled={action.busy} onClick={() => setRenaming(String(collection.name))}>Rename</button>
+          <ConfirmButton key={selected} label="Delete collection" confirm="Delete collection and chunks" disabled={action.busy} onConfirm={remove} />
+        </div>}
       </div>
+      {collection && renaming !== null && <form className="filters" onSubmit={e => { e.preventDefault(); rename(); }}>
+        <label>New name<input required maxLength={200} value={renaming} onChange={e => setRenaming(e.target.value)} autoFocus /></label>
+        <button className="primary" disabled={action.busy || !renaming.trim()}>Save name</button>
+        <button type="button" className="subtle" onClick={() => setRenaming(null)}>Cancel</button>
+      </form>}
       <ErrorBox error={action.error} /><Notice notice={action.notice} />
       {selected ? <>
-        <p className="muted">{chunks(collection) ? `${chunks(collection)} indexed. ` : ""}Add documents or web pages, then search for relevant passages. Collections used by agents can’t be deleted.</p>
+        <p className="muted">{chunks(collection) ? `${[documentCount(collection), chunks(collection)].filter(Boolean).join(", ")} indexed. ` : ""}Add documents or web pages, then search for relevant passages. Collections used by agents can’t be deleted.</p>
         <form onSubmit={e => { e.preventDefault(); upload(e.currentTarget); }}>
           <label>Document<input type="file" name="file" required /></label>
           <button disabled={action.busy}>Upload document ↑</button>
@@ -98,6 +139,23 @@ export function Knowledge({ api }: { api: Api }) {
           <label>Web page URL <small>Only hosts on the server’s HTTP_ALLOWED_HOSTS allowlist can be fetched.</small><input type="url" required maxLength={8192} value={url} onChange={e => setUrl(e.target.value)} placeholder="https://docs.example.com/guide" /></label>
           <button disabled={action.busy || !url.trim()}>Import URL ↓</button>
         </form>
+        <section className="run-section" aria-label="Documents">
+          <h3>Documents {documents.value !== null && <small>{plural(documents.rows.length, "document")}</small>}</h3>
+          <ResourceStatus {...documents} />
+          {!documents.loading && !documents.error && !documents.rows.length && <p className="muted">No documents yet.</p>}
+          {documents.rows.length > 0 && <div className="table-wrap"><table>
+            <thead><tr><th>Name</th><th className="fit">Source</th><th className="fit">Chunks</th><th className="fit">Size</th><th className="fit">Added</th><th className="fit"><span className="sr-only">Actions</span></th></tr></thead>
+            <tbody>{documents.rows.map(row => <tr key={String(row.id)}>
+              <td>{clip(row.name, 120)}</td>
+              <td className="fit"><span className="badge">{row.source === "url" ? "Web page" : "Upload"}</span></td>
+              <td className="fit">{String(row.chunks ?? 0)}</td>
+              <td className="fit">{size(row.bytes)}</td>
+              <td className="fit">{time(row.created_at)}</td>
+              <td className="fit"><ConfirmButton label="Remove" confirm="Remove document" name={`Remove ${clip(row.name, 80)}`} disabled={action.busy} onConfirm={() => removeDocument(row)} /></td>
+            </tr>)}</tbody>
+          </table></div>}
+          {untracked > 0 && <p className="muted hint">{plural(untracked, "chunk")} {untracked === 1 ? "was" : "were"} indexed before SI tracked documents. They stay searchable and are deleted with the collection.</p>}
+        </section>
         <form className="run-section" onSubmit={e => { e.preventDefault(); search(); }}>
           <div className="two-columns wide-first">
             <label>Search query<input value={query} required maxLength={10000} onChange={e => setQuery(e.target.value)} placeholder="What would you like to find?" /></label>
@@ -109,7 +167,7 @@ export function Knowledge({ api }: { api: Api }) {
           <h3>Results <small>{plural(results.length, "passage")}</small></h3>
           {!results.length && <p className="muted">No matching passages.</p>}
           <ol className="results">{results.map((result, i) => <li key={String(result.id ?? i)}>
-            <span className="badge">Score {typeof result.score === "number" ? result.score.toFixed(3) : "—"}</span><small>{String(result.id ?? "")}</small>
+            <span className="badge">Score {typeof result.score === "number" ? result.score.toFixed(3) : "—"}</span><small>{result.document_name ? clip(result.document_name, 120) : "Indexed before document tracking"}</small>
             <p>{String(result.text ?? "")}</p>
           </li>)}</ol>
         </section>}

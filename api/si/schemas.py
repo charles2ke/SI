@@ -21,6 +21,10 @@ class CollectionCreate(Input):
     name: str = Field(min_length=1, max_length=200)
 
 
+class CollectionUpdate(Input):
+    name: str = Field(min_length=1, max_length=200)
+
+
 class Search(Input):
     query: str = Field(min_length=1, max_length=10000)
     limit: int = Field(default=5, ge=1, le=50)

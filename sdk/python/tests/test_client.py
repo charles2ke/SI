@@ -260,3 +260,133 @@ def test_cli_run_actions_exit_codes(monkeypatch, capsys, argv, run, code):
         assert path == f"/v1/runs/r1/{argv[1]}"
     if run["status"] == "waiting_approval":
         assert "si run approve r1" in output.err
+
+
+def test_account_usage_and_audit_requests():
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path, dict(request.url.params)))
+        return httpx.Response(200, json=[])
+    with client(handler) as sdk:
+        sdk.me()
+        sdk.usage()
+        sdk.audit(action="api_key.", before="a9", limit=5)
+    assert seen == [
+        ("GET", "/v1/me", {}),
+        ("GET", "/v1/usage", {}),
+        ("GET", "/v1/audit", {"action": "api_key.", "before": "a9", "limit": "5"}),
+    ]
+
+
+def test_document_and_memory_management_requests():
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content) if request.content else None
+        seen.append((request.method, request.url.raw_path.decode(), body))
+        if request.method == "DELETE" and request.url.path != "/v1/memory":
+            return httpx.Response(204)
+        return httpx.Response(200, json={"deleted": 2} if request.method == "DELETE" else [])
+    with client(handler) as sdk:
+        sdk.rename_collection("c/1", "Renamed")
+        sdk.documents("c/1")
+        assert sdk.delete_document("c/1", "d1") is None
+        sdk.memory("s1", limit=50)
+        sdk.memory_sessions()
+        assert sdk.delete_memory("m1") is None
+        assert sdk.clear_memory("s1", include_long_term=True) == {"deleted": 2}
+    assert seen == [
+        ("PATCH", "/v1/collections/c%2F1", {"name": "Renamed"}),
+        ("GET", "/v1/collections/c%2F1/documents", None),
+        ("DELETE", "/v1/collections/c%2F1/documents/d1", None),
+        ("GET", "/v1/memory?session_id=s1&limit=50", None),
+        ("GET", "/v1/memory/sessions?limit=100", None),
+        ("DELETE", "/v1/memory/m1", None),
+        ("DELETE", "/v1/memory?session_id=s1&include_long_term=true", None),
+    ]
+
+
+def test_errors_expose_status_and_retry_after():
+    limited = httpx.Response(429, headers={"Retry-After": "30"}, json={"detail": "Slow down"})
+    with client(lambda _: limited) as sdk, pytest.raises(SIError, match="retry after 30s") as raised:
+        sdk.usage()
+    assert (raised.value.status_code, raised.value.retry_after) == (429, 30)
+    with (
+        client(lambda _: httpx.Response(404, json={"detail": "Missing"})) as sdk,
+        pytest.raises(SIError) as raised,
+    ):
+        sdk.me()
+    assert (raised.value.status_code, raised.value.retry_after) == (404, None)
+    assert "retry after" not in str(raised.value)
+
+
+def test_cli_account_and_audit_commands(monkeypatch, capsys):
+    def handler(request):
+        if request.url.path == "/v1/audit":
+            assert dict(request.url.params) == {"action": "api_key.", "key_id": "k1", "limit": "5"}
+            return httpx.Response(200, json=[{"action": "api_key.create"}])
+        return httpx.Response(200, json={"path": request.url.path})
+    code, output = run_cli(monkeypatch, capsys, handler,
+                           "audit", "--action", "api_key.", "--key", "k1", "--limit", "5")
+    assert code == 0 and json.loads(output.out) == [{"action": "api_key.create"}]
+    for command, path in [("whoami", "/v1/me"), ("usage", "/v1/usage")]:
+        code, output = run_cli(monkeypatch, capsys, handler, command)
+        assert code == 0 and json.loads(output.out) == {"path": path}
+
+
+def test_cli_key_memory_and_document_commands(monkeypatch, capsys):
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content) if request.content else None
+        requests.append((request.method, request.url.path, dict(request.url.params), body))
+        if request.method == "DELETE" and request.url.path != "/v1/memory":
+            return httpx.Response(204)
+        if request.url.path == "/v1/api-keys":
+            return httpx.Response(201, json={"id": "k2", "key": "si_secret"})
+        return httpx.Response(200, json={"deleted": 3})
+
+    code, output = run_cli(monkeypatch, capsys, handler, "key", "create", "ci", "--role", "viewer")
+    assert code == 0 and json.loads(output.out)["key"] == "si_secret"
+    assert "will not show it again" in output.err
+    for argv, message in [(["key", "revoke", "k2"], "Revoked key k2"),
+                          (["memory", "delete", "m1"], "Deleted memory m1"),
+                          (["collection", "delete-document", "c1", "d1"], "Deleted document d1")]:
+        code, output = run_cli(monkeypatch, capsys, handler, *argv)
+        assert (code, output.out) == (0, "") and message in output.err
+    code, output = run_cli(monkeypatch, capsys, handler,
+                           "memory", "clear", "s1", "--include-long-term")
+    assert code == 0 and json.loads(output.out) == {"deleted": 3}
+    assert requests == [
+        ("POST", "/v1/api-keys", {}, {"name": "ci", "role": "viewer"}),
+        ("DELETE", "/v1/api-keys/k2", {}, None),
+        ("DELETE", "/v1/memory/m1", {}, None),
+        ("DELETE", "/v1/collections/c1/documents/d1", {}, None),
+        ("DELETE", "/v1/memory", {"session_id": "s1", "include_long_term": "true"}, None),
+    ]
+
+
+def test_cli_agent_create_from_file_and_partial_update(monkeypatch, capsys, tmp_path):
+    definition = tmp_path / "agent.json"
+    definition.write_text(json.dumps({"name": "From file", "tools": ["calculator"]}))
+    sent = []
+
+    def handler(request):
+        sent.append((request.method, request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"id": "a1"})
+    code, _ = run_cli(monkeypatch, capsys, handler,
+                      "agent", "create", "--file", str(definition), "--max-steps", "3")
+    assert code == 0
+    code, _ = run_cli(monkeypatch, capsys, handler,
+                      "agent", "update", "a1", "--name", "Renamed", "--no-tools")
+    assert code == 0
+    assert sent == [
+        ("POST", "/v1/agents", {"name": "From file", "tools": ["calculator"], "max_steps": 3}),
+        ("PATCH", "/v1/agents/a1", {"name": "Renamed", "tools": []}),
+    ]
+    code, output = run_cli(monkeypatch, capsys, handler, "agent", "create")
+    assert code == 2 and "name required" in output.err
+    code, output = run_cli(monkeypatch, capsys, handler, "agent", "update", "a1")
+    assert code == 2 and "Nothing to update" in output.err
+    assert len(sent) == 2

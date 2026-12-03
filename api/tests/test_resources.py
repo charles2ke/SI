@@ -4,7 +4,7 @@ from pathlib import Path
 import httpx2
 from sqlalchemy import create_engine, func, inspect, select, text
 
-from si.db import Agent, Audit, Chunk, EvalRun, Run, Span
+from si.db import Agent, Audit, Chunk, Document, EvalRun, Run, Span
 
 VIEWER = {"x-api-key": "viewer"}
 OTHER = {"x-api-key": "other"}
@@ -105,10 +105,12 @@ def test_collection_get_counts_and_delete(client, database):
     used = client.post("/v1/collections", json={"name": "Used"}).json()
     empty = client.post("/v1/collections", json={"name": "Empty"}).json()
     ingest_text(client, used["id"], "SI keeps knowledge local.")
-    assert client.get(f"/v1/collections/{used['id']}").json()["chunks"] == 1
+    detail = client.get(f"/v1/collections/{used['id']}").json()
+    assert (detail["chunks"], detail["documents"]) == (1, 1)
     assert client.get(f"/v1/collections/{used['id']}", headers=OTHER).status_code == 404
-    listed = {item["id"]: item["chunks"] for item in client.get("/v1/collections").json()}
-    assert listed == {used["id"]: 1, empty["id"]: 0}
+    listed = {item["id"]: (item["chunks"], item["documents"])
+              for item in client.get("/v1/collections").json()}
+    assert listed == {used["id"]: (1, 1), empty["id"]: (0, 0)}
 
     agent = client.post("/v1/agents", json={"name": "Reader", "collection_ids": [used["id"]]}).json()
     conflict = client.delete(f"/v1/collections/{used['id']}")
@@ -121,7 +123,95 @@ def test_collection_get_counts_and_delete(client, database):
     assert client.get(f"/v1/collections/{used['id']}").status_code == 404
     with database() as session:
         assert session.scalar(select(func.count()).select_from(Chunk)) == 0
+        assert session.scalar(select(func.count()).select_from(Document)) == 0
     assert "collection.delete" in actions(database)
+
+
+def test_collections_can_be_renamed(client, database):
+    collection = client.post("/v1/collections", json={"name": "Draft"}).json()
+    path = f"/v1/collections/{collection['id']}"
+    assert client.patch(path, json={"name": "Final"}, headers=VIEWER).status_code == 403
+    assert client.patch(path, json={"name": "Final"}, headers=OTHER).status_code == 404
+    assert client.patch(path, json={"name": ""}).status_code == 422
+    assert client.patch(path, json={"name": "Final", "chunks": 9}).status_code == 422
+    renamed = client.patch(path, json={"name": "Final"})
+    assert renamed.status_code == 200, renamed.text
+    assert (renamed.json()["name"], renamed.json()["documents"]) == ("Final", 0)
+    assert client.get(path).json()["name"] == "Final"
+    assert "collection.update" in actions(database)
+
+
+def test_documents_are_listed_and_removed_individually(client, database):
+    collection = client.post("/v1/collections", json={"name": "Docs"}).json()
+    path = f"/v1/collections/{collection['id']}/documents"
+
+    def upload(name, content):
+        response = client.post(path, files={"file": (name, content, "text/plain")})
+        assert response.status_code == 200, response.text
+        return response.json()["document"]
+
+    first = upload("alpha.txt", b"Alpha facts")
+    second = upload("beta.txt", b"Beta facts")
+    assert [item["id"] for item in client.get(path, headers=VIEWER).json()] == [
+        second["id"], first["id"]]
+    assert client.get(path, headers=OTHER).status_code == 404
+
+    elsewhere = client.post("/v1/collections", json={"name": "Elsewhere"}).json()
+    assert client.delete(
+        f"/v1/collections/{elsewhere['id']}/documents/{first['id']}").status_code == 404
+    assert client.delete(f"{path}/{first['id']}", headers=VIEWER).status_code == 403
+    assert client.delete(f"{path}/{first['id']}", headers=OTHER).status_code == 404
+    assert client.delete(f"{path}/{first['id']}").status_code == 204
+    assert client.delete(f"{path}/{first['id']}").status_code == 404
+
+    assert [item["name"] for item in client.get(path).json()] == ["beta.txt"]
+    detail = client.get(f"/v1/collections/{collection['id']}").json()
+    assert (detail["documents"], detail["chunks"]) == (1, 1)
+    hits = client.post(f"/v1/collections/{collection['id']}/search",
+                       json={"query": "facts"}).json()
+    assert [(hit["document_id"], hit["document_name"]) for hit in hits] == [
+        (second["id"], "beta.txt")]
+    assert "document.delete" in actions(database)
+
+
+def test_memory_sessions_can_be_browsed_and_forgotten(client, database):
+    def remember(session_id, content, long_term=False, headers=None):
+        response = client.post("/v1/memory", headers=headers, json={
+            "session_id": session_id, "content": content, "long_term": long_term})
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    first = remember("alpha", "First note")
+    remember("alpha", "Durable preference", long_term=True)
+    remember("beta", "Beta note")
+    remember("gamma", "Foreign", headers=OTHER)
+
+    sessions = client.get("/v1/memory/sessions", headers=VIEWER).json()
+    assert [(item["session_id"], item["memories"], item["long_term"]) for item in sessions] == [
+        ("beta", 1, 0), ("alpha", 2, 1)]
+    assert all(item["last_at"] for item in sessions)
+    assert len(client.get("/v1/memory", params={"session_id": "alpha", "limit": 1}).json()) == 1
+    assert client.get("/v1/memory", params={"session_id": "alpha", "limit": 101}).status_code == 422
+
+    assert client.delete(f"/v1/memory/{first['id']}", headers=VIEWER).status_code == 403
+    assert client.delete(f"/v1/memory/{first['id']}", headers=OTHER).status_code == 404
+    assert client.delete(f"/v1/memory/{first['id']}").status_code == 204
+    assert client.delete(f"/v1/memory/{first['id']}").status_code == 404
+
+    remember("alpha", "Short-lived")
+    assert client.delete("/v1/memory").status_code == 422
+    assert client.delete("/v1/memory", params={"session_id": "alpha"},
+                         headers=VIEWER).status_code == 403
+    assert client.delete("/v1/memory", params={"session_id": "alpha"}).json() == {"deleted": 1}
+    # Long-term memory survives a plain clear and is still shared with other sessions.
+    assert [item["content"] for item in client.get(
+        "/v1/memory", params={"session_id": "beta"}).json()] == ["Durable preference", "Beta note"]
+    assert client.delete("/v1/memory", params={
+        "session_id": "alpha", "include_long_term": True}).json() == {"deleted": 1}
+    assert client.delete("/v1/memory", params={"session_id": "gamma"}).json() == {"deleted": 0}
+    assert client.get("/v1/memory", params={"session_id": "gamma"},
+                      headers=OTHER).json()[0]["content"] == "Foreign"
+    assert {"memory.delete", "memory.clear"} <= actions(database)
 
 
 def test_ingest_url_indexes_fetched_content(client, database, monkeypatch):
@@ -141,7 +231,9 @@ def test_ingest_url_indexes_fetched_content(client, database, monkeypatch):
                        headers=OTHER).status_code == 404
     response = client.post(f"/v1/collections/{collection['id']}/urls", json={"url": url})
     assert response.status_code == 200, response.text
-    assert response.json() == {"chunks": 1, "url": url}
+    body = response.json()
+    assert (body["chunks"], body["url"]) == (1, url)
+    assert (body["document"]["name"], body["document"]["source"]) == (url, "url")
     assert fetched == [(url, {"docs.example.com"})]
     hits = client.post(f"/v1/collections/{collection['id']}/search", json={"query": "Remote"}).json()
     assert hits[0]["text"] == "Remote facts about SI."
@@ -209,13 +301,23 @@ def test_eval_metadata_migration_round_trip(tmp_path, monkeypatch):
         connection.execute(text(
             "INSERT INTO eval_runs (id, project_id, results, score, status) "
             "VALUES ('old', 'p', '[]', 1, 'completed')"))
+        connection.execute(text("INSERT INTO collections (id, project_id, name) VALUES ('c', 'p', 'C')"))
+        connection.execute(text(
+            "INSERT INTO chunks (id, project_id, collection_id, text, embedding) "
+            "VALUES ('k', 'p', 'c', 'legacy', '[0]')"))
     command.upgrade(config, "head")
     assert "claim_id" in {column["name"] for column in inspect(engine).get_columns("runs")}
     with engine.connect() as connection:
         row = connection.execute(text("SELECT config, created_at FROM eval_runs")).one()
+        # Chunks indexed before documents were tracked keep a null document.
+        assert connection.execute(text("SELECT document_id FROM chunks")).scalar_one() is None
     assert (json.loads(row.config), row.created_at) == ({}, None)
     command.downgrade(config, "0001")
     columns = {column["name"] for column in inspect(engine).get_columns("eval_runs")}
     assert columns == {"id", "project_id", "results", "score", "status"}
     assert "claim_id" not in {column["name"] for column in inspect(engine).get_columns("runs")}
+    assert "documents" not in inspect(engine).get_table_names()
+    assert "document_id" not in {column["name"] for column in inspect(engine).get_columns("chunks")}
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT text FROM chunks")).scalar_one() == "legacy"
     engine.dispose()

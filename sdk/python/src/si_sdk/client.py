@@ -14,7 +14,14 @@ PENDING_RUN_STATUSES = frozenset({"queued", "running", "cancelling"})
 
 
 class SIError(RuntimeError):
-    pass
+    """An SI failure. API errors carry the HTTP status and any Retry-After seconds."""
+
+    def __init__(
+        self, message: str, *, status_code: int | None = None, retry_after: int | None = None,
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
 
 
 def _segment(value: str) -> str:
@@ -55,7 +62,13 @@ class Client:
     @staticmethod
     def _check(response: httpx.Response) -> None:
         if response.is_error:
-            raise SIError(f"SI returned HTTP {response.status_code}: {response.text[:1000]}")
+            header = response.headers.get("retry-after", "")
+            retry_after = int(header) if header.isdigit() else None
+            hint = f" (retry after {retry_after}s)" if retry_after is not None else ""
+            raise SIError(
+                f"SI returned HTTP {response.status_code}: {response.text[:1000]}{hint}",
+                status_code=response.status_code, retry_after=retry_after,
+            )
 
     def request(self, method: str, path: str, **kwargs: Any) -> Any:
         response = self.http.request(method, path, **kwargs)
@@ -80,6 +93,27 @@ class Client:
 
     def models(self) -> Any:
         return self.request("GET", "/v1/models")
+
+    def me(self) -> dict[str, Any]:
+        """The calling key's id, name, role, and project."""
+        return self.request("GET", "/v1/me")
+
+    def usage(self) -> dict[str, Any]:
+        """This month's token/cost budgets and the current per-minute rate windows."""
+        return self.request("GET", "/v1/usage")
+
+    def audit(
+        self, *, action: str | None = None, key_id: str | None = None,
+        resource_id: str | None = None, before: str | None = None, limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Admin only. Newest first; ``action`` matches a prefix such as ``"api_key."``.
+
+        Pass the last entry's id as ``before`` to fetch the next, older page.
+        """
+        filters = {"action": action, "key_id": key_id, "resource_id": resource_id,
+                   "before": before}
+        params = {name: value for name, value in filters.items() if value is not None}
+        return self.request("GET", "/v1/audit", params={**params, "limit": limit})
 
     def chat(self, content: str, model: str = "mock", **options: Any) -> dict[str, Any]:
         return self.request(
@@ -108,8 +142,24 @@ class Client:
     def create_collection(self, name: str) -> dict[str, Any]:
         return self.request("POST", "/v1/collections", json={"name": name})
 
+    def rename_collection(self, collection_id: str, name: str) -> dict[str, Any]:
+        return self.request(
+            "PATCH", f"/v1/collections/{_segment(collection_id)}", json={"name": name},
+        )
+
     def delete_collection(self, collection_id: str) -> None:
         self.request("DELETE", f"/v1/collections/{_segment(collection_id)}")
+
+    def documents(self, collection_id: str) -> list[dict[str, Any]]:
+        """Documents indexed into a collection, newest first."""
+        return self.request("GET", f"/v1/collections/{_segment(collection_id)}/documents")
+
+    def delete_document(self, collection_id: str, document_id: str) -> None:
+        """Remove a document and its chunks from search."""
+        self.request(
+            "DELETE",
+            f"/v1/collections/{_segment(collection_id)}/documents/{_segment(document_id)}",
+        )
 
     def ingest(self, collection_id: str, file: str | Path) -> Any:
         path = Path(file)
@@ -219,14 +269,33 @@ class Client:
         )
         return self._settled(self.wait_for_run(run, timeout=timeout)) if wait else run
 
-    def memory(self, session_id: str) -> Any:
-        return self.request("GET", "/v1/memory", params={"session_id": session_id})
+    def memory(self, session_id: str, limit: int | None = None) -> Any:
+        """A session's newest memories plus long-term ones, oldest first (20 by default)."""
+        params: dict[str, Any] = {"session_id": session_id}
+        if limit is not None:
+            params["limit"] = limit
+        return self.request("GET", "/v1/memory", params=params)
+
+    def memory_sessions(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Sessions that hold memory, most recently active first."""
+        return self.request("GET", "/v1/memory/sessions", params={"limit": limit})
 
     def remember(
         self, session_id: str, content: str, *, role: str = "user", long_term: bool = False,
     ) -> Any:
         return self.request("POST", "/v1/memory", json={
             "session_id": session_id, "content": content, "role": role, "long_term": long_term,
+        })
+
+    def delete_memory(self, memory_id: str) -> None:
+        self.request("DELETE", f"/v1/memory/{_segment(memory_id)}")
+
+    def clear_memory(
+        self, session_id: str, *, include_long_term: bool = False,
+    ) -> dict[str, Any]:
+        """Delete a session's memories; long-term ones are kept unless included."""
+        return self.request("DELETE", "/v1/memory", params={
+            "session_id": session_id, "include_long_term": include_long_term,
         })
 
     def traces(self, run_id: str | None = None, kind: str | None = None) -> Any:

@@ -7,20 +7,24 @@ import { Empty } from "@/components/common";
 import { Playground } from "@/components/playground";
 import { Agents } from "@/components/agents";
 import { Knowledge } from "@/components/knowledge";
+import { MemoryView } from "@/components/memory";
 import { Prompts } from "@/components/prompts";
 import { Traces } from "@/components/traces";
 import { Evals } from "@/components/evals";
+import { Settings } from "@/components/settings";
 
-const tabs = ["Playground", "Agents", "Knowledge", "Prompts", "Traces", "Evals"] as const;
+const tabs = ["Playground", "Agents", "Knowledge", "Memory", "Prompts", "Traces", "Evals", "Settings"] as const;
 type Tab = (typeof tabs)[number];
-const icons: Record<Tab, string> = { Playground: "◈", Agents: "⌘", Knowledge: "▤", Prompts: "¶", Traces: "≋", Evals: "◎" };
+const icons: Record<Tab, string> = { Playground: "◈", Agents: "⌘", Knowledge: "▤", Memory: "∞", Prompts: "¶", Traces: "≋", Evals: "◎", Settings: "⚙\uFE0E" };
 const descriptions: Record<Tab, string> = {
   Playground: "A space to explore your models. Start a conversation.",
   Agents: "Give your models a purpose, tools, and room to work.",
   Knowledge: "Ground your intelligence in your own knowledge.",
+  Memory: "See what your agents remember. Keep what matters, forget the rest.",
   Prompts: "Version your prompts. Render them before you rely on them.",
   Traces: "Follow every step. Understand every outcome.",
   Evals: "Measure what matters before you ship.",
+  Settings: "Your key, your usage, and a record of every change.",
 };
 
 export default function Home() {
@@ -54,9 +58,11 @@ export default function Home() {
             {tab === "Playground" && <Playground api={api} />}
             {tab === "Agents" && <Agents api={api} onTraces={runId => open("Traces", runId)} />}
             {tab === "Knowledge" && <Knowledge api={api} />}
+            {tab === "Memory" && <MemoryView api={api} />}
             {tab === "Prompts" && <Prompts api={api} />}
             {tab === "Traces" && <Traces api={api} runId={traceRun} />}
             {tab === "Evals" && <Evals api={api} />}
+            {tab === "Settings" && <Settings api={api} />}
           </section>}
         <footer>Built for the way you think.<span>SI / OPEN INTELLIGENCE</span></footer>
       </main>
