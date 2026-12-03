@@ -764,6 +764,67 @@ test("browse, add, forget, and clear session memory", async ({ page }, testInfo)
   await expect(page.getByLabel("Session ID")).toHaveValue("");
 });
 
+test("memory mutations lock session navigation and drafts until they finish", async ({ page }) => {
+  let release: (() => void) | undefined;
+  let pending: Promise<void> = Promise.resolve();
+  let reordered = false;
+  let failSave = false;
+  const rows = [
+    { session_id: "session-a", memories: 1, long_term: 0 },
+    { session_id: "session-b", memories: 1, long_term: 0 },
+  ];
+  await mock(page, async (path, method, _body, query) => {
+    if (path === "/v1/memory/sessions") return reordered ? [...rows].reverse() : rows;
+    if (path === "/v1/memory" && method === "GET") return [{ id: "m-1", session_id: query.get("session_id"), role: "user", content: "Existing memory", long_term: false }];
+    if ((path === "/v1/memory" && method !== "GET") || (path === "/v1/memory/m-1" && method === "DELETE")) {
+      await pending;
+      reordered = true;
+      if (method === "POST" && failSave) return new Reply(500, { detail: "Save failed" });
+      return method === "DELETE" && path === "/v1/memory" ? { deleted: 1 } : method === "POST" ? new Reply(201, {}) : new Reply(204);
+    }
+  });
+  await connect(page); await go(page, "Memory");
+  await expect(page.getByRole("heading", { name: "session-a", exact: true })).toBeVisible();
+  const content = page.getByLabel(/^Content/);
+  const sessionId = page.getByLabel("Session ID");
+  const sessionB = page.getByRole("button", { name: /^session-b/ });
+  const clearing = page.getByRole("region", { name: "Clear this session" });
+
+  for (const operation of ["save", "forget", "clear", "failed save"]) {
+    pending = new Promise<void>(resolve => { release = resolve; });
+    failSave = operation === "failed save";
+    await content.fill("Draft for session A");
+    await sessionId.fill("session-c");
+    if (operation === "save" || operation === "failed save") await page.getByRole("button", { name: "Save memory" }).click();
+    if (operation === "forget") {
+      await page.getByRole("button", { name: "Forget “Existing memory”" }).click();
+      await page.getByRole("group", { name: "Forget “Existing memory”" }).getByRole("button", { name: "Forget memory" }).click();
+    }
+    if (operation === "clear") {
+      await clearing.getByRole("button", { name: "Clear session" }).click();
+      await clearing.getByRole("button", { name: "Delete session memories" }).click();
+    }
+    await expect(sessionB).toBeDisabled();
+    await expect(sessionId).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Open session" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Refresh ↻" })).toBeDisabled();
+    await expect(content).toBeDisabled();
+    await expect(page.getByLabel("Role")).toBeDisabled();
+    await expect(page.getByRole("checkbox", { name: /^Long-term/ })).toBeDisabled();
+    await expect(clearing.getByRole("checkbox")).toBeDisabled();
+    release!();
+    await expect(sessionB).toBeEnabled();
+    await expect(page.getByRole("heading", { name: "session-a", exact: true })).toBeVisible();
+    await expect(sessionId).toHaveValue("session-c");
+    await expect(content).toHaveValue(operation === "save" ? "" : "Draft for session A");
+    if (failSave) await expect(page.getByRole("alert").filter({ hasText: "Save failed" })).toBeVisible();
+  }
+  await sessionB.click();
+  await content.fill("Draft for session B");
+  await expect(page.getByRole("heading", { name: "session-b", exact: true })).toBeVisible();
+  await expect(content).toHaveValue("Draft for session B");
+});
+
 test("playground options shape requests and the conversation can be cleared", async ({ page }, testInfo) => {
   const bodies: Body[] = [];
   await mock(page);

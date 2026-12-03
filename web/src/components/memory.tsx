@@ -25,27 +25,29 @@ export function MemoryView({ api }: { api: Api }) {
   // Each action pins its session so the view doesn't jump when the session list changes.
   function add() {
     const session = selected;
+    setChosen(session);
     void action.perform(async () => {
       await api.request("/v1/memory", { method: "POST", body: JSON.stringify({ session_id: session, content: content.trim(), role, long_term: longTerm }) });
-      setChosen(session); setContent(""); setLongTerm(false);
+      setContent(""); setLongTerm(false);
       await reload();
       return "Memory saved.";
     });
   }
   function forget(row: Row) {
     const session = selected;
+    setChosen(session);
     void action.perform(async () => {
       await api.request(`/v1/memory/${segment(row.id)}`, { method: "DELETE" });
-      setChosen(session);
       await reload();
       return "Memory forgotten.";
     });
   }
   function clear() {
     const session = selected;
+    setChosen(session);
     void action.perform(async () => {
       const result = await api.request(`/v1/memory?${new URLSearchParams({ session_id: session, include_long_term: String(includeLongTerm) })}`, { method: "DELETE" }) as Row;
-      setChosen(session); setIncludeLongTerm(false);
+      setIncludeLongTerm(false);
       await reload();
       return `Deleted ${memories(Number(result?.deleted ?? 0))}.`;
     });
@@ -53,16 +55,16 @@ export function MemoryView({ api }: { api: Api }) {
 
   return <div className="split">
     <div className="panel padded">
-      <div className="section-heading"><h2>Sessions</h2><button disabled={sessions.loading} onClick={() => void sessions.refresh()}>Refresh ↻</button></div>
+      <div className="section-heading"><h2>Sessions</h2><button disabled={sessions.loading || action.busy} onClick={() => void sessions.refresh()}>Refresh ↻</button></div>
       <p className="muted">Agent runs with a session ID remember each exchange. Long-term memories are recalled by every session.</p>
-      <form className="filters" onSubmit={e => { e.preventDefault(); open(draft.trim()); setDraft(""); }}>
-        <label>Session ID<input required maxLength={200} value={draft} onChange={e => setDraft(e.target.value)} placeholder="support-42" /></label>
-        <button disabled={!draft.trim()}>Open session</button>
+      <form className="filters" onSubmit={e => { e.preventDefault(); if (!action.busy) { open(draft.trim()); setDraft(""); } }}>
+        <label>Session ID<input required disabled={action.busy} maxLength={200} value={draft} onChange={e => setDraft(e.target.value)} placeholder="support-42" /></label>
+        <button disabled={action.busy || !draft.trim()}>Open session</button>
       </form>
       <ResourceStatus {...sessions} />
       <div className="run-section">
         {!sessions.loading && !sessions.error && !sessions.rows.length && <p className="muted">No memories yet. Run an agent with a session ID, or open a session to add one.</p>}
-        {sessions.rows.map(row => <button key={String(row.session_id)} className={`list-item ${selected === row.session_id ? "selected" : ""}`} onClick={() => open(String(row.session_id))}>
+        {sessions.rows.map(row => <button key={String(row.session_id)} disabled={action.busy} className={`list-item ${selected === row.session_id ? "selected" : ""}`} onClick={() => open(String(row.session_id))}>
           <strong>{String(row.session_id)}</strong>
           <small>{[memories(Number(row.memories ?? 0)), Number(row.long_term) ? `${String(row.long_term)} long-term` : "", time(row.last_at)].filter(Boolean).join(" · ")}</small>
         </button>)}
@@ -82,19 +84,19 @@ export function MemoryView({ api }: { api: Api }) {
           </div>
           <p>{String(row.content ?? "")}</p>
         </li>)}</ol>
-        <form className="run-section" onSubmit={e => { e.preventDefault(); add(); }}>
+        <form className="run-section" onSubmit={e => { e.preventDefault(); if (!action.busy) add(); }}>
           <h3>Add a memory</h3>
-          <label>Content<textarea rows={3} required maxLength={100000} value={content} onChange={e => setContent(e.target.value)} placeholder="The customer prefers email follow-ups." /></label>
+          <label>Content<textarea rows={3} required disabled={action.busy} maxLength={100000} value={content} onChange={e => setContent(e.target.value)} placeholder="The customer prefers email follow-ups." /></label>
           <div className="actions">
-            <label className="inline">Role<select value={role} onChange={e => setRole(e.target.value)}><option value="user">User</option><option value="assistant">Assistant</option></select></label>
-            <label className="check"><input type="checkbox" checked={longTerm} onChange={e => setLongTerm(e.target.checked)} /><span><strong>Long-term</strong><small>Recalled by every session</small></span></label>
+            <label className="inline">Role<select disabled={action.busy} value={role} onChange={e => setRole(e.target.value)}><option value="user">User</option><option value="assistant">Assistant</option></select></label>
+            <label className="check"><input type="checkbox" disabled={action.busy} checked={longTerm} onChange={e => setLongTerm(e.target.checked)} /><span><strong>Long-term</strong><small>Recalled by every session</small></span></label>
           </div>
           <button className="primary" disabled={action.busy || !content.trim()}>Save memory</button>
         </form>
         <section className="run-section" aria-label="Clear this session">
           <h3>Clear this session</h3>
           <p className="muted">Deletes the memories stored in this session. Long-term memories it created stay unless you include them.</p>
-          <label className="check"><input type="checkbox" checked={includeLongTerm} onChange={e => setIncludeLongTerm(e.target.checked)} /><span>Also delete long-term memories created in this session</span></label>
+          <label className="check"><input type="checkbox" disabled={action.busy} checked={includeLongTerm} onChange={e => setIncludeLongTerm(e.target.checked)} /><span>Also delete long-term memories created in this session</span></label>
           <ConfirmButton key={selected} label="Clear session" confirm={includeLongTerm ? "Delete all its memories" : "Delete session memories"} disabled={action.busy} onConfirm={clear} />
         </section>
       </> : <p className="muted">Choose a session, or open one by ID, to see and edit what agents remember.</p>}
