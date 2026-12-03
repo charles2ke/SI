@@ -55,7 +55,7 @@ export function MemoryView({ api }: { api: Api }) {
 
   return <div className="split">
     <div className="panel padded">
-      <div className="section-heading"><h2>Sessions</h2><button disabled={sessions.loading || action.busy} onClick={() => void sessions.refresh()}>Refresh ↻</button></div>
+      <div className="section-heading"><h2>Sessions</h2><button disabled={sessions.loading || action.busy} onClick={() => void reload()}>Refresh ↻</button></div>
       <p className="muted">Agent runs with a session ID remember each exchange. Long-term memories are recalled by every session.</p>
       <form className="filters" onSubmit={e => { e.preventDefault(); if (!action.busy) { open(draft.trim()); setDraft(""); } }}>
         <label>Session ID<input required disabled={action.busy} maxLength={200} value={draft} onChange={e => setDraft(e.target.value)} placeholder="support-42" /></label>
@@ -74,7 +74,7 @@ export function MemoryView({ api }: { api: Api }) {
       <h2>{selected || "Conversation memory"}</h2>
       <ErrorBox error={action.error} /><Notice notice={action.notice} />
       {selected ? <>
-        <p className="muted">{summary ? `${memories(Number(summary.memories ?? 0))} stored in this session. ` : "Nothing stored in this session yet. "}Agents recall the newest memories of their session plus long-term ones; this shows up to {LIMIT}, oldest first.</p>
+        <p className="muted">{summary ? `${memories(Number(summary.memories ?? 0))} stored in this session. ` : "Session memory count unavailable. "}Agents recall the newest memories of their session plus long-term ones; this shows up to {LIMIT}, oldest first.</p>
         <ResourceStatus {...recalled} />
         {!recalled.loading && !recalled.error && !recalled.rows.length && <p className="muted">Nothing to recall.</p>}
         <ol className="results memories" aria-label="Recalled memories">{recalled.rows.map(row => <li key={String(row.id)}>

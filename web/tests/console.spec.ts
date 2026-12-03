@@ -753,7 +753,7 @@ test("browse, add, forget, and clear session memory", async ({ page }, testInfo)
   await expect(page.getByRole("status").filter({ hasText: "Deleted" })).toHaveText("Deleted 3 memories.");
   await expect(session("support-42")).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "support-42", exact: true })).toBeVisible();
-  await expect(page.getByText("Nothing stored in this session yet.")).toBeVisible();
+  await expect(page.getByText("Session memory count unavailable.")).toBeVisible();
   await expect(recalled).toHaveCount(1);
   await expect(recalled.first()).toContainText("long-term · from onboarding");
   await expect(clearing.getByRole("checkbox")).not.toBeChecked();
@@ -762,6 +762,36 @@ test("browse, add, forget, and clear session memory", async ({ page }, testInfo)
   await page.getByRole("button", { name: "Open session" }).click();
   await expect(page.getByRole("heading", { name: "support-99", exact: true })).toBeVisible();
   await expect(page.getByLabel("Session ID")).toHaveValue("");
+});
+
+test("refresh reloads recalled memories and unknown sessions have no empty count", async ({ page }) => {
+  let added = false;
+  const sessions = Array.from({ length: 100 }, (_, i) => ({ session_id: `session-${i}`, memories: 1, long_term: 0 }));
+  await mock(page, (path, method, _body, query) => {
+    if (path === "/v1/memory/sessions") return sessions;
+    if (path === "/v1/memory" && method === "GET") {
+      const session = query.get("session_id");
+      const entries = [{ id: "m-1", session_id: session, role: "user", content: "Existing memory", long_term: false }];
+      if (session === "session-0" && added) entries.push({ id: "m-2", session_id: session, role: "user", content: "New memory", long_term: false });
+      return entries;
+    }
+  });
+  await connect(page); await go(page, "Memory");
+  await expect(page.getByRole("heading", { name: "session-0", exact: true })).toBeVisible();
+  const recalled = page.getByRole("list", { name: "Recalled memories" });
+  await expect(recalled).toContainText("Existing memory");
+  added = true;
+  sessions[0].memories = 2;
+  await page.getByRole("button", { name: "Refresh ↻" }).click();
+  await expect(page.getByText("2 memories stored in this session.")).toBeVisible();
+  await expect(recalled).toContainText("New memory");
+
+  await page.getByLabel("Session ID").fill("session-old");
+  await page.getByRole("button", { name: "Open session" }).click();
+  await expect(page.getByRole("heading", { name: "session-old", exact: true })).toBeVisible();
+  await expect(page.getByText("Session memory count unavailable.")).toBeVisible();
+  await expect(recalled).toContainText("Existing memory");
+  await expect(page.getByText("Nothing stored in this session yet.")).toHaveCount(0);
 });
 
 test("memory mutations lock session navigation and drafts until they finish", async ({ page }) => {
