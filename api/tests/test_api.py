@@ -28,6 +28,29 @@ def test_models_and_chat_stream(client):
     assert client.get("/v1/traces").json()
 
 
+def test_trace_content_can_be_disabled(client, monkeypatch):
+    from dataclasses import replace
+
+    from si.config import settings
+
+    monkeypatch.setattr("si.tracing.settings", replace(settings, trace_content=False))
+    body = {"model": "mock", "messages": [{"role": "user", "content": "classified plans"}]}
+    assert client.post("/v1/chat/completions", json=body).status_code == 200
+    agent = client.post("/v1/agents", json={"name": "Quiet"}).json()
+    client.post(f"/v1/agents/{agent['id']}/runs", json={"input": "classified plans", "background": False})
+    collection = client.post("/v1/collections", json={"name": "Vault"}).json()
+    assert client.post(f"/v1/collections/{collection['id']}/search",
+                       json={"query": "classified plans"}).status_code == 200
+    spans = client.get("/v1/traces").json()
+    model = next(span for span in spans if span["kind"] == "model")
+    assert model["inputs"] == model["outputs"] == {"redacted": True}
+    assert model["tokens"] > 0
+    assert {"model": "mock", "redacted": True} in [span["outputs"] for span in spans]
+    retrieval = next(span for span in spans if span["kind"] == "retrieval")
+    assert retrieval["inputs"] == {"collection_ids": [collection["id"]], "limit": 5, "redacted": True}
+    assert "classified" not in json.dumps(spans)
+
+
 def test_models_only_lists_configured_providers(client, monkeypatch):
     for variable in (
         "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",

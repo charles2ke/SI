@@ -48,13 +48,20 @@ and Ergo requests send `max_completion_tokens`. Ergo requests also send
 `reasoning_effort` and never `temperature`.
 
 The API derives project scope from a hashed API key, not a client-supplied project ID.
+Keys are stored as HMAC-SHA256 hashes keyed by `SI_KEY_HASH_SECRET`, may expire, and
+record their last use at five-minute resolution so steady traffic does not turn reads
+into writes.
 Project ownership is checked before accessing collections, agents, runs, prompts,
 memory, traces and evaluations. Admins manage keys; developers mutate application
-resources; viewers are read-only. `GET /v1/me` reports the calling key's identity
-and role. Mutations record audit entries, which admins read newest first through
+resources; viewers are read-only. `GET /v1/me` reports the calling key's identity,
+role and expiry. Mutations record audit entries, which admins read newest first through
 `GET /v1/audit`.
 
-Alembic creates the schema and pgvector extension. Each upload or URL import is a
+Alembic creates the schema and pgvector extension. Startup validates configuration
+(`SI_ENV=production` refuses demo or missing secrets), then migrates and bootstraps
+under a Postgres advisory lock, so replicas that start together take turns. Migration
+`0005` indexes runs, spans and audit entries by project and creation time for the
+newest-first listings and retention. Each upload or URL import is a
 document that owns its chunks, so removing a document removes its passages; chunks
 ingested before migration `0004` have no document and are deleted with their
 collection. Chunks store 64-dimensional vectors; Postgres combines cosine similarity
@@ -72,7 +79,31 @@ same counters.
 The worker persists run transitions and observations. Sensitive tool calls pause
 until an authenticated approver resumes them. Interrupted side-effecting work must
 not be blindly replayed: inspect events before recovery. SSE reads persisted run
-events, so reconnecting clients can observe state.
+events, so reconnecting clients can observe state. The stream polls every 250 ms
+while events arrive and backs off to once a second while a step is quiet.
+
+## Request handling
+
+Requests pass through pure ASGI middleware, outermost first:
+
+1. **Request context** assigns the `X-Request-ID` (reusing a valid incoming one), adds
+   security headers, and after the response is sent writes one JSON log line and, for
+   authenticated calls, a `request` span in its own short transaction.
+2. **CORS** permits `CORS_ORIGINS` and exposes `Retry-After` and `X-Request-ID`.
+3. **Error envelope** turns unhandled exceptions into a JSON 500 carrying the request
+   ID, inside CORS so the console can read it, and re-raises for the server log.
+4. **Body limit** answers 413 for bodies over `SI_MAX_REQUEST_BYTES`, whether declared
+   or streamed; document uploads allow 11 MiB.
+5. **GZip** compresses responses of 1 KiB or more, except SSE.
+
+Pure ASGI middleware keeps streaming responses unbuffered. Key lookup, the readiness
+check and SSE polling run their database work in the thread pool; other async
+endpoints still query the database directly. The run queue reuses one Redis connection
+pool. `SI_TRACE_CONTENT=false` replaces span content
+(messages, responses, tool data, search queries) with `{"redacted": true}`.
+`si.retention` deletes expired spans, finished runs, short-term memories and audit
+entries per project in batches of 5,000, hourly from the worker when a retention
+window is set.
 
 ## Run lifecycle
 
@@ -126,7 +157,9 @@ stateDiagram-v2
 whether each is available on this server and why not, and the configured MCP server
 prefixes. Agent definitions that name unknown tools are rejected with 422.
 `GET /v1/traces` accepts `run_id` and `kind` filters (`model`, `tool`, `gateway`,
-`embedding`, `request`). Every authenticated API call records a `request` span.
+`embedding`, `retrieval`, `ingestion`, `request`) and returns spans newest first, up to
+`limit` (default and maximum 500); pass the last span's id as `before` for older ones.
+Every authenticated API call records a `request` span with its request ID.
 
 Prompts are append-only versions with plain variable substitution. Evals store
 per-case actual output and scores, plus the configuration they ran with (target,
@@ -148,8 +181,8 @@ is optional future deployment integration, not required to run the MVP.
 - HTTP/MCP hosts are explicitly allowlisted; local/private targets are rejected.
 - Regex PII and injection heuristics are incomplete. Do not ingest secrets.
 - Bootstrap provisions a local project; enterprise tenant provisioning is a future
-  control-plane extension. Add operational backups, TLS, retention, secrets rotation,
-  database indexes/partitioning, and container hardening before scaling.
+  control-plane extension. Operators still own backups, TLS termination, secret
+  rotation, monitoring and, at large volumes, table partitioning.
 
 Provider, tool, guardrail, connector, reranker, scorer and trace modules are separate
 so these limits can be addressed without replacing the API/SDK contracts.

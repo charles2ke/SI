@@ -1,0 +1,47 @@
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import select
+
+from si.config import settings
+from si.db import Agent, Audit, Memory, Run, Span
+from si.retention import purge
+
+
+def test_purge_removes_only_expired_records(database, monkeypatch):
+    old = datetime.now(UTC) - timedelta(days=40)
+    recent = datetime.now(UTC) - timedelta(days=1)
+    with database() as session:
+        session.add(Agent(id="agent", project_id="test-one", name="A"))
+        session.flush()
+        session.add_all([
+            Run(id="old-done", project_id="test-one", agent_id="agent", input="x",
+                status="completed", created_at=old),
+            # Runs still in flight are kept, however old.
+            Run(id="old-waiting", project_id="test-one", agent_id="agent", input="x",
+                status="waiting_approval", created_at=old),
+            Run(id="new-done", project_id="test-one", agent_id="agent", input="x",
+                status="completed", created_at=recent),
+            Span(id="run-span", project_id="test-one", run_id="old-done", kind="model", name="m",
+                 created_at=recent),
+            Span(id="old-span", project_id="test-two", kind="request", name="GET", created_at=old),
+            Span(id="new-span", project_id="test-one", kind="request", name="GET", created_at=recent),
+            Memory(id="old-short", project_id="test-one", session_id="s", role="user", content="x",
+                   created_at=old),
+            Memory(id="old-long", project_id="test-one", session_id="s", role="user", content="x",
+                   long_term=True, created_at=old),
+            Audit(id="old-audit", project_id="test-one", key_id="k", action="a", created_at=old),
+            Audit(id="ancient-audit", project_id="test-one", key_id="k", action="a",
+                  created_at=old - timedelta(days=400)),
+        ])
+        session.commit()
+    assert purge(replace(settings, retention_days=0, audit_retention_days=0), database) == {
+        "spans": 0, "runs": 0, "memories": 0, "audits": 0}
+    monkeypatch.setattr("si.retention.BATCH", 1)
+    counts = purge(replace(settings, retention_days=30, audit_retention_days=365), database)
+    assert counts == {"spans": 2, "runs": 1, "memories": 1, "audits": 1}
+    with database() as session:
+        assert set(session.scalars(select(Run.id))) == {"old-waiting", "new-done"}
+        assert set(session.scalars(select(Span.id))) == {"new-span"}
+        assert set(session.scalars(select(Memory.id))) == {"old-long"}
+        assert set(session.scalars(select(Audit.id))) == {"old-audit"}

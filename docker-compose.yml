@@ -1,13 +1,44 @@
 name: si
 
+# Bounded local logs for every service.
+x-logging: &logging
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+# Application containers run unprivileged on a read-only filesystem.
+x-hardening: &hardening
+  <<: *logging
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  read_only: true
+  tmpfs:
+    - /tmp
+  pids_limit: 512
+
 x-backend: &backend
+  <<: *hardening
   build:
     context: .
     dockerfile: api/Dockerfile
   environment: &backend-env
     DATABASE_URL: postgresql+psycopg://si:${POSTGRES_PASSWORD:-si-local-postgres}@postgres:5432/si
-    REDIS_URL: redis://redis:6379/0
+    REDIS_URL: redis://:${REDIS_PASSWORD:-si-local-redis}@redis:6379/0
+    SI_ENV: ${SI_ENV:-development}
     SI_BOOTSTRAP_KEY: ${SI_BOOTSTRAP_KEY:-si-local-development}
+    # Empty uses SI_BOOTSTRAP_KEY, so existing key hashes stay valid; required in production.
+    SI_KEY_HASH_SECRET: ${SI_KEY_HASH_SECRET:-}
+    SI_ENABLE_DOCS: ${SI_ENABLE_DOCS:-}
+    SI_MAX_REQUEST_BYTES: ${SI_MAX_REQUEST_BYTES:-8388608}
+    SI_TRACE_CONTENT: ${SI_TRACE_CONTENT:-true}
+    SI_RETENTION_DAYS: ${SI_RETENTION_DAYS:-0}
+    SI_AUDIT_RETENTION_DAYS: ${SI_AUDIT_RETENTION_DAYS:-0}
+    SI_DB_POOL_SIZE: ${SI_DB_POOL_SIZE:-5}
+    SI_DB_MAX_OVERFLOW: ${SI_DB_MAX_OVERFLOW:-10}
     CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
     OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
@@ -30,7 +61,10 @@ x-backend: &backend
 
 services:
   postgres:
+    <<: *logging
     image: pgvector/pgvector:pg16
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_DB: si
       POSTGRES_USER: si
@@ -45,12 +79,18 @@ services:
     restart: unless-stopped
 
   redis:
+    <<: *logging
     image: redis:8-alpine
-    command: redis-server --appendonly yes
+    # Use URL-safe characters: the password is also part of REDIS_URL.
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-si-local-redis}
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-si-local-redis}
     volumes:
       - redis-data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -58,7 +98,8 @@ services:
 
   api:
     <<: *backend
-    command: uvicorn si.main:app --host 0.0.0.0 --port 8000
+    # One process per container. Replicas take turns migrating at startup, so scale out with replicas.
+    command: uvicorn si.main:app --host 0.0.0.0 --port 8000 --no-server-header
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -81,6 +122,10 @@ services:
         condition: service_healthy
 
   web:
+    <<: *hardening
+    tmpfs:
+      - /tmp
+      - /app/.next/cache:uid=1001,gid=1001
     build:
       context: web
       args:

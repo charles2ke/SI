@@ -40,7 +40,7 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="command", required=True)
     commands.add_parser("models", help="List available models")
     commands.add_parser("tools", help="List built-in tools and configured MCP servers")
-    commands.add_parser("whoami", help="Show this API key's name, role, and project")
+    commands.add_parser("whoami", help="Show this API key's name, role, project, and expiry")
     commands.add_parser("usage", help="Monthly token/cost budgets and per-minute rate windows")
     audit = commands.add_parser("audit", help="Project audit log, newest first (admin keys)")
     # Not dest="action": that name selects subcommands in execute().
@@ -52,6 +52,8 @@ def parser() -> argparse.ArgumentParser:
     traces = commands.add_parser("traces", help="List recent trace spans")
     traces.add_argument("--run", dest="run_id")
     traces.add_argument("--kind", help="Span kind, e.g. model, tool, gateway, embedding, request")
+    traces.add_argument("--before", metavar="SPAN_ID", help="Older spans; pass the last id seen")
+    traces.add_argument("--limit", type=int, help="At most this many spans (1-500)")
     chat = commands.add_parser("chat")
     chat.add_argument("input")
     chat.add_argument("--model", default="mock")
@@ -142,6 +144,8 @@ def parser() -> argparse.ArgumentParser:
     issue = key.add_parser("create", help="Issue a key; it is printed only once")
     issue.add_argument("name")
     issue.add_argument("--role", choices=["admin", "developer", "viewer"], default="developer")
+    issue.add_argument("--expires-in-days", type=int, metavar="DAYS",
+                       help="Expire the key after this many days (1-3650); default never")
     key.add_parser("revoke").add_argument("key_id")
 
     prompts = commands.add_parser("prompt").add_subparsers(dest="action", required=True)
@@ -242,7 +246,8 @@ def execute(client: Client, args: argparse.Namespace) -> int:
         ("audit", None): lambda: client.audit(
             action=args.action_prefix, key_id=args.key_id, resource_id=args.resource_id,
             before=args.before, limit=args.limit),
-        ("traces", None): lambda: client.traces(args.run_id, args.kind),
+        ("traces", None): lambda: client.traces(args.run_id, args.kind, before=args.before,
+                                                limit=args.limit),
         ("ingest", None): lambda: client.ingest(args.collection, args.file),
         ("collection", "list"): client.collections,
         ("collection", "get"): lambda: client.get_collection(args.collection_id),
@@ -295,7 +300,7 @@ def execute(client: Client, args: argparse.Namespace) -> int:
         client.delete_memory(args.memory_id)
         print(f"Deleted memory {args.memory_id}", file=sys.stderr)
     elif command == ("key", "create"):
-        show(client.create_api_key(args.name, args.role))
+        show(client.create_api_key(args.name, args.role, args.expires_in_days))
         print("Store this key now; SI will not show it again.", file=sys.stderr)
     elif command == ("key", "revoke"):
         client.revoke_api_key(args.key_id)

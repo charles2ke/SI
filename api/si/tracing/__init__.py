@@ -2,9 +2,18 @@ from contextlib import contextmanager
 from time import perf_counter
 from typing import Any
 
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
 
+from si.config import settings
 from si.db import Span
+
+REDACTED: dict[str, Any] = {"redacted": True}
+
+
+def content(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return prompt or response content for a span, unless SI_TRACE_CONTENT=false."""
+    return payload if settings.trace_content else dict(REDACTED)
 
 
 def record_span(session: Session, project_id: str, kind: str, name: str,
@@ -30,3 +39,13 @@ def trace(session: Session, project_id: str, kind: str, name: str, **kwargs: Any
     finally:
         record_span(session, project_id, kind, name, outputs=result,
                     latency_ms=(perf_counter() - started) * 1000, **kwargs)
+
+
+def record_request(bind: Engine | Connection, project_id: str, method: str, path: str,
+                   request_id: str, status: int, latency_ms: float) -> None:
+    """Persist a finished request's span in its own short transaction."""
+    with Session(bind) as session:
+        record_span(session, project_id, "request", method + " " + path,
+                    inputs={"method": method, "path": path, "request_id": request_id},
+                    outputs={"status": status}, latency_ms=latency_ms)
+        session.commit()

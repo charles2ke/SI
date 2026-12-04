@@ -1,12 +1,14 @@
 import asyncio
 
 from arq.connections import RedisSettings
+from arq.cron import cron
 from sqlalchemy import select
 
 from si.agents import append_event, mark_cancelled
 from si.config import settings
 from si.db import Run, SessionLocal
 from si.quotas import get_redis
+from si.retention import purge
 
 
 async def execute_agent(ctx, run_id: str):
@@ -23,7 +25,12 @@ async def execute_agent(ctx, run_id: str):
             raise
 
 
+async def purge_expired(ctx):
+    return await asyncio.to_thread(purge)
+
+
 async def startup(ctx):
+    settings.validate()
     with SessionLocal() as session:
         runs = session.scalars(
             select(Run).where(Run.status.in_(["queued", "running", "cancelling"]))
@@ -48,6 +55,9 @@ async def shutdown(ctx):
 
 class WorkerSettings:
     functions = [execute_agent]
+    # Hourly; arq's unique cron jobs run once even with several workers.
+    cron_jobs = ([cron(purge_expired, minute=7)]
+                 if settings.retention_days or settings.audit_retention_days else [])
     redis_settings = RedisSettings.from_dsn(settings.redis_url)
     on_startup = startup
     on_shutdown = shutdown

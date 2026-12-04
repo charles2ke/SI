@@ -306,9 +306,11 @@ class RAGService:
         names = self._document_names({row.get("document_id") for row in results} - {None})
         for row in results:
             row["document_name"] = names.get(row.get("document_id"))
+        from si.tracing import content
+
         self._span(
             project_id, "retrieval", "hybrid_search", started,
-            {"collection_ids": collection_ids, "query": query, "limit": limit},
+            {"collection_ids": collection_ids, "limit": limit, **content({"query": query})},
             {"matches": [{"id": row["id"], "score": row["score"]} for row in results]},
         )
         self.session.commit()

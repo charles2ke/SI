@@ -15,7 +15,8 @@ docker compose up --build
 ```
 
 Open **http://localhost:3000** for the console and
-**http://localhost:8000/docs** for interactive OpenAPI documentation.
+**http://localhost:8000/docs** for interactive OpenAPI documentation (served in
+development; see [Production deployment](#production-deployment)).
 Use the local demo API key `si-local-development` (or your `SI_BOOTSTRAP_KEY`).
 The deterministic `mock` provider needs no network access or provider account.
 It demonstrates tool calls and echoes/combines observations; it is **not an LLM**.
@@ -39,6 +40,11 @@ In the console:
 
 Runs that call a sensitive tool pause with **Approve** and **Reject** buttons.
 Active runs can be cancelled; runs interrupted by a worker failure can be resumed.
+
+Each tab has its own address, such as `http://localhost:3000/#traces`, so links and
+the browser's Back button work. In the Playground, Enter sends and Shift+Enter starts
+a new line. The console holds your key in memory only; **Disconnect** forgets it.
+Server errors show the request ID to quote when reporting a problem.
 
 Data survives restarts. `docker compose down -v` **deletes** the databases.
 Only the API and console ports are published, bound to localhost by default.
@@ -94,12 +100,13 @@ uv run --project sdk/python si tools                # built-in tools and MCP ser
 uv run --project sdk/python si run list --status waiting_approval
 uv run --project sdk/python si run approve RUN_ID   # or reject, cancel, resume, events
 uv run --project sdk/python si traces --run RUN_ID --kind tool
+uv run --project sdk/python si traces --limit 50 --before SPAN_ID  # 50 spans older than SPAN_ID
 uv run --project sdk/python si collection ingest-url COLLECTION_ID URL  # host must be in HTTP_ALLOWED_HOSTS
 uv run --project sdk/python si collection documents COLLECTION_ID      # or rename, delete-document
 uv run --project sdk/python si memory sessions      # or list, add, delete, clear
 uv run --project sdk/python si whoami               # this key's name, role and project
 uv run --project sdk/python si usage                # budgets and per-minute limits
-uv run --project sdk/python si key create "CI" --role viewer  # admin; key printed once
+uv run --project sdk/python si key create "CI" --role viewer --expires-in-days 90  # admin; printed once
 uv run --project sdk/python si audit --action api_key.        # admin; newest first
 ```
 
@@ -122,9 +129,9 @@ stops a run and `POST /v1/runs/{id}/resume` requeues an interrupted one. See the
 | Models | `api/si/models` | Mock, OpenAI, Anthropic, Gemini, Amazon Ergo, OpenAI-compatible REST adapters; policies, retries/fallback, tool calls, schemas, usage |
 | Context | `api/si/rag` | txt/md/pdf/html ingestion tracked per document, overlapping chunks, 64-dimensional embeddings, vector + full-text RRF, URL connector, reranker seam |
 | Agents | `api/si/agents` | Persisted definitions, tool catalog, bounded tool loop, session/long-term memory, approvals, cancel/resume, MCP client, ARQ jobs |
-| Developer tools | `sdk/python`, `web` | SDK/CLI, streaming playground with options, agent editor and run controls, knowledge upload/URL import/search/document management, memory browser, settings (usage, keys, audit log), prompt versions, filtered traces, evals |
-| Observability | `api/si/tracing`, `api/si/evals` | Persisted spans/results, exact/contains/regex/schema/LLM-judge scorers |
-| Governance | `api/si/guardrails`, auth/quotas | Regex PII redaction, injection/block filters, hashed project keys/RBAC, queryable audit log, Redis limits/budgets/cache, usage reporting |
+| Developer tools | `sdk/python`, `web` | SDK/CLI, streaming playground with options, agent editor and run controls, knowledge upload/URL import/search/document management, memory browser, settings (usage, expiring keys, audit log), prompt versions, filtered and paged traces, evals |
+| Observability | `api/si/tracing`, `api/si/evals` | Persisted spans/results, request IDs, JSON request logs, exact/contains/regex/schema/LLM-judge scorers |
+| Governance | `api/si/guardrails`, auth/quotas, `api/si/retention.py` | Regex PII and secret redaction, injection/block filters, HMAC-hashed expiring project keys/RBAC, queryable audit log, retention, Redis limits/budgets/cache, usage reporting |
 
 See [architecture](docs/architecture.md) and
 [getting started](docs/getting-started.md) for interfaces, limitations, and operations.
@@ -137,8 +144,10 @@ changing the env value does not revoke previously issued keys.
 
 | Variable | Purpose |
 |---|---|
+| `SI_ENV` | `development` (default) or `production`, which refuses to start with unsafe settings |
 | `SI_BOOTSTRAP_KEY` | Initial local project's admin key; replace before deployment |
-| `POSTGRES_PASSWORD` | Compose database password; local demo default is not a production credential |
+| `SI_KEY_HASH_SECRET` | HMAC secret for stored key hashes, 16+ characters; required in production, otherwise defaults to `SI_BOOTSTRAP_KEY` |
+| `POSTGRES_PASSWORD`, `REDIS_PASSWORD` | Compose database and Redis passwords; the demo defaults are not production credentials. Use URL-safe characters for Redis |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` | Optional hosted adapters |
 | `OPENAI_COMPATIBLE_BASE_URL`, `OPENAI_COMPATIBLE_API_KEY` | Ollama/vLLM or another compatible service |
 | `ERGO_API_KEY`, `ERGO_BASE_URL`, `ERGO_MODEL`, `ERGO_REASONING_EFFORT` | Optional [Amazon Ergo](#amazon-ergo) through Bedrock or a self-hosted server |
@@ -149,7 +158,12 @@ changing the env value does not revoke previously issued keys.
 | `HTTP_ALLOWED_HOSTS` | Comma-separated explicit public-host allowlist for outbound tools/connectors |
 | `SI_MCP_SERVERS` | JSON map of MCP server names to public Streamable HTTP endpoint URLs |
 | `SI_ENABLE_PYTHON_TOOL` | Opt in to subprocess execution; default false |
-| `NEXT_PUBLIC_API_URL`, `CORS_ORIGINS` | Browser API URL (build-time), permitted console origins |
+| `NEXT_PUBLIC_API_URL`, `CORS_ORIGINS` | Browser API URL (build-time; also the console's CSP `connect-src`), permitted console origins |
+| `SI_ENABLE_DOCS` | Serve `/docs`, `/redoc` and `/openapi.json`; on in development, off in production by default |
+| `SI_MAX_REQUEST_BYTES` | Request body limit (default 8 MiB; `0` disables). Document uploads allow 11 MiB |
+| `SI_TRACE_CONTENT` | `false` keeps prompts, responses, tool data and search queries out of trace spans (default `true`) |
+| `SI_RETENTION_DAYS`, `SI_AUDIT_RETENTION_DAYS` | Days to keep traces, finished runs and short-term memories / audit entries (default `0` keeps them) |
+| `SI_DB_POOL_SIZE`, `SI_DB_MAX_OVERFLOW` | Postgres connections per API or worker process (default 5, plus 10 overflow) |
 
 Embeddings default to deterministic 64-dimensional mock vectors, even if chat
 provider keys are configured. They support the demo, not semantic search quality.
@@ -196,6 +210,64 @@ Ergo, the 8,192-token default applies to all candidates. Budgets are reconciled 
 usage afterward. The gateway abandons a call after 30 seconds without data, then retries
 it, so long answers at high efforts can fail. Tests mock Bedrock; live calls aren't part
 of CI.
+
+## Production deployment
+
+Set `SI_ENV=production`. The API and worker then refuse to start unless
+`SI_BOOTSTRAP_KEY` and `SI_KEY_HASH_SECRET` are different secrets of at least 16
+characters (not the demo key) and `SI_ENABLE_PYTHON_TOOL` is off. Production mode also
+hides the OpenAPI pages (unless `SI_ENABLE_DOCS=true`) and adds HSTS to API responses.
+
+```sh
+openssl rand -hex 32  # run once each for SI_BOOTSTRAP_KEY, SI_KEY_HASH_SECRET, POSTGRES_PASSWORD and REDIS_PASSWORD
+```
+
+Stored API keys are HMAC-SHA256 hashes keyed by `SI_KEY_HASH_SECRET`, which falls back
+to `SI_BOOTSTRAP_KEY`; changing it invalidates every issued key. To upgrade an existing
+deployment without reissuing keys, set `SI_KEY_HASH_SECRET` to the current
+`SI_BOOTSTRAP_KEY` value and `SI_BOOTSTRAP_KEY` to a new secret. Startup then adds a
+**Bootstrap** admin key for the new value; revoke the old one.
+
+- **Network.** Terminate TLS in front of the API and console; HSTS takes effect only
+  over HTTPS. Set `CORS_ORIGINS` to the console's origin and build the console with
+  `NEXT_PUBLIC_API_URL` set to the public API URL, the only API origin its CSP allows.
+  Compose requires a Redis password and publishes only the API and console, on 127.0.0.1.
+- **Keys.** Give keys an expiry: 1–3650 days through `expires_in_days`,
+  `si key create NAME --expires-in-days 90`, or **Settings**. Expired keys get 401
+  `API key expired`. Key listings show when each key was created, last used (updated
+  at most every 5 minutes) and expires.
+- **Privacy.** `SI_TRACE_CONTENT=false` keeps prompts, responses, tool arguments and
+  results, and search queries out of trace spans, which still record names, timing,
+  tokens and cost. Runs, memories, documents and evaluation results still hold content.
+  `SI_RETENTION_DAYS` deletes spans, finished runs (with their spans) and short-term
+  memories older than that many days; `SI_AUDIT_RETENTION_DAYS` deletes audit entries.
+  The worker purges hourly in batches; `docker compose exec worker python -m si.retention`
+  purges now. Agents, prompts, documents, evaluations and long-term memories are kept
+  until deleted.
+- **Limits.** Request bodies over `SI_MAX_REQUEST_BYTES` (8 MiB) get 413; document
+  uploads allow 11 MiB. `/health` is liveness; `/health/ready` checks Postgres and
+  Redis within 5 seconds.
+- **Request IDs.** Every response carries `X-Request-ID`, reusing a valid incoming one.
+  The ID is in the JSON request log line, the request's trace span and unhandled-error
+  bodies (`{"detail": "Internal server error", "request_id": "..."}`).
+- **Headers.** API responses send `nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and a deny-all CSP (except
+  the OpenAPI pages), and no `Server` header. The console sends a CSP, frame and referrer
+  denial, `Permissions-Policy`, COOP/CORP, `X-Robots-Tag: noindex` and HSTS, without
+  `X-Powered-By`. Its CSP allows inline scripts because Next.js streams inline bootstrap
+  scripts and nonces would make every page dynamic; it still blocks third-party
+  scripts and connections, plugins and framing.
+- **Containers.** The API, worker and console run as non-root users on read-only root
+  filesystems with all Linux capabilities dropped, `no-new-privileges`, a process limit
+  and rotated logs (3 × 10 MB). Postgres and Redis get `no-new-privileges` and log rotation.
+- **Scaling.** Each API container runs one Uvicorn process. Replicas take turns at startup
+  through a Postgres advisory lock, so one migrates and bootstraps while the rest wait;
+  run as many as you need behind a load balancer. Run a single worker (see the
+  [run lifecycle](docs/architecture.md#run-lifecycle)). Each process opens up to
+  `SI_DB_POOL_SIZE` + `SI_DB_MAX_OVERFLOW` Postgres connections (15 by default), so size
+  Postgres `max_connections` for every replica.
+- **Still yours to run:** backups of Postgres and Redis, secret rotation, TLS, egress
+  controls, and monitoring and alerting on the JSON logs.
 
 ## Extension points
 
@@ -247,11 +319,16 @@ and uploads browser reports/screenshots. Health: `/health`; readiness:
 
 ## Security boundaries
 
-This is an **MVP, not a production multi-tenant security boundary**.
-Use TLS, rotate demo keys, protect Redis/Postgres, restrict ingress/egress, and
-review retention before deploying. Traces/memory can contain sensitive application
-data; regex PII filtering is deliberately incomplete. Injection heuristics are
-defense-in-depth, not a guarantee.
+Projects separate data by API key, but SI is **not a hostile multi-tenant security
+boundary**: there is no SSO or per-user identity, and data at rest is protected only
+as well as your Postgres and Redis. Use TLS, rotate demo keys, protect Redis/Postgres,
+restrict ingress/egress, and set retention before deploying. Traces, runs and memory
+can contain sensitive application data. Redaction of model responses and added
+memories covers email addresses, phone numbers, payment card numbers (Luhn-checked),
+US Social Security numbers and common credential formats (private keys, JWTs, AWS
+access key IDs, and SI, OpenAI/Anthropic-style, GitHub, Slack and Google keys), but
+regex filtering is deliberately incomplete. Injection heuristics are defense-in-depth,
+not a guarantee.
 
 Python execution uses a timed/resource-limited subprocess with a scrubbed
 environment, disabled by default. **It is not production-grade isolation**:

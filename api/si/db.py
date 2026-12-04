@@ -9,6 +9,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -16,7 +17,8 @@ from sqlalchemy import (
     create_engine,
     text,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy.engine import Connection
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from si.config import settings
 
@@ -27,6 +29,11 @@ def new_id() -> str:
 
 def now() -> datetime:
     return datetime.now(UTC)
+
+
+def as_utc(value: datetime) -> datetime:
+    # SQLite returns naive datetimes; every stored timestamp is UTC.
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
 class Base(DeclarativeBase):
@@ -52,6 +59,12 @@ class APIKey(Base, Scoped):
     key_hash: Mapped[str] = mapped_column(String(64), unique=True)
     role: Mapped[str] = mapped_column(String(20), default="developer")
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Nullable: keys issued before migration 0005 have no creation time.
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=now
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Agent(Base, Scoped):
@@ -102,6 +115,7 @@ class Memory(Base, Scoped):
 
 class Run(Base, Scoped):
     __tablename__ = "runs"
+    __table_args__ = (Index("ix_runs_project_created", "project_id", "created_at"),)
     agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), index=True)
     session_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
     input: Mapped[str] = mapped_column(Text)
@@ -127,6 +141,7 @@ class PromptVersion(Base, Scoped):
 
 class Span(Base, Scoped):
     __tablename__ = "spans"
+    __table_args__ = (Index("ix_spans_project_created", "project_id", "created_at"),)
     run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     kind: Mapped[str] = mapped_column(String(50))
     name: Mapped[str] = mapped_column(String(200))
@@ -152,6 +167,7 @@ class EvalRun(Base, Scoped):
 
 class Audit(Base, Scoped):
     __tablename__ = "audits"
+    __table_args__ = (Index("ix_audits_project_created", "project_id", "created_at"),)
     key_id: Mapped[str] = mapped_column(String(36))
     action: Mapped[str] = mapped_column(String(200))
     resource_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
@@ -159,8 +175,20 @@ class Audit(Base, Scoped):
 
 
 engine = create_engine(settings.database_url, pool_pre_ping=True, **(
-    {"connect_args": {"check_same_thread": False}} if settings.database_url.startswith("sqlite") else {}))
+    {"connect_args": {"check_same_thread": False}} if settings.database_url.startswith("sqlite")
+    else {"pool_size": settings.db_pool_size, "max_overflow": settings.db_max_overflow,
+          # Recycle before common proxy and load balancer idle timeouts drop connections.
+          "pool_recycle": 1800}))
 SessionLocal = sessionmaker(engine, expire_on_commit=False)
+# ASCII "SISTART". Any fixed id works as long as every replica uses the same one.
+STARTUP_LOCK = 0x5349_5354_4152_54
+
+
+def hold_startup_lock(connection: Connection | Session) -> None:
+    """Wait for other replicas to finish migrating or bootstrapping; released at transaction end."""
+    bind = connection.get_bind() if isinstance(connection, Session) else connection
+    if bind.dialect.name == "postgresql":
+        connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": STARTUP_LOCK})
 
 
 def get_session():

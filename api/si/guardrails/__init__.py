@@ -17,6 +17,42 @@ class GuardrailError(ValueError):
     """Input was rejected by a guardrail."""
 
 
+INJECTION = re.compile(
+    r"ignore\s+(?:all\s+)?(?:previous|prior|system)\s+"
+    r"(?:instructions?|prompts?)|"
+    r"(?:reveal|print|show|leak)\s+(?:the\s+|your\s+)?"
+    r"(?:system\s+prompt|secret\s+keys?|api\s+keys?)|"
+    r"<\|(?:system|im_start)\|>|"
+    r"disregard\s+(?:all\s+)?(?:previous|system)\s+instructions?",
+    re.IGNORECASE,
+)
+SECRET = re.compile(
+    # Each alternative consumes input without backtracking, so long text stays linear.
+    r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----(?:[^-]|-(?!----END))*"
+    r"(?:-----END [A-Z ]{0,40}PRIVATE KEY-----)?|"
+    r"\b(?:si_[A-Za-z0-9_-]{32,}|sk-[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}\b|"
+    r"gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|xox[abprs]-[A-Za-z0-9-]{10,}|"
+    r"AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"
+)
+# RFC 5321 length bounds keep matching linear; unbounded parts backtrack quadratically.
+EMAIL = re.compile(r"\b[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]{1,253}\.[A-Z]{2,63}\b", re.IGNORECASE)
+CARD = re.compile(r"(?<![\w-])\d(?:[ -]?\d){12,18}(?![\w-])")
+SSN = re.compile(r"(?<![\w-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\w-])")
+PHONE = re.compile(
+    r"(?<!\w)(?:\+?\d{1,3}[-.\s]?)?"
+    r"(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4}(?!\w)"
+)
+
+
+def _card(match: re.Match[str]) -> str:
+    digits = [int(digit) for digit in match.group() if digit.isdigit()]
+    # Payment card numbers start with 3-6 and pass the Luhn checksum.
+    if digits[0] not in {3, 4, 5, 6}:
+        return match.group()
+    total = sum(digits[-1::-2]) + sum(sum(divmod(digit * 2, 10)) for digit in digits[-2::-2])
+    return "[REDACTED_CARD]" if total % 10 == 0 else match.group()
+
+
 Stage = Callable[[str], str]
 
 
@@ -47,34 +83,19 @@ class Guardrails:
             raise GuardrailError("Processed input exceeds configured limits")
         if any(term in text.casefold() for term in self.blocked_terms):
             raise GuardrailError("Input contains blocked content")
-        if re.search(
-            r"ignore\s+(?:all\s+)?(?:previous|prior|system)\s+"
-            r"(?:instructions?|prompts?)|"
-            r"(?:reveal|print|show|leak)\s+(?:the\s+|your\s+)?"
-            r"(?:system\s+prompt|secret\s+keys?|api\s+keys?)|"
-            r"<\|(?:system|im_start)\|>|"
-            r"disregard\s+(?:all\s+)?(?:previous|system)\s+instructions?",
-            text,
-            re.IGNORECASE,
-        ):
+        if INJECTION.search(text):
             raise GuardrailError("Potential prompt injection detected")
         return text
 
     def post(self, text: str) -> str:
         for stage in self.post_stages:
             text = stage(text)
-        text = re.sub(
-            r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
-            "[REDACTED_EMAIL]",
-            text,
-            flags=re.IGNORECASE,
-        )
-        return re.sub(
-            r"(?<!\w)(?:\+?\d{1,3}[-.\s]?)?"
-            r"(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4}(?!\w)",
-            "[REDACTED_PHONE]",
-            text,
-        )
+        text = SECRET.sub("[REDACTED_SECRET]", text)
+        text = EMAIL.sub("[REDACTED_EMAIL]", text)
+        # Cards and SSNs first: the phone pattern would otherwise claim their digits.
+        text = CARD.sub(_card, text)
+        text = SSN.sub("[REDACTED_SSN]", text)
+        return PHONE.sub("[REDACTED_PHONE]", text)
 
     @staticmethod
     def tokens(text: str) -> int:

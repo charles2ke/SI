@@ -195,6 +195,7 @@ class AgentExecutor:
         Commits without an ownership check, so call it only while the run has no pending changes.
         """
         from si.db import Run, Span
+        from si.tracing import content
 
         with self.session.no_autoflush:
             exists = self.session.scalar(
@@ -210,8 +211,8 @@ class AgentExecutor:
                 run_id=run.id,
                 kind=kind,
                 name=name,
-                inputs=inputs,
-                outputs=outputs,
+                inputs=content(inputs),
+                outputs=content(outputs),
                 latency_ms=(time.monotonic() - started) * 1000,
                 tokens=tokens,
                 cost=cost,

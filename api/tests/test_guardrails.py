@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from si.guardrails import GuardrailError, Guardrails
@@ -22,6 +24,37 @@ def test_normal_input_and_redaction():
         "Contact [REDACTED_EMAIL] or [REDACTED_PHONE]."
     )
     assert guard.post("Result: 42. Example: 2 + 3 = 5.") == "Result: 42. Example: 2 + 3 = 5."
+
+
+@pytest.mark.parametrize("secret", [
+    "si_" + "c" * 43, "sk-" + "A1" * 12, "AKIA" + "ABCDEFGHIJKLMNOP", "ghp_" + "a" * 36,
+    "github_pat_" + "a" * 30, "xoxb-1234567890-abc", "AIza" + "b" * 35,
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLXZhbHVl",
+])
+def test_redacts_credentials(secret):
+    assert Guardrails().post(f"token {secret}.") == "token [REDACTED_SECRET]."
+
+
+def test_redacts_private_keys_cards_and_ssns():
+    guard = Guardrails()
+    pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----"
+    assert guard.post(f"key:\n{pem}\nbye") == "key:\n[REDACTED_SECRET]\nbye"
+    # Only Luhn-valid numbers with a card prefix are cards; other identifiers survive.
+    assert guard.post("Amex 3782 822463 10005, Visa 4111111111111111. "
+                      "Not 4111111111111112 or 1234567812345678.") == (
+        "Amex [REDACTED_CARD], Visa [REDACTED_CARD]. Not 4111111111111112 or 1234567812345678.")
+    assert guard.post("SSN 123-45-6789, build 900-12-3456") == "SSN [REDACTED_SSN], build 900-12-3456"
+
+
+@pytest.mark.parametrize("text", [
+    "1-" * 32000, "a." * 32000 + "@", "a@" + "b." * 32000, "4 " * 32000, "123-45-" * 9000,
+    "-----BEGIN RSA PRIVATE KEY-----" + "-" * 64000,
+])
+def test_redaction_stays_fast_on_hostile_output(text):
+    # The previous unbounded email pattern took seconds here and blocked the event loop.
+    started = time.perf_counter()
+    Guardrails().post(text)
+    assert time.perf_counter() - started < 1
 
 
 def test_limits_blocked_and_extensible_stages():
