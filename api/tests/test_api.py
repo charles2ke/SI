@@ -77,15 +77,17 @@ def test_cache_bypassed_when_zero_temperature_is_not_honored(client, redis, monk
     assert redis.values == {}
 
 
-def test_chat_gives_ergo_a_reasoning_budget_only_when_no_limit_is_sent(client, monkeypatch):
+def test_chat_gives_ergo_a_reasoning_budget_only_when_no_limit_is_sent(client, redis, monkeypatch):
     import httpx2
 
     from si.models import Gateway
 
     sent = []
+    reservations = []
 
     def handler(request):
         sent.append(json.loads(request.content))
+        reservations.append(redis.usage[0])
         return httpx2.Response(200, json={"choices": [{"message": {"content": "ok"}}],
                                           "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
 
@@ -98,6 +100,36 @@ def test_chat_gives_ergo_a_reasoning_budget_only_when_no_limit_is_sent(client, m
         assert response.status_code == 200, response.text
 
     assert [payload["max_completion_tokens"] for payload in sent] == [8192, 1024]
+    assert 8192 <= reservations[0] < 9000
+    assert 1024 <= reservations[1] - 2 < 2000
+
+
+@pytest.mark.parametrize("model", ["ergo:global.amazon.ergo-1.0", "auto"])
+def test_ergo_limit_is_checked_before_guardrails_and_quota(client, redis, monkeypatch, model):
+    from dataclasses import replace
+
+    from si.config import settings
+    from si.models import ChatResponse
+
+    monkeypatch.setenv("ERGO_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    calls = []
+
+    async def chat(_self, request):
+        calls.append(request.max_tokens)
+        return ChatResponse(content="ok", model="ergo:global.amazon.ergo-1.0")
+
+    monkeypatch.setattr("si.models.Gateway.chat", chat)
+    body = {"model": model, "messages": [{"role": "user", "content": "x" * 30000}]}
+    assert client.post("/v1/chat/completions", json=body).status_code == 400
+    assert not calls and redis.rate == 0
+    assert client.post("/v1/chat/completions", json={**body, "max_tokens": 512}).status_code == 200
+    assert calls == [512]
+
+    monkeypatch.setattr("si.quotas.settings", replace(settings, monthly_tokens=2000))
+    short = {**body, "messages": [{"role": "user", "content": "Hi"}]}
+    assert client.post("/v1/chat/completions", json=short).status_code == 429
+    assert calls == [512]
 
 
 def test_prompts_version_and_safe_render(client):

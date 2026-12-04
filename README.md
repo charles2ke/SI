@@ -191,7 +191,8 @@ suit a model that always reasons, so Ergo has its own. It:
 
 Ergo takes text only, provides no embeddings, and its responses aren't cached. Bedrock
 returns no reasoning text, so there is none to replay between tool-call turns. Guardrail
-and budget pre-checks assume the 512-token default reply; budgets are reconciled to actual
+and budget pre-checks use the effective output limit; when routing or fallback can select
+Ergo, the 8,192-token default applies to all candidates. Budgets are reconciled to actual
 usage afterward. The gateway abandons a call after 30 seconds without data, then retries
 it, so long answers at high efforts can fail. Tests mock Bedrock; live calls aren't part
 of CI.

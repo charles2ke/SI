@@ -253,6 +253,14 @@ class Gateway:
     def can_cache(self, model: str) -> bool:
         return all(self.supports_temperature(candidate) for candidate in self._candidates(model))
 
+    def resolve_output_limit(self, request: ChatRequest) -> ChatRequest:
+        if "max_tokens" in request.model_fields_set:
+            return request
+        limit = _ERGO_MAX_TOKENS if any(
+            candidate.startswith("ergo:") for candidate in self._candidates(request.model)
+        ) else request.max_tokens
+        return request.model_copy(update={"max_tokens": limit})
+
     @staticmethod
     def supports_temperature(model: str) -> bool:
         provider, name = Gateway._resolve(model)
@@ -260,6 +268,7 @@ class Gateway:
         return legacy is None or bool(legacy.match(name))
 
     async def chat(self, request: ChatRequest) -> ChatResponse:
+        request = self.resolve_output_limit(request)
         self._check_request_schemas(request)
         for model in self._candidates(request.model):
             for attempt in range(self.retries + 1):
@@ -370,8 +379,6 @@ class Gateway:
         if provider == "ergo":
             # Bedrock rejects "none" because Ergo always reasons; "low" is the closest setting.
             common["reasoning_effort"] = os.getenv("ERGO_REASONING_EFFORT", "").strip() or "low"
-            if "max_tokens" not in request.model_fields_set:
-                common[limit] = _ERGO_MAX_TOKENS
         if provider in ("openai", "compatible", "ergo"):
             messages = []
             for message in request.messages:
@@ -546,6 +553,7 @@ class Gateway:
 
     async def stream(self, request: ChatRequest) -> AsyncIterator[str]:
         """Yield content deltas. Retry/fallback only before emitting any content."""
+        request = self.resolve_output_limit(request)
         self._check_request_schemas(request)
         for model in self._candidates(request.model):
             for attempt in range(self.retries + 1):

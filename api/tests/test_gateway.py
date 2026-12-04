@@ -230,6 +230,37 @@ async def test_ergo_defaults_to_bedrock_with_a_reasoning_budget(monkeypatch):
     assert response.cost == pytest.approx((1000 * 1.0 + 2000 * 3.0) / 1_000_000)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("limit,expected", [(None, 8192), (512, 512), (1024, 1024)])
+async def test_ergo_fallback_uses_resolved_limit_for_every_attempt(monkeypatch, stream, limit, expected):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("ERGO_API_KEY", "test-key")
+    payloads = []
+
+    def handle(req):
+        payloads.append(json.loads(req.content))
+        if "api.openai.com" in str(req.url):
+            return httpx2.Response(500)
+        if stream:
+            return httpx2.Response(200, text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')
+        return httpx2.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    gateway = Gateway(transport=httpx2.MockTransport(handle), retries=0)
+    req = request(model="auto", **({} if limit is None else {"max_tokens": limit}))
+    if stream:
+        assert "".join([chunk async for chunk in gateway.stream(req)]) == "ok"
+    else:
+        assert (await gateway.chat(req)).content == "ok"
+    assert [payload["max_completion_tokens"] for payload in payloads] == [expected, expected]
+
+
+def test_output_limit_resolution_includes_explicit_fallbacks():
+    gateway = Gateway(fallback_models=["ergo:custom"])
+    assert gateway.resolve_output_limit(request(model="mock")).max_tokens == 8192
+    assert gateway.resolve_output_limit(request(model="mock", max_tokens=512)).max_tokens == 512
+    assert Gateway().resolve_output_limit(request(model="mock")).max_tokens == 512
+
+
 @pytest.mark.asyncio
 async def test_ergo_self_hosted_url_and_reasoning_effort(monkeypatch):
     monkeypatch.setenv("ERGO_BASE_URL", "http://ergo.internal:8000/v1/")
