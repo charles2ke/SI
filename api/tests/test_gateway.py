@@ -239,7 +239,7 @@ async def test_ergo_fallback_uses_resolved_limit_for_every_attempt(monkeypatch, 
 
     def handle(req):
         payloads.append(json.loads(req.content))
-        if "api.openai.com" in str(req.url):
+        if req.url.host == "api.openai.com":
             return httpx2.Response(500)
         if stream:
             return httpx2.Response(200, text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')

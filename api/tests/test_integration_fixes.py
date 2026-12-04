@@ -90,7 +90,7 @@ async def test_project_gateway_resolves_limit_before_guardrails_and_quota(
 
     def handle(req):
         payloads.append(json.loads(req.content))
-        if "api.openai.com" in str(req.url):
+        if req.url.host == "api.openai.com":
             return httpx2.Response(500)
         return httpx2.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
