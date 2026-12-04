@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 
@@ -29,7 +31,7 @@ def test_models_and_chat_stream(client):
 def test_models_only_lists_configured_providers(client, monkeypatch):
     for variable in (
         "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
-        "OPENAI_COMPATIBLE_BASE_URL",
+        "OPENAI_COMPATIBLE_BASE_URL", "ERGO_API_KEY", "ERGO_BASE_URL",
     ):
         monkeypatch.delenv(variable, raising=False)
 
@@ -73,6 +75,29 @@ def test_cache_bypassed_when_zero_temperature_is_not_honored(client, redis, monk
     assert first_content != second_content
     assert calls == [model, model]
     assert redis.values == {}
+
+
+def test_chat_gives_ergo_a_reasoning_budget_only_when_no_limit_is_sent(client, monkeypatch):
+    import httpx2
+
+    from si.models import Gateway
+
+    sent = []
+
+    def handler(request):
+        sent.append(json.loads(request.content))
+        return httpx2.Response(200, json={"choices": [{"message": {"content": "ok"}}],
+                                          "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    monkeypatch.setenv("ERGO_API_KEY", "bedrock-key")
+    monkeypatch.setattr("si.models.Gateway", lambda: Gateway(transport=httpx2.MockTransport(handler)))
+    body = {"model": "ergo:global.amazon.ergo-1.0", "messages": [{"role": "user", "content": "Hi"}]}
+
+    for limit in ({}, {"max_completion_tokens": 1024}):
+        response = client.post("/v1/chat/completions", json={**body, **limit})
+        assert response.status_code == 200, response.text
+
+    assert [payload["max_completion_tokens"] for payload in sent] == [8192, 1024]
 
 
 def test_prompts_version_and_safe_render(client):

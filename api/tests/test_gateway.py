@@ -15,7 +15,8 @@ def request(**kwargs):
 def clear_credentials(monkeypatch):
     for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
                 "OPENAI_COMPATIBLE_BASE_URL", "OPENAI_COMPATIBLE_API_KEY", "EMBEDDING_MODEL",
-                "OPENAI_MODEL", "ANTHROPIC_MODEL", "GEMINI_MODEL", "OPENAI_COMPATIBLE_MODEL"):
+                "OPENAI_MODEL", "ANTHROPIC_MODEL", "GEMINI_MODEL", "OPENAI_COMPATIBLE_MODEL",
+                "ERGO_API_KEY", "ERGO_BASE_URL", "ERGO_MODEL", "ERGO_REASONING_EFFORT"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -70,7 +71,7 @@ def test_routing(monkeypatch):
     assert gateway.route("fastest").startswith("openai:")
     assert gateway.route("best").startswith("anthropic:")
     assert gateway.model_info("openai:custom")["available"]
-    assert len(gateway.list_models()) == 5
+    assert len(gateway.list_models()) == 6
 
 
 def test_cache_eligibility_uses_supported_sampling(monkeypatch):
@@ -81,6 +82,7 @@ def test_cache_eligibility_uses_supported_sampling(monkeypatch):
     assert not gateway.can_cache("anthropic:claude-sonnet-5-5")
     assert gateway.can_cache("gemini:gemini-2.5-flash")
     assert not gateway.can_cache("gemini:gemini-3.5-flash-lite")
+    assert not gateway.can_cache("ergo:global.amazon.ergo-1.0")
 
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
@@ -91,6 +93,7 @@ def test_cache_eligibility_uses_supported_sampling(monkeypatch):
     ("openai", "OPENAI_MODEL", "fastest"),
     ("anthropic", "ANTHROPIC_MODEL", "best"),
     ("gemini", "GEMINI_MODEL", "cheapest"),
+    ("ergo", "ERGO_MODEL", "cheapest"),
     ("compatible", "OPENAI_COMPATIBLE_MODEL", "cheapest"),
 ])
 @pytest.mark.asyncio
@@ -110,6 +113,8 @@ async def test_provider_catalog_defaults_are_environment_configurable(monkeypatc
         if provider == "anthropic":
             assert "temperature" not in payload and "thinking" not in payload
             return httpx2.Response(200, json={"content": [{"type": "text", "text": "ok"}]})
+        if provider == "ergo":  # Ergo payload rules are covered by the Ergo tests.
+            return httpx2.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
         limit = "max_completion_tokens" if provider == "openai" else "max_tokens"
         assert {"max_tokens", "max_completion_tokens"} & set(payload) == {limit}
         assert payload[limit] == 512 and payload["temperature"] == 0
@@ -197,11 +202,54 @@ async def test_provider_function_normalization(monkeypatch, provider):
     ("anthropic:claude-sonnet-4-6", True), ("anthropic:claude-haiku-4-5-20251001", True),
     ("anthropic:claude-sonnet-4-20250514", True), ("anthropic:claude-3-5-haiku-20241022", True),
     ("gemini:gemini-3.5-flash-lite", False), ("gemini:gemini-2.5-flash", True),
+    ("ergo:global.amazon.ergo-1.0", False),
 ])
 def test_temperature_sent_only_to_models_that_honour_it(model, sampled):
     provider, name = model.split(":")
     payload = Gateway()._payload(request(temperature=0.2), provider, name)
     assert ("temperature" in (payload["generationConfig"] if provider == "gemini" else payload)) is sampled
+
+
+@pytest.mark.asyncio
+async def test_ergo_defaults_to_bedrock_with_a_reasoning_budget(monkeypatch):
+    monkeypatch.setenv("ERGO_API_KEY", "test-key")
+    payloads = []
+    def handle(req):
+        assert str(req.url) == "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1/chat/completions"
+        assert req.headers["Authorization"] == "Bearer " + "test-key"
+        payloads.append(json.loads(req.content))
+        return httpx2.Response(200, json={"choices": [{"message": {"content": "ok"}}],
+                                          "usage": {"prompt_tokens": 1000, "completion_tokens": 2000}})
+    gateway = Gateway(transport=httpx2.MockTransport(handle))
+    response = await gateway.chat(request(model="ergo:global.amazon.ergo-1.0"))
+    await gateway.chat(request(model="ergo:global.amazon.ergo-1.0", max_tokens=1024))
+    # Reasoning counts toward the limit: unset max_tokens gets 8,192, explicit limits are kept.
+    assert [payload["max_completion_tokens"] for payload in payloads] == [8192, 1024]
+    assert all("max_tokens" not in payload and payload["reasoning_effort"] == "low" for payload in payloads)
+    assert response.content == "ok"
+    assert response.cost == pytest.approx((1000 * 1.0 + 2000 * 3.0) / 1_000_000)
+
+
+@pytest.mark.asyncio
+async def test_ergo_self_hosted_url_and_reasoning_effort(monkeypatch):
+    monkeypatch.setenv("ERGO_BASE_URL", "http://ergo.internal:8000/v1/")
+    monkeypatch.setenv("ERGO_REASONING_EFFORT", "high")
+    def handle(req):
+        assert str(req.url) == "http://ergo.internal:8000/v1/chat/completions"
+        assert "Authorization" not in req.headers
+        data = json.loads(req.content)
+        assert data["reasoning_effort"] == "high"
+        assert data["tools"][0]["function"]["name"] == "calculator"
+        assert data["response_format"]["json_schema"]["schema"] == {"type": "object"}
+        return httpx2.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+    gateway = Gateway(transport=httpx2.MockTransport(handle))
+    # A base URL alone configures Ergo, for servers that need no key.
+    assert gateway.route("best") == "ergo:global.amazon.ergo-1.0"
+    response = await gateway.chat(request(
+        model="best", response_schema={"type": "object"},
+        tools=[ToolSpec(name="calculator", description="math", parameters={"type": "object"})],
+    ))
+    assert response.model == "ergo:global.amazon.ergo-1.0" and response.content == "{}"
 
 
 @pytest.mark.asyncio
@@ -285,7 +333,7 @@ async def test_no_retry_on_auth_error(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini"])
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini", "ergo"])
 async def test_real_stream_payload_and_deltas(monkeypatch, provider):
     monkeypatch.setenv(f"{provider.upper()}_API_KEY", "test-key")
     def handle(req):

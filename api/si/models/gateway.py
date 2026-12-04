@@ -2,13 +2,15 @@
 
 The default mock needs no credentials. Use provider-prefixed model names, or
 ``auto`` / ``cheapest`` / ``fastest`` / ``best`` for configured-provider routing.
-Override catalog IDs with OPENAI_MODEL, ANTHROPIC_MODEL, GEMINI_MODEL, and
-OPENAI_COMPATIBLE_MODEL (bare provider model IDs). Provider releases may retire
+Override catalog IDs with OPENAI_MODEL, ANTHROPIC_MODEL, GEMINI_MODEL, ERGO_MODEL,
+and OPENAI_COMPATIBLE_MODEL (bare provider model IDs). Provider releases may retire
 built-in examples; use an ID available to your account, or an explicit
 ``provider:model`` request. Catalog prices/ranks remain approximate even when
 IDs are overridden. Built-in IDs and list prices (USD per 1M tokens) follow
-provider announcements as of November 2026. Reasoning settings in
-``_REQUEST_OPTIONS`` apply only to the exact model IDs listed there.
+provider announcements as of November 2026 (Amazon Ergo: its December 2026 launch).
+Reasoning settings in ``_REQUEST_OPTIONS`` apply only to the exact model IDs listed
+there. Amazon Ergo uses Bedrock's OpenAI-compatible Chat Completions API, or
+ERGO_BASE_URL for another Region or a self-hosted server.
 Paid-provider availability is not verified by this module.
 No prompt or credentials are included in provider error messages.
 """
@@ -41,6 +43,10 @@ _DEFAULT_MODELS: dict[str, dict[str, Any]] = {
     "gemini:gemini-3.5-flash-lite": {
         "provider": "gemini", "input_price": 0.30, "output_price": 2.50, "speed": 2, "quality": 1,
     },
+    # List price for Bedrock's Global cross-Region profile; the US-only profile costs more.
+    "ergo:global.amazon.ergo-1.0": {
+        "provider": "ergo", "input_price": 1.0, "output_price": 3.0, "speed": 2, "quality": 2,
+    },
     "compatible:default": {
         "provider": "compatible", "input_price": 0.0, "output_price": 0.0, "speed": 1, "quality": 1,
     },
@@ -53,17 +59,24 @@ _REQUEST_OPTIONS: dict[str, dict[str, Any]] = {
     "anthropic:claude-sonnet-5-5": {"thinking": {"type": "between_tools"}},
 }
 # Claude 4.7+ rejects non-default sampling values and Google recommends the default for Gemini 3+,
-# so temperature is sent only to older models that still honour it.
+# so temperature is sent only to older models that still honour it. Bedrock rejects temperature
+# for Ergo (HTTP 400 on Converse), so the Ergo pattern matches nothing.
 _LEGACY_SAMPLING = {
     "anthropic": re.compile(r"claude-(3-|(opus|sonnet|haiku)-4-([0-6](\D|$)|\d{8}))"),
     "gemini": re.compile(r"gemini-[12]\.|gemma-"),
+    "ergo": re.compile(r"(?!)"),
 }
+_ERGO_BASE_URL = "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1"
+# Ergo always reasons, and its reasoning tokens count toward the output limit. AWS recommends at
+# least 8,192, which requests that leave max_tokens unset get; explicit limits are sent unchanged.
+_ERGO_MAX_TOKENS = 8192
 # Google's documented placeholder for replayed function calls that have no thought signature.
 _SKIP_SIGNATURE = "skip_thought_signature_validator"
 MODEL_ENV = {
     "openai": "OPENAI_MODEL",
     "anthropic": "ANTHROPIC_MODEL",
     "gemini": "GEMINI_MODEL",
+    "ergo": "ERGO_MODEL",
     "compatible": "OPENAI_COMPATIBLE_MODEL",
 }
 
@@ -84,6 +97,7 @@ KEYS = {
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "gemini": "GEMINI_API_KEY",
+    "ergo": "ERGO_API_KEY",
     "compatible": "OPENAI_COMPATIBLE_API_KEY",
 }
 
@@ -181,6 +195,9 @@ class Gateway:
             return True
         if provider == "compatible":
             return bool(os.getenv("OPENAI_COMPATIBLE_BASE_URL"))
+        if provider == "ergo":
+            # Bedrock needs an API key; a self-hosted server may need only its URL.
+            return bool(os.getenv("ERGO_API_KEY") or os.getenv("ERGO_BASE_URL"))
         return bool(os.getenv(KEYS[provider]))
 
     def model_info(self, model: str) -> dict[str, Any]:
@@ -333,20 +350,29 @@ class Gateway:
             return f"https://generativelanguage.googleapis.com/v1beta/models/{name}:{action}", {
                 "x-goog-api-key": key,
             }
-        base = os.getenv("OPENAI_COMPATIBLE_BASE_URL", "") if provider == "compatible" else "https://api.openai.com/v1"
+        base = {
+            "compatible": os.getenv("OPENAI_COMPATIBLE_BASE_URL", ""),
+            "ergo": os.getenv("ERGO_BASE_URL") or _ERGO_BASE_URL,
+        }.get(provider, "https://api.openai.com/v1")
         headers = {"Authorization": "Bearer " + key} if key else {}
         return f"{base.rstrip('/')}/chat/completions", headers
 
     def _payload(self, request: ChatRequest, provider: str, name: str) -> dict[str, Any]:
         legacy = _LEGACY_SAMPLING.get(provider)
         sampling = {"temperature": request.temperature} if legacy is None or legacy.match(name) else {}
-        # OpenAI deprecated max_tokens (reasoning models reject it); compatible servers may only know it.
-        limit = "max_completion_tokens" if provider == "openai" else "max_tokens"
+        # OpenAI deprecated max_tokens (reasoning models reject it) and Bedrock documents
+        # max_completion_tokens for Ergo; compatible servers may only know max_tokens.
+        limit = "max_completion_tokens" if provider in ("openai", "ergo") else "max_tokens"
         common: dict[str, Any] = {
             "model": name, limit: request.max_tokens, **sampling,
             **_REQUEST_OPTIONS.get(f"{provider}:{name}", {}),
         }
-        if provider in ("openai", "compatible"):
+        if provider == "ergo":
+            # Bedrock rejects "none" because Ergo always reasons; "low" is the closest setting.
+            common["reasoning_effort"] = os.getenv("ERGO_REASONING_EFFORT", "").strip() or "low"
+            if "max_tokens" not in request.model_fields_set:
+                common[limit] = _ERGO_MAX_TOKENS
+        if provider in ("openai", "compatible", "ergo"):
             messages = []
             for message in request.messages:
                 item: dict[str, Any] = {"role": message.role, "content": message.content}

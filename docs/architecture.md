@@ -7,7 +7,7 @@ flowchart TD
     API --> AUTH[Project keys + roles + audit]
     AUTH --> REDIS[Redis: quotas / budgets / cache / ARQ]
     API --> GUARD[Pre/post guardrails]
-    GUARD --> GW[Model gateway: mock / OpenAI / Anthropic / Gemini / compatible]
+    GUARD --> GW[Model gateway: mock / OpenAI / Anthropic / Gemini / Ergo / compatible]
     API --> PG[(Postgres + pgvector)]
     REDIS --> WORKER[Background worker]
     WORKER --> AGENT[Bounded agent loop + approvals]
@@ -41,8 +41,11 @@ whose conversation prefix changed, so thinking blocks that come later in a turn 
 dropped, losing their reasoning without an error. Gemini 3 rejects a step whose first
 call has no signature, so calls created elsewhere get Google's
 `skip_thought_signature_validator` placeholder. `/v1/chat/completions` does not carry
-this state. Anthropic requests use API version 2023-06-01, which still accepts
-`temperature` for older Claude models; OpenAI requests send `max_completion_tokens`.
+this state. Amazon Ergo always reasons, but Bedrock's Chat Completions API returns only
+reasoning token counts, so Ergo has no state to carry. Anthropic requests use API
+version 2023-06-01, which still accepts `temperature` for older Claude models; OpenAI
+and Ergo requests send `max_completion_tokens`. Ergo requests also send
+`reasoning_effort` and never `temperature`.
 
 The API derives project scope from a hashed API key, not a client-supplied project ID.
 Project ownership is checked before accessing collections, agents, runs, prompts,
