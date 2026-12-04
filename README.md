@@ -119,7 +119,7 @@ stops a run and `POST /v1/runs/{id}/resume` requeues an interrupted one. See the
 
 | Layer | Location | MVP implementation |
 |---|---|---|
-| Models | `api/si/models` | Mock, OpenAI, Anthropic, Gemini, OpenAI-compatible REST adapters; policies, retries/fallback, tool calls, schemas, usage |
+| Models | `api/si/models` | Mock, OpenAI, Anthropic, Gemini, Amazon Ergo, OpenAI-compatible REST adapters; policies, retries/fallback, tool calls, schemas, usage |
 | Context | `api/si/rag` | txt/md/pdf/html ingestion tracked per document, overlapping chunks, 64-dimensional embeddings, vector + full-text RRF, URL connector, reranker seam |
 | Agents | `api/si/agents` | Persisted definitions, tool catalog, bounded tool loop, session/long-term memory, approvals, cancel/resume, MCP client, ARQ jobs |
 | Developer tools | `sdk/python`, `web` | SDK/CLI, streaming playground with options, agent editor and run controls, knowledge upload/URL import/search/document management, memory browser, settings (usage, keys, audit log), prompt versions, filtered traces, evals |
@@ -141,6 +141,7 @@ changing the env value does not revoke previously issued keys.
 | `POSTGRES_PASSWORD` | Compose database password; local demo default is not a production credential |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` | Optional hosted adapters |
 | `OPENAI_COMPATIBLE_BASE_URL`, `OPENAI_COMPATIBLE_API_KEY` | Ollama/vLLM or another compatible service |
+| `ERGO_API_KEY`, `ERGO_BASE_URL`, `ERGO_MODEL`, `ERGO_REASONING_EFFORT` | Optional [Amazon Ergo](#amazon-ergo) through Bedrock or a self-hosted server |
 | `EMBEDDING_MODEL` | Optional OpenAI/compatible embedding model; must support 64-dimensional vectors |
 | `SI_RATE_LIMIT` | Requests/minute per project (default 120) |
 | `SI_MONTHLY_TOKENS`, `SI_MONTHLY_COST` | Monthly project budgets (default 1,000,000 tokens / 100 USD) |
@@ -156,13 +157,45 @@ Changing the embedding model/dimension requires re-ingestion and a schema migrat
 The public chat API buffers a completion before sending SSE chunks so post-generation
 guardrails and accounting finish before emission; the gateway also exposes upstream
 streaming for integrations that can safely apply incremental policies.
-Model policy metadata and USD list prices (as of November 2026) are estimates, not
-billing statements.
+Model policy metadata and USD list prices (as of November 2026; Ergo's from its December
+2026 launch) are estimates, not billing statements.
 HTTP requests and model calls each have a project-scoped minute limit; token/cost
 budgets are reserved for model work, not ordinary reads. Over a limit, the API
 returns 429 with a `Retry-After` header (seconds until that window or budget
 resets); `GET /v1/usage` and `si usage` report current consumption.
 Provider credentials stay on the backend; the console uses only the project API key.
+
+### Amazon Ergo
+
+[Amazon Ergo 1.0](https://github.com/aws-samples/amazon-ai-samples/tree/main/Ergo) is an
+open-weight reasoning model. To use it through Amazon Bedrock, set `ERGO_API_KEY` to a
+Bedrock API key that may invoke the Ergo inference profiles, restart the API and worker,
+and select `ergo:global.amazon.ergo-1.0`. Requests go to Bedrock's OpenAI-compatible Chat
+Completions endpoint in `us-west-2`, and the Global profile may serve them from any
+commercial Region. Set `ERGO_MODEL=us.amazon.ergo-1.0` to keep inference in US Regions;
+that profile costs more than SI's estimate. Set `ERGO_BASE_URL` for another Region
+(`https://bedrock-runtime.REGION.amazonaws.com/openai/v1`) or a self-hosted vLLM/SGLang
+server. For a self-hosted server, `ERGO_API_KEY` is optional and `ERGO_MODEL` must be its
+served model name; check that it accepts the request fields below.
+
+Bedrock's endpoint is OpenAI-compatible, but the generic `compatible` provider doesn't
+suit a model that always reasons, so Ergo has its own. It:
+
+- omits `temperature`, which Bedrock's Converse API rejects for Ergo;
+- sends `reasoning_effort` from `ERGO_REASONING_EFFORT`: `low` by default, or `medium`,
+  `high`, `xhigh` or `max` (reasoning can't be turned off);
+- sends `max_completion_tokens`, using 8,192 when a request sets no limit, as AWS
+  recommends, because reasoning counts toward it. An explicit limit is sent unchanged, and
+  a small one can end the reply before any answer;
+- estimates cost at the Global profile's list price ($1 input, $3 output per 1M tokens).
+
+Ergo takes text only, provides no embeddings, and its responses aren't cached. Bedrock
+returns no reasoning text, so there is none to replay between tool-call turns. Guardrail
+and budget pre-checks use the effective output limit; when routing or fallback can select
+Ergo, the 8,192-token default applies to all candidates. Budgets are reconciled to actual
+usage afterward. The gateway abandons a call after 30 seconds without data, then retries
+it, so long answers at high efforts can fail. Tests mock Bedrock; live calls aren't part
+of CI.
 
 ## Extension points
 

@@ -61,6 +61,65 @@ def test_chat_quota_estimate_includes_tool_schema(client, monkeypatch):
     assert estimates[0] > 20 + len("hi")
 
 
+@pytest.mark.parametrize("model", ["ergo:custom", "auto", "mock"])
+async def test_project_gateway_resolves_limit_before_guardrails_and_quota(
+    database, redis, monkeypatch, model
+):
+    import json
+    from dataclasses import replace
+
+    import httpx2
+    from fastapi import HTTPException
+
+    from si.agents.runtime import ProjectGateway
+    from si.config import settings
+    from si.guardrails import GuardrailError
+    from si.models import ChatRequest, Gateway, Message
+    from si.quotas import reserve
+
+    monkeypatch.setenv("ERGO_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    payloads = []
+    reservations = []
+
+    async def capture_reservation(redis, project_id, tokens, cost):
+        reservations.append(tokens)
+        return await reserve(redis, project_id, tokens, cost)
+
+    monkeypatch.setattr("si.agents.runtime.reserve", capture_reservation)
+
+    def handle(req):
+        payloads.append(json.loads(req.content))
+        if req.url.host == "api.openai.com":
+            return httpx2.Response(500)
+        return httpx2.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    fallback = ["ergo:custom"] if model == "mock" else []
+    gateway = Gateway(transport=httpx2.MockTransport(handle), retries=0, fallback_models=fallback)
+    with database() as session:
+        project = ProjectGateway(session, "test-one", redis, gateway)
+        long = ChatRequest(model=model, messages=[Message(role="user", content="x" * 30000)])
+        with pytest.raises(GuardrailError):
+            await project.chat(long)
+        assert redis.rate == 0 and not payloads
+
+        short = ChatRequest(model=model, messages=[Message(role="user", content="Hi")])
+        await project.chat(short)
+        assert 8192 <= reservations[-1] < 9000
+        if model != "mock":
+            assert payloads[-1]["max_completion_tokens"] == 8192
+
+        payloads.clear()
+        monkeypatch.setattr("si.quotas.settings", replace(settings, monthly_tokens=2000))
+        with pytest.raises(HTTPException) as exc:
+            await project.chat(short)
+        assert exc.value.status_code == 429 and not payloads
+
+        if model != "mock":
+            await project.chat(short.model_copy(update={"max_tokens": 512}))
+            assert payloads[-1]["max_completion_tokens"] == 512
+
+
 async def test_worker_cancellation_does_not_overwrite_replacement_claim(database, monkeypatch):
     from worker.main import execute_agent
 

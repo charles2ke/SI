@@ -263,6 +263,8 @@ async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
         body = ChatRequest.model_validate(payload)
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         raise HTTPException(422, "Invalid chat request") from exc
+    gateway = Gateway()
+    body = gateway.resolve_output_limit(body)
     guard = Guardrails()
     try:
         body = guard.check_request(body)
@@ -273,7 +275,6 @@ async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
     reservation = await reserve(redis, key.project_id, estimate, estimate * 0.0001)
     cache_key = "si:cache:v1:" + key.project_id + ":" + hashlib.sha256(
         json.dumps(body.model_dump(mode="json"), sort_keys=True).encode()).hexdigest()
-    gateway = Gateway()
     cache_eligible = False
     cached = None
     try:

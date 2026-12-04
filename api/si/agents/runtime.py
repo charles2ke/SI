@@ -29,6 +29,7 @@ class ProjectGateway:
         return await reserve(self.redis, self.project_id, tokens, tokens * 0.0001)
 
     async def chat(self, request: Any) -> Any:
+        request = self.gateway.resolve_output_limit(request)
         request = self.guard.check_request(request)
         estimate = len(json.dumps(request.model_dump(mode="json")).encode()) + request.max_tokens
         reservation = await self._reserve(estimate)

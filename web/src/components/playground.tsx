@@ -59,7 +59,7 @@ export function Playground({ api }: { api: Api }) {
       <label>System prompt <small>Sent first with every message in this conversation.</small><textarea rows={3} maxLength={100000} value={system} onChange={e => setSystem(e.target.value)} placeholder="You are a concise assistant." /></label>
       <div className="two-columns">
         <label>Temperature <small>0–2; blank uses the server default (0). Some models ignore it.</small><input type="number" min={0} max={2} step={0.1} value={temperature} onChange={e => setTemperature(e.target.value)} placeholder="0" /></label>
-        <label>Max tokens <small>1–32768; blank uses the server default (512).</small><input type="number" min={1} max={32768} step={1} value={maxTokens} onChange={e => setMaxTokens(e.target.value)} placeholder="512" /></label>
+        <label>Max tokens <small>1–32768; blank uses the server default (512, or 8,192 for Ergo).</small><input type="number" min={1} max={32768} step={1} value={maxTokens} onChange={e => setMaxTokens(e.target.value)} placeholder="512" /></label>
       </div>
     </details>
     <ResourceStatus {...models} /><ErrorBox error={error} />

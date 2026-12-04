@@ -42,18 +42,25 @@ prompt versions, approvals and evaluation payloads. Models are listed at
 ## Hosted or local models
 
 Set a provider's key in `.env`, restart API/worker, then select its model identifier.
-The built-in hosted IDs are `openai:gpt-6-luna`, `anthropic:claude-sonnet-5-5` and
-`gemini:gemini-3.5-flash-lite`. Other `provider:model` IDs are passed through and
+The built-in hosted IDs are `openai:gpt-6-luna`, `anthropic:claude-sonnet-5-5`,
+`gemini:gemini-3.5-flash-lite` and `ergo:global.amazon.ergo-1.0` (Amazon Ergo on
+Bedrock). Other `provider:model` IDs are passed through and
 priced with that provider's built-in estimate. The gateway turns off up-front
-reasoning only for the built-in OpenAI and Anthropic models. Other models keep their
+reasoning only for the built-in OpenAI and Anthropic models. Ergo always reasons, so
+it gets low effort and an 8,192-token default limit instead; see
+[Amazon Ergo](../README.md#amazon-ergo). Other models keep their
 provider's thinking defaults, which may spend part of `max_tokens`, and other OpenAI
-reasoning models may reject `temperature`. Claude 4.7+ and Gemini 3+ models always
-run at their default temperature.
+reasoning models may reject `temperature`. Claude 4.7+, Gemini 3+ and Ergo models
+always run at their default temperature.
 Compatible endpoints use `OPENAI_COMPATIBLE_BASE_URL` (including `/v1` when required
-by that server) and an optional key. For a host Ollama/vLLM service, use a
-container-reachable hostname instead of `localhost`; containers' localhost refers
-to themselves. Provider API adapters are covered by mocked transport tests;
-live paid-provider behavior requires credentials and a separate smoke test.
+by that server) and an optional key. For a host Ollama/vLLM service, or a self-hosted
+Ergo server in `ERGO_BASE_URL`, use a container-reachable hostname instead of
+`localhost`; containers' localhost refers to themselves. If Ergo requests fail, check
+that the Bedrock key hasn't expired and allows `bedrock:InvokeModel` and
+`bedrock:InvokeModelWithResponseStream` on the Ergo inference profiles; the gateway
+doesn't relay provider error details. Provider API adapters are covered by mocked
+transport tests; live paid-provider behavior requires credentials and a separate
+smoke test.
 
 Keep embeddings fixed for each collection. The default mock embedding is suitable
 only for this deterministic demo. Re-ingest after changing the embedding backend.
