@@ -30,6 +30,11 @@ async function fitsMobile(page: Page) {
 }
 /** Number of rendered lines in an element's text; more than one means it wrapped. */
 const lineCount = (locator: Locator) => locator.evaluate(el => { const range = document.createRange(); range.selectNodeContents(el); return range.getClientRects().length; });
+const USAGE = {
+  period: "2025-01", resets_at: "2025-02-01T00:00:00+00:00",
+  tokens: { used: 42000, limit: 1000000 }, cost: { used: 0.84, limit: 100 },
+  requests_per_minute: { used: 2, limit: 120 }, model_calls_per_minute: { used: 1, limit: 120 },
+};
 
 test("connect, stream chat, and render responsive workspace", async ({ page }, testInfo) => {
   await mock(page);
@@ -920,7 +925,10 @@ test("the console sends security headers and runs without CSP violations", async
 });
 
 test("tabs deep-link through the URL hash, follow history, and disconnect forgets the key", async ({ page }, testInfo) => {
-  await mock(page);
+  await mock(page, path => {
+    if (path === "/v1/me") return { id: "key-dev", name: "CI pipeline", role: "developer", project_id: "project-1", project_name: "Default project", expires_at: "2099-04-01T00:00:00+00:00" };
+    if (path === "/v1/usage") return USAGE;
+  });
   await page.goto("/#settings");
   await expect(page.getByRole("heading", { name: "Settings", level: 1 })).toBeVisible();
   await page.getByRole("button", { name: "Use local dev key" }).click();
@@ -931,11 +939,14 @@ test("tabs deep-link through the URL hash, follow history, and disconnect forget
   await page.goBack();
   await expect(page).toHaveURL(/#settings$/);
   await expect(page.getByRole("region", { name: "Settings workspace" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Administration" })).toContainText("This is a developer key.");
 
   await page.getByRole("link", { name: "Skip to content" }).focus();
   await page.keyboard.press("Enter");
   await expect(page.locator("main")).toBeFocused();
   await expect(page).toHaveURL(/#settings$/);
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({ path: testInfo.outputPath("deep-link-settings.png"), fullPage: true });
 
   await page.getByRole("button", { name: "Disconnect" }).click();
@@ -992,6 +1003,7 @@ test("API keys can expire, show their last use, and copy once", async ({ page, c
   const bodies: Body[] = [];
   await mock(page, (path, method, body) => {
     if (path === "/v1/me") return { id: "key-admin", name: "Local admin", role: "admin", project_id: "project-1", project_name: "Default project", expires_at: "2099-03-01T12:00:00+00:00" };
+    if (path === "/v1/usage") return USAGE;
     if (path === "/v1/api-keys" && method === "POST") {
       bodies.push(body);
       keys.push({ id: "key-ci", project_id: "project-1", name: "CI pipeline", role: "developer", revoked: false, last_used_at: null, expires_at: "2099-04-01T00:00:00+00:00" });
@@ -1042,12 +1054,14 @@ test("traces load older spans page by page", async ({ page }, testInfo) => {
   });
   await connect(page); await go(page, "Traces");
   await expect(page.locator(".trace")).toHaveCount(50);
-  await page.getByRole("button", { name: "Load older spans" }).click();
+  const older = page.getByRole("button", { name: "Load older spans" });
+  await older.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: testInfo.outputPath("traces-paging.png") });
+  await older.click();
   await expect(page.locator(".trace")).toHaveCount(53);
   await expect(page.getByText("Showing 53 spans.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Load older spans" })).toHaveCount(0);
   expect(queries).toEqual(["limit=50", "limit=50&before=span-050"]);
-  await page.screenshot({ path: testInfo.outputPath("traces-paging.png") });
 });
 
 test("SSE parser preserves partial UTF-8, line boundaries, final events and DONE", async () => {
