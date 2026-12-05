@@ -1,7 +1,7 @@
 from alembic import context
 from sqlalchemy import text
 
-from si.db import Base, engine
+from si.db import Base, engine, hold_startup_lock
 
 if context.is_offline_mode():
     context.configure(url=str(engine.url), target_metadata=Base.metadata, literal_binds=True)
@@ -9,9 +9,10 @@ if context.is_offline_mode():
         context.run_migrations()
 else:
     with engine.connect() as connection:
-        if engine.dialect.name == "postgresql":
-            connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-            connection.commit()
         context.configure(connection=connection, target_metadata=Base.metadata)
         with context.begin_transaction():
+            # Replicas starting together migrate one at a time; the rest then find the schema current.
+            hold_startup_lock(connection)
+            if engine.dialect.name == "postgresql":
+                connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
             context.run_migrations()

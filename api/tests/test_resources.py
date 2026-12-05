@@ -1,10 +1,14 @@
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx2
+import pytest
 from sqlalchemy import create_engine, func, inspect, select, text
 
-from si.db import Agent, Audit, Chunk, Document, EvalRun, Run, Span
+from si.db import STARTUP_LOCK, Agent, Audit, Chunk, Document, EvalRun, Run, Span
 
 VIEWER = {"x-api-key": "viewer"}
 OTHER = {"x-api-key": "other"}
@@ -71,6 +75,28 @@ def test_traces_filter_by_kind_and_run(client):
     assert scoped and {span["run_id"] for span in scoped} == {run["id"]}
     assert client.get("/v1/traces", params={"kind": "request", "run_id": run["id"]}).json() == []
     assert client.get("/v1/traces", params={"kind": "x" * 51}).status_code == 422
+
+
+def test_traces_page_newest_first_with_a_cursor(client, database):
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    with database() as session:
+        session.add_all([
+            Span(id=f"s{index}", project_id="test-one", kind="tool", name="t",
+                 created_at=start + timedelta(minutes=min(index, 3)))
+            for index in range(5)
+        ] + [Span(id="foreign", project_id="test-two", kind="tool", name="t", created_at=start)])
+        session.commit()
+
+    def page(**params):
+        response = client.get("/v1/traces", params={"kind": "tool", **params})
+        return [span["id"] for span in response.json()] if response.is_success else response.status_code
+
+    # s3 and s4 share a timestamp; the id breaks the tie so pages never skip or repeat.
+    assert page(limit=2) == ["s4", "s3"]
+    assert page(limit=2, before="s3") == ["s2", "s1"]
+    assert page(before="s1") == ["s0"]
+    assert page(before="foreign") == 404
+    assert (page(limit=0), page(limit=501)) == (422, 422)
 
 
 def test_tool_catalog_reports_availability(client, monkeypatch):
@@ -305,8 +331,16 @@ def test_eval_metadata_migration_round_trip(tmp_path, monkeypatch):
         connection.execute(text(
             "INSERT INTO chunks (id, project_id, collection_id, text, embedding) "
             "VALUES ('k', 'p', 'c', 'legacy', '[0]')"))
+        connection.execute(text(
+            "INSERT INTO api_keys (id, project_id, name, key_hash, role, revoked) "
+            "VALUES ('key', 'p', 'K', 'hash', 'admin', 0)"))
     command.upgrade(config, "head")
     assert "claim_id" in {column["name"] for column in inspect(engine).get_columns("runs")}
+    assert "ix_spans_project_created" in {index["name"] for index in inspect(engine).get_indexes("spans")}
+    with engine.connect() as connection:
+        # Existing keys have no recorded creation time and never expire.
+        assert connection.execute(text(
+            "SELECT created_at, last_used_at, expires_at FROM api_keys")).one() == (None, None, None)
     with engine.connect() as connection:
         row = connection.execute(text("SELECT config, created_at FROM eval_runs")).one()
         # Chunks indexed before documents were tracked keep a null document.
@@ -316,8 +350,32 @@ def test_eval_metadata_migration_round_trip(tmp_path, monkeypatch):
     columns = {column["name"] for column in inspect(engine).get_columns("eval_runs")}
     assert columns == {"id", "project_id", "results", "score", "status"}
     assert "claim_id" not in {column["name"] for column in inspect(engine).get_columns("runs")}
+    assert {column["name"] for column in inspect(engine).get_columns("api_keys")} == {
+        "id", "project_id", "name", "key_hash", "role", "revoked"}
+    assert "ix_spans_project_created" not in {index["name"] for index in inspect(engine).get_indexes("spans")}
     assert "documents" not in inspect(engine).get_table_names()
     assert "document_id" not in {column["name"] for column in inspect(engine).get_columns("chunks")}
     with engine.connect() as connection:
         assert connection.execute(text("SELECT text FROM chunks")).scalar_one() == "legacy"
+    engine.dispose()
+
+
+@pytest.mark.skipif(not os.getenv("SI_TEST_DATABASE_URL", "").startswith("postgresql"),
+                    reason="advisory locks need Postgres")
+def test_startup_migrations_wait_for_another_replica(monkeypatch):
+    from alembic.config import Config
+
+    from alembic import command
+
+    url = os.environ["SI_TEST_DATABASE_URL"].replace("postgresql://", "postgresql+psycopg://", 1)
+    engine = create_engine(url)
+    monkeypatch.setattr("si.db.engine", engine)
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    with ThreadPoolExecutor(1) as pool, engine.connect() as replica:
+        replica.execute(text("SELECT pg_advisory_lock(:key)"), {"key": STARTUP_LOCK})
+        upgrade = pool.submit(command.upgrade, config, "head")
+        with pytest.raises(TimeoutError):
+            upgrade.result(timeout=1)
+        replica.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": STARTUP_LOCK})
+        upgrade.result(timeout=60)
     engine.dispose()

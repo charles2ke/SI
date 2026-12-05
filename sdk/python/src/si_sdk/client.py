@@ -298,8 +298,13 @@ class Client:
             "session_id": session_id, "include_long_term": include_long_term,
         })
 
-    def traces(self, run_id: str | None = None, kind: str | None = None) -> Any:
-        params = {key: value for key, value in (("run_id", run_id), ("kind", kind)) if value}
+    def traces(
+        self, run_id: str | None = None, kind: str | None = None, *,
+        before: str | None = None, limit: int | None = None,
+    ) -> Any:
+        """Newest first, up to 500 spans; pass the last span's id as ``before`` for older ones."""
+        filters = {"run_id": run_id, "kind": kind, "before": before, "limit": limit}
+        params = {key: value for key, value in filters.items() if value is not None and value != ""}
         return self.request("GET", "/v1/traces", params=params or None)
 
     def prompts(self) -> Any:
@@ -333,9 +338,14 @@ class Client:
     def api_keys(self) -> Any:
         return self.request("GET", "/v1/api-keys")
 
-    def create_api_key(self, name: str, role: str = "developer") -> dict[str, Any]:
-        """The returned key is shown once; store it securely."""
-        return self.request("POST", "/v1/api-keys", json={"name": name, "role": role})
+    def create_api_key(
+        self, name: str, role: str = "developer", expires_in_days: int | None = None,
+    ) -> dict[str, Any]:
+        """The returned key is shown once; store it securely. Keys never expire by default."""
+        body: dict[str, Any] = {"name": name, "role": role}
+        if expires_in_days is not None:
+            body["expires_in_days"] = expires_in_days
+        return self.request("POST", "/v1/api-keys", json=body)
 
     def revoke_api_key(self, key_id: str) -> None:
         self.request("DELETE", f"/v1/api-keys/{_segment(key_id)}")

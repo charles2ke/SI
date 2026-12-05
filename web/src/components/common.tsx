@@ -15,11 +15,19 @@ export function clip(value: unknown, length = 160) {
   return content.length > length ? `${content.slice(0, length - 1)}…` : content;
 }
 
-/** Format API timestamps; naive values (SQLite) are stored as UTC. */
+/** Parse API timestamps; naive values (SQLite) are stored as UTC. */
+export function instant(value: unknown) {
+  if (typeof value !== "string" || !value) return null;
+  const date = new Date(/(z|[+-]\d\d:?\d\d)$/i.test(value) ? value : `${value}Z`);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
 export function time(value: unknown) {
   if (typeof value !== "string" || !value) return "";
-  const date = new Date(/(z|[+-]\d\d:?\d\d)$/i.test(value) ? value : `${value}Z`);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  return instant(value)?.toLocaleString() ?? value;
+}
+export function day(value: unknown) {
+  if (typeof value !== "string" || !value) return "";
+  return instant(value)?.toLocaleDateString() ?? value;
 }
 
 /** Named fields of a Python str.format template; {{ and }} are literal braces. */

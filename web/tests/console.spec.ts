@@ -30,6 +30,11 @@ async function fitsMobile(page: Page) {
 }
 /** Number of rendered lines in an element's text; more than one means it wrapped. */
 const lineCount = (locator: Locator) => locator.evaluate(el => { const range = document.createRange(); range.selectNodeContents(el); return range.getClientRects().length; });
+const USAGE = {
+  period: "2025-01", resets_at: "2025-02-01T00:00:00+00:00",
+  tokens: { used: 42000, limit: 1000000 }, cost: { used: 0.84, limit: 100 },
+  requests_per_minute: { used: 2, limit: 120 }, model_calls_per_minute: { used: 1, limit: 120 },
+};
 
 test("connect, stream chat, and render responsive workspace", async ({ page }, testInfo) => {
   await mock(page);
@@ -211,7 +216,7 @@ test("reject, cancel, resume, trace, and delete agent runs", async ({ page }, te
   await detail.getByRole("button", { name: "View traces" }).click();
   await expect(page.getByRole("heading", { name: "Traces", level: 1 })).toBeVisible();
   await expect(page.getByLabel("Run ID")).toHaveValue("run-b");
-  await expect.poll(() => traceQuery).toBe("run_id=run-b");
+  await expect.poll(() => traceQuery).toBe("run_id=run-b&limit=50");
   await expect(page.getByText("local-model", { exact: true })).toBeVisible();
 
   await go(page, "Agents");
@@ -438,15 +443,15 @@ test("filter traces and evaluate agents and prompts", async ({ page }, testInfo)
   await expect(page.getByText("GET /v1/models", { exact: true })).toHaveCount(0);
   await page.getByLabel("Run ID").fill("run-1");
   await page.getByRole("button", { name: "Apply filter" }).click();
-  await expect.poll(() => traceQueries.at(-1)).toBe("run_id=run-1&kind=model");
-  expect(traceQueries).toContain("kind=model");
-  await expect(page.getByText("Showing the latest 500 spans (Agent model calls) for run run-1.")).toBeVisible();
+  await expect.poll(() => traceQueries.at(-1)).toBe("run_id=run-1&kind=model&limit=50");
+  expect(traceQueries).toContain("kind=model&limit=50");
+  await expect(page.getByText("Showing spans (Agent model calls) for run run-1, newest first.")).toBeVisible();
   await page.getByText("local-model", { exact: true }).click();
   await expect(page.locator(".trace pre")).toContainText('"latency_ms": 24');
   await expect(page.locator(".trace summary small")).toContainText("24 ms · 12 tokens · $0.0012");
   await page.screenshot({ path: testInfo.outputPath("traces-desktop.png"), fullPage: true });
   await page.getByRole("button", { name: "Clear" }).click();
-  await expect.poll(() => traceQueries.at(-1)).toBe("");
+  await expect.poll(() => traceQueries.at(-1)).toBe("limit=50");
   await expect(page.getByLabel("Run ID")).toHaveValue("");
 
   await go(page, "Evals");
@@ -612,9 +617,9 @@ test("settings show the key, usage, API keys, and a paged audit log", async ({ p
   const keyList = page.getByRole("region", { name: "API keys", exact: true });
   const keyRows = keyList.getByRole("row");
   await expect(keyRows).toHaveCount(4);
-  await expect(keyRows.nth(1)).toContainText(/Local admin\s*this key\s*admin\s*Active/);
+  await expect(keyRows.nth(1)).toContainText(/Local admin\s*this key\s*key-admin\s*admin\s*Active/);
   await expect(keyRows.nth(1).getByRole("button")).toHaveCount(0);
-  await expect(keyRows.nth(3)).toContainText(/Old laptop\s*viewer\s*Revoked/);
+  await expect(keyRows.nth(3)).toContainText(/Old laptop\s*key-old\s*viewer\s*Revoked/);
   await expect(keyRows.nth(3).getByRole("button")).toHaveCount(0);
   await keyList.getByLabel("Key name").fill("Nightly evals");
   await keyList.getByLabel("Role").selectOption("viewer");
@@ -896,6 +901,196 @@ test("playground options shape requests and the conversation can be cleared", as
   await expect(page.getByRole("button", { name: "Clear conversation" })).toBeDisabled();
   await expect(page.getByLabel("System prompt")).toHaveValue("Answer in one sentence.");
   await fitsMobile(page);
+});
+
+test("the console sends security headers and runs without CSP violations", async ({ page }) => {
+  await page.addInitScript(() => {
+    const violations: string[] = [];
+    (window as unknown as { violations: string[] }).violations = violations;
+    document.addEventListener("securitypolicyviolation", event => violations.push(`${event.violatedDirective} ${event.blockedURI}`));
+  });
+  await mock(page);
+  const response = await page.goto("/");
+  const headers = response!.headers();
+  expect(headers["content-security-policy"]).toContain("connect-src 'self' http://localhost:8000;");
+  expect(headers["content-security-policy"]).toContain("frame-ancestors 'none'");
+  expect(headers["content-security-policy"]).not.toContain("unsafe-eval");
+  expect(headers).toMatchObject({ "x-frame-options": "DENY", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-robots-tag": "noindex, nofollow" });
+  expect(headers["x-powered-by"]).toBeUndefined();
+  await page.getByRole("button", { name: "Use local dev key" }).click();
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("local-model");
+  await go(page, "Settings");
+  await expect(page.getByRole("region", { name: "This key" })).toBeVisible();
+  expect(await page.evaluate(() => (window as unknown as { violations: string[] }).violations)).toEqual([]);
+});
+
+test("tabs deep-link through the URL hash, follow history, and disconnect forgets the key", async ({ page }, testInfo) => {
+  await mock(page, path => {
+    if (path === "/v1/me") return { id: "key-dev", name: "CI pipeline", role: "developer", project_id: "project-1", project_name: "Default project", expires_at: "2099-04-01T00:00:00+00:00" };
+    if (path === "/v1/usage") return USAGE;
+  });
+  await page.goto("/#settings");
+  await expect(page.getByRole("heading", { name: "Settings", level: 1 })).toBeVisible();
+  await page.getByRole("button", { name: "Use local dev key" }).click();
+  await expect(page.getByRole("region", { name: "Settings workspace" })).toBeVisible();
+  await go(page, "Traces");
+  await expect(page).toHaveURL(/#traces$/);
+  await expect(page).toHaveTitle("Traces · SI");
+  await page.goBack();
+  await expect(page).toHaveURL(/#settings$/);
+  await expect(page.getByRole("region", { name: "Settings workspace" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Administration" })).toContainText("This is a developer key.");
+
+  await page.getByRole("link", { name: "Skip to content" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("main")).toBeFocused();
+  await expect(page).toHaveURL(/#settings$/);
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("deep-link-settings.png"), fullPage: true });
+
+  await page.getByRole("button", { name: "Disconnect" }).click();
+  await expect(page.getByText("Your workspace is ready")).toBeVisible();
+  await expect(page.getByLabel("API key", { exact: true })).toHaveValue("");
+  await expect(page.getByRole("button", { name: "Disconnect" })).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Settings", level: 1 })).toBeVisible();
+  await expect(page.getByText("Your workspace is ready")).toBeVisible();
+});
+
+test("the composer sends on Enter and keeps Shift+Enter for new lines", async ({ page }) => {
+  const bodies: Body[] = [];
+  await mock(page);
+  await page.route("**/v1/chat/completions", async route => {
+    bodies.push(route.request().postDataJSON());
+    await route.fulfill({ contentType: "text/event-stream", body: 'data: {"choices":[{"delta":{"content":"Noted."}}]}\n\ndata: [DONE]\n\n' });
+  });
+  await connect(page);
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("local-model");
+  const message = page.getByLabel("Message", { exact: true });
+  await message.click();
+  await page.keyboard.type("First line");
+  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.type("Second line");
+  await expect(message).toHaveValue("First line\nSecond line");
+  expect(bodies).toEqual([]);
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("log")).toContainText("Noted.");
+  expect(bodies).toEqual([{ model: "local-model", stream: true, messages: [{ role: "user", content: "First line\nSecond line" }] }]);
+  await expect(message).toHaveValue("");
+  await expect(message).toBeFocused();
+});
+
+test("unreachable APIs explain themselves and server errors carry the request ID", async ({ page }) => {
+  await page.route("http://localhost:8000/**", route => route.abort("connectionrefused"));
+  await connect(page);
+  await expect(page.getByRole("alert").first()).toHaveText("Cannot reach the API at http://localhost:8000. Check that it is running and that CORS_ORIGINS allows this console.");
+  await page.unroute("http://localhost:8000/**");
+  await mock(page, path => path === "/v1/models"
+    ? new Reply(500, { detail: "Internal server error", request_id: "3f2a9c" }, { "X-Request-ID": "3f2a9c", "Access-Control-Expose-Headers": "X-Request-ID" })
+    : undefined);
+  await go(page, "Agents");
+  await go(page, "Playground");
+  await expect(page.getByRole("alert").first()).toHaveText("API 500: Internal server error (request 3f2a9c)");
+});
+
+test("API keys can expire, show their last use, and copy once", async ({ page, context }, testInfo) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const keys: Record<string, unknown>[] = [
+    { id: "key-admin", project_id: "project-1", name: "Local admin", role: "admin", revoked: false, last_used_at: "2025-01-02T10:00:00", expires_at: null },
+    { id: "key-temp", project_id: "project-1", name: "Contractor", role: "developer", revoked: false, last_used_at: null, expires_at: "2020-01-01T00:00:00" },
+  ];
+  const bodies: Body[] = [];
+  await mock(page, (path, method, body) => {
+    if (path === "/v1/me") return { id: "key-admin", name: "Local admin", role: "admin", project_id: "project-1", project_name: "Default project", expires_at: "2099-03-01T12:00:00+00:00" };
+    if (path === "/v1/usage") return USAGE;
+    if (path === "/v1/api-keys" && method === "POST") {
+      bodies.push(body);
+      keys.push({ id: "key-ci", project_id: "project-1", name: "CI pipeline", role: "developer", revoked: false, last_used_at: null, expires_at: "2099-04-01T00:00:00+00:00" });
+      return new Reply(201, { id: "key-ci", name: "CI pipeline", role: "developer", expires_at: "2099-04-01T00:00:00+00:00", key: "si_example_copy_me" });
+    }
+    if (path === "/v1/api-keys") return keys;
+  });
+  await connect(page); await go(page, "Settings");
+  const local = (value: string, format: "date" | "time") => page.evaluate(([value, format]) => format === "date" ? new Date(value).toLocaleDateString() : new Date(value).toLocaleString(), [value, format] as const);
+  await expect(page.getByRole("region", { name: "This key" }).locator("dd").last()).toHaveText(await local("2099-03-01T12:00:00+00:00", "time"));
+
+  const keyList = page.getByRole("region", { name: "API keys", exact: true });
+  const rows = keyList.getByRole("row");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(1)).toContainText(/Local admin\s*this key\s*key-admin\s*admin\s*Active\s*Never/);
+  await expect(rows.nth(1).locator("time")).toHaveText(await local("2025-01-02T10:00:00Z", "date"));
+  await expect(rows.nth(2)).toContainText(/Contractor\s*key-temp\s*developer\s*Expired/);
+  await expect(rows.nth(2).locator("time")).toHaveAttribute("datetime", "2020-01-01T00:00:00");
+  await expect(rows.nth(2).getByRole("cell").nth(4)).toHaveText("Never");
+  await expect(rows.nth(2).getByRole("button", { name: "Revoke Contractor" })).toBeVisible();
+
+  await keyList.getByLabel("Key name").fill("CI pipeline");
+  await expect(keyList.getByLabel("Role")).toHaveAccessibleDescription("Builds and runs agents, knowledge, memory, prompts, and evals.");
+  await keyList.getByLabel("Expires").selectOption("90");
+  await keyList.getByRole("button", { name: "Create key" }).click();
+  const issued = page.getByRole("region", { name: "New API key" });
+  await expect(issued).toContainText(`Expires ${await local("2099-04-01T00:00:00+00:00", "time")}.`);
+  await issued.getByRole("button", { name: "Copy key" }).click();
+  await expect(issued).toContainText("Copied to the clipboard.");
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("si_example_copy_me");
+  expect(bodies).toEqual([{ name: "CI pipeline", role: "developer", expires_in_days: 90 }]);
+  await expect(rows).toHaveCount(4);
+  await expect(rows.nth(2)).toContainText(/CI pipeline\s*key-ci\s*developer\s*Active/);
+  await expect(rows.nth(3)).toContainText("Expired");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("settings-key-lifecycle.png"), fullPage: true });
+  await issued.getByRole("button", { name: "I’ve stored it" }).click();
+  await expect(issued).toHaveCount(0);
+});
+
+test("traces load older spans page by page", async ({ page }, testInfo) => {
+  const queries: string[] = [];
+  const span = (n: number) => ({ id: `span-${String(n).padStart(3, "0")}`, kind: "request", name: `GET /v1/agents/${n}`, run_id: null, latency_ms: 2, tokens: 0, cost: 0, created_at: "2025-01-02T10:00:00", inputs: {}, outputs: {} });
+  await mock(page, (path, method, body, query) => {
+    if (path !== "/v1/traces") return;
+    queries.push(query.toString());
+    return query.get("before") === "span-050" ? Array.from({ length: 3 }, (_, i) => span(51 + i)) : Array.from({ length: 50 }, (_, i) => span(1 + i));
+  });
+  await connect(page); await go(page, "Traces");
+  await expect(page.locator(".trace")).toHaveCount(50);
+  const older = page.getByRole("button", { name: "Load older spans" });
+  await older.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: testInfo.outputPath("traces-paging.png") });
+  await older.click();
+  await expect(page.locator(".trace")).toHaveCount(53);
+  await expect(page.getByText("Showing 53 spans.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Load older spans" })).toHaveCount(0);
+  expect(queries).toEqual(["limit=50", "limit=50&before=span-050"]);
+});
+
+test("stale trace-page errors do not appear after changing filters", async ({ page }) => {
+  const queries: string[] = [];
+  let markOlderStarted!: () => void;
+  let releaseOlder!: (result: Reply) => void;
+  const olderStarted = new Promise<void>(resolve => { markOlderStarted = resolve; });
+  const pendingOlder = new Promise<Reply>(resolve => { releaseOlder = resolve; });
+  const span = (n: number) => ({ id: `span-${String(n).padStart(3, "0")}`, kind: "request", name: `GET /v1/agents/${n}`, run_id: null, latency_ms: 2, tokens: 0, cost: 0, created_at: "2025-01-02T10:00:00", inputs: {}, outputs: {} });
+  await mock(page, async (path, method, body, query) => {
+    if (path !== "/v1/traces") return;
+    queries.push(query.toString());
+    if (query.has("before")) {
+      markOlderStarted();
+      return pendingOlder;
+    }
+    if (query.has("kind")) return [];
+    return Array.from({ length: 50 }, (_, i) => span(1 + i));
+  });
+  await connect(page); await go(page, "Traces");
+  await expect(page.locator(".trace")).toHaveCount(50);
+  await page.getByRole("button", { name: "Load older spans" }).click();
+  await olderStarted;
+  await page.getByLabel("Kind").selectOption("model");
+  await expect.poll(() => queries).toContain("kind=model&limit=50");
+  const failedResponse = page.waitForResponse(response => response.url().includes("before=span-050"));
+  releaseOlder(new Reply(500, { detail: "Old cursor failed" }));
+  await failedResponse;
+  await expect(page.locator(".error")).toHaveCount(0);
 });
 
 test("SSE parser preserves partial UTF-8, line boundaries, final events and DONE", async () => {

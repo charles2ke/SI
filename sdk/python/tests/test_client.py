@@ -238,6 +238,14 @@ def test_cli_traces_filters(monkeypatch, capsys):
     assert code == 0 and json.loads(output.out) == [{"kind": "tool"}]
 
 
+def test_cli_traces_pages(monkeypatch, capsys):
+    def handler(request):
+        assert dict(request.url.params) == {"before": "s9", "limit": "50"}
+        return httpx.Response(200, json=[])
+    code, _ = run_cli(monkeypatch, capsys, handler, "traces", "--before", "s9", "--limit", "50")
+    assert code == 0
+
+
 @pytest.mark.parametrize("argv, run, code", [
     (["run", "approve", "r1"], {"id": "r1", "status": "completed"}, 0),
     (["run", "reject", "r1"], {"id": "r1", "status": "waiting_approval"}, 2),
@@ -350,6 +358,8 @@ def test_cli_key_memory_and_document_commands(monkeypatch, capsys):
     code, output = run_cli(monkeypatch, capsys, handler, "key", "create", "ci", "--role", "viewer")
     assert code == 0 and json.loads(output.out)["key"] == "si_secret"
     assert "will not show it again" in output.err
+    code, _ = run_cli(monkeypatch, capsys, handler, "key", "create", "temp", "--expires-in-days", "30")
+    assert code == 0
     for argv, message in [(["key", "revoke", "k2"], "Revoked key k2"),
                           (["memory", "delete", "m1"], "Deleted memory m1"),
                           (["collection", "delete-document", "c1", "d1"], "Deleted document d1")]:
@@ -360,6 +370,7 @@ def test_cli_key_memory_and_document_commands(monkeypatch, capsys):
     assert code == 0 and json.loads(output.out) == {"deleted": 3}
     assert requests == [
         ("POST", "/v1/api-keys", {}, {"name": "ci", "role": "viewer"}),
+        ("POST", "/v1/api-keys", {}, {"name": "temp", "role": "developer", "expires_in_days": 30}),
         ("DELETE", "/v1/api-keys/k2", {}, None),
         ("DELETE", "/v1/memory/m1", {}, None),
         ("DELETE", "/v1/collections/c1/documents/d1", {}, None),

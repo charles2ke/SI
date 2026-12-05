@@ -7,14 +7,22 @@ export class Api {
     const headers = new Headers(init.headers);
     headers.set("Authorization", ["Bearer", this.key].join(" "));
     if (init.body && !(init.body instanceof FormData)) headers.set("Content-Type", "application/json");
-    const response = await fetch(`${this.base}${path}`, { ...init, headers });
+    let response: Response;
+    try { response = await fetch(`${this.base}${path}`, { ...init, headers }); }
+    catch (e) {
+      // fetch rejects with a TypeError when the API is down or CORS blocks the request; aborts pass through.
+      if (!(e instanceof TypeError)) throw e;
+      throw new Error(`Cannot reach the API at ${this.base}. Check that it is running and that CORS_ORIGINS allows this console.`);
+    }
     if (!response.ok) {
       let detail = response.statusText;
       const body = await response.text();
       try { const value = JSON.parse(body); detail = typeof value.detail === "string" ? value.detail : JSON.stringify(value.detail || value.error || value); }
       catch { detail = body || detail; }
       const retry = response.status === 429 ? response.headers.get("Retry-After") : null;
-      throw new Error(`API ${response.status}: ${detail}${retry && /^\d+$/.test(retry) ? ` (retry after ${retry}s)` : ""}`);
+      // Server errors carry the request ID that operators can find in the API logs.
+      const id = response.status >= 500 ? response.headers.get("X-Request-ID") : null;
+      throw new Error(`API ${response.status}: ${detail}${retry && /^\d+$/.test(retry) ? ` (retry after ${retry}s)` : ""}${id ? ` (request ${id})` : ""}`);
     }
     return response;
   }

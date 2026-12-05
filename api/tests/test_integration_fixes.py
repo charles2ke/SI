@@ -161,12 +161,14 @@ def test_http_reads_are_rate_limited(client, redis):
 
 def test_request_span_records_status_and_latency(client, database):
     from sqlalchemy import select
-    assert client.get("/v1/agents").status_code == 200
+    response = client.get("/v1/agents")
+    assert response.status_code == 200
     with database() as session:
         span = session.scalar(select(Span).where(Span.kind == "request"))
         assert span.outputs == {"status": 200}
         assert span.latency_ms > 0
-        assert span.inputs == {"method": "GET", "path": "/v1/agents"}
+        assert span.inputs == {"method": "GET", "path": "/v1/agents",
+                               "request_id": response.headers["x-request-id"]}
 
 
 def test_long_term_memory_is_project_scoped(client):

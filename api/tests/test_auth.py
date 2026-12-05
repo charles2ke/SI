@@ -1,16 +1,27 @@
+import asyncio
+import os
+import subprocess
+import sys
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
+import pytest
 from sqlalchemy import select
 
-from si.auth import hash_key
-from si.db import APIKey, Audit
+from si import main
+from si.auth import authenticate, hash_key
+from si.config import DEMO_KEY, Settings
+from si.db import APIKey, Audit, as_utc
+
+PRODUCTION = {"SI_ENV": "production", "SI_BOOTSTRAP_KEY": "b" * 32, "SI_KEY_HASH_SECRET": "h" * 32}
 
 
 def test_me_reports_the_calling_key(client):
     me = client.get("/v1/me", headers={"x-api-key": "viewer"})
     assert me.status_code == 200
     assert me.json() == {"id": "viewer-key", "name": "viewer", "role": "viewer",
-                         "project_id": "test-one", "project_name": "One"}
+                         "project_id": "test-one", "project_name": "One", "expires_at": None}
     assert client.get("/v1/me", headers={"x-api-key": "other"}).json()["project_name"] == "Two"
     assert client.get("/v1/me", headers={"x-api-key": "invalid"}).status_code == 401
 
@@ -57,6 +68,95 @@ def test_audit_log_filters_and_pages_newest_first(client, database):
 def test_requires_valid_credentials(client):
     assert client.get("/v1/agents", headers={"x-api-key": ""}).status_code == 401
     assert client.get("/v1/agents", headers={"x-api-key": "invalid"}).status_code == 401
+
+
+def test_empty_key_never_authenticates(client, database):
+    # An empty SI_BOOTSTRAP_KEY used to register an admin key for the empty string.
+    with database() as session:
+        session.add(APIKey(project_id="test-one", name="empty", key_hash=hash_key(""), role="admin"))
+        session.commit()
+    assert client.get("/v1/agents", headers={"x-api-key": ""}).status_code == 401
+    assert client.get("/v1/agents", headers={"authorization": "Bearer "}).status_code == 401
+
+
+def test_keys_expire_and_record_last_use(client, database):
+    assert client.post("/v1/api-keys", json={"name": "x", "expires_in_days": 0}).status_code == 422
+    created = client.post("/v1/api-keys", json={"name": "ci", "role": "viewer",
+                                                "expires_in_days": 30}).json()
+    remaining = datetime.fromisoformat(created["expires_at"]) - datetime.now(UTC)
+    assert timedelta(days=29) < remaining <= timedelta(days=30)
+    assert client.post("/v1/api-keys", json={"name": "forever"}).json()["expires_at"] is None
+    assert client.get("/v1/agents", headers={"x-api-key": created["key"]}).status_code == 200
+    assert client.get("/v1/me", headers={"x-api-key": created["key"]}).json()["expires_at"]
+    listed = {item["id"]: item for item in client.get("/v1/api-keys").json()}[created["id"]]
+    assert listed["created_at"] and listed["last_used_at"] and listed["expires_at"]
+    with database() as session:
+        session.get(APIKey, created["id"]).expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        session.commit()
+    expired = client.get("/v1/agents", headers={"x-api-key": created["key"]})
+    assert (expired.status_code, expired.json()["detail"]) == (401, "API key expired")
+
+
+def test_last_used_write_is_throttled(database, monkeypatch):
+    current = [datetime(2026, 1, 1, tzinfo=UTC)]
+    monkeypatch.setattr("si.auth.now", lambda: current[0])
+    recent = current[0] - timedelta(minutes=1)
+    with database() as session:
+        key = session.get(APIKey, "admin-key")
+        key.last_used_at = recent
+        session.commit()
+    with database() as session:
+        assert as_utc(authenticate(session, "admin").last_used_at) == recent
+    current[0] += timedelta(minutes=4)
+    with database() as session:
+        assert as_utc(authenticate(session, "admin").last_used_at) == current[0]
+
+
+def configure(monkeypatch, **values):
+    for name in ("SI_ENV", "SI_BOOTSTRAP_KEY", "SI_KEY_HASH_SECRET", "SI_ENABLE_PYTHON_TOOL",
+                 "SI_ENABLE_DOCS", "SI_TRACE_CONTENT"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    return Settings()
+
+
+def test_production_refuses_unsafe_configuration(monkeypatch):
+    safe = configure(monkeypatch, **PRODUCTION)
+    assert (safe.problems(), safe.enable_docs) == ([], False)
+    unset = " ".join(configure(monkeypatch, SI_ENV="production").problems())
+    assert "SI_BOOTSTRAP_KEY" in unset and "SI_KEY_HASH_SECRET" in unset
+    shared = configure(monkeypatch, **{**PRODUCTION, "SI_KEY_HASH_SECRET": "b" * 32})
+    assert shared.problems() == ["SI_KEY_HASH_SECRET must differ from SI_BOOTSTRAP_KEY"]
+    python = configure(monkeypatch, **PRODUCTION, SI_ENABLE_PYTHON_TOOL="true").problems()
+    assert python == ["SI_ENABLE_PYTHON_TOOL must be false: the Python tool is not a sandbox"]
+    with pytest.raises(RuntimeError, match="Unsafe configuration: SI_ENV"):
+        configure(monkeypatch, SI_ENV="staging").validate()
+    with pytest.raises(ValueError, match="SI_TRACE_CONTENT"):
+        configure(monkeypatch, SI_TRACE_CONTENT="maybe")
+    # Compose passes unset variables as empty strings; they must not become an empty key.
+    development = configure(monkeypatch, SI_BOOTSTRAP_KEY="", SI_KEY_HASH_SECRET="")
+    assert development.bootstrap_key == development.key_hash_secret == DEMO_KEY
+    assert development.problems() == []
+
+
+def test_startup_refuses_unsafe_production_settings(monkeypatch):
+    monkeypatch.setattr(main, "settings", replace(main.settings, environment="production"))
+
+    async def start():
+        async with main.lifespan(main.app):
+            pass
+
+    with pytest.raises(RuntimeError, match="Unsafe configuration"):
+        asyncio.run(start())
+
+
+def test_production_hides_api_docs():
+    code = "from si.main import app; print(app.docs_url, app.redoc_url, app.openapi_url)"
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                            cwd=Path(__file__).parents[1],
+                            env={**os.environ, "SI_ENV": "production", "DATABASE_URL": "sqlite://"})
+    assert result.stdout.split() == ["None", "None", "None"]
 
 
 def test_roles_and_one_time_key(client, database):

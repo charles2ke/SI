@@ -15,6 +15,8 @@ class Input(BaseModel):
 class KeyCreate(Input):
     name: str = Field(min_length=1, max_length=200)
     role: Literal["admin", "developer", "viewer"] = "developer"
+    # None issues a key that never expires.
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
 
 
 class CollectionCreate(Input):

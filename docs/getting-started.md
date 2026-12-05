@@ -35,7 +35,8 @@ curl -N http://localhost:8000/v1/chat/completions \
   -d '{"model":"mock","stream":true,"messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-Use the interactive `/docs` for collection uploads, agents, API keys, memory,
+Use the interactive `/docs` (served in development, or with `SI_ENABLE_DOCS=true`) for
+collection uploads, agents, API keys, memory,
 prompt versions, approvals and evaluation payloads. Models are listed at
 `/v1/models`; names/policy availability depend on configured providers.
 
@@ -139,7 +140,7 @@ same.
 
 ## Keys, usage and audit
 
-`GET /v1/me` (`si whoami`) shows the calling key's name, role and project.
+`GET /v1/me` (`si whoami`) shows the calling key's name, role, project and expiry.
 `GET /v1/usage` (`si usage`) reports this month's tokens and cost against
 `SI_MONTHLY_TOKENS` and `SI_MONTHLY_COST`, when they reset, and the per-minute
 request and model-call windows (the report counts its own request). A request over
@@ -152,6 +153,13 @@ the audit log, newest first, at `GET /v1/audit` (`si audit`). Filter with `actio
 pass the last entry's id as `before` for older entries (`limit` up to 500). Each
 entry names the key that made it. The console's **Settings** tab shows all of this;
 other roles see only their own identity and usage.
+
+New keys never expire unless you set `expires_in_days` (1–3650), with
+`si key create NAME --expires-in-days 90` or the **Expires** menu in **Settings**.
+An expired key gets 401 `API key expired`; issue a replacement before then. Key
+listings include `created_at`, `last_used_at` (updated at most every five minutes) and
+`expires_at`; keys issued before migration `0005` have no creation time. The console
+sorts active keys first and labels expired and revoked ones.
 
 ## Approvals and outbound tools
 
@@ -183,13 +191,24 @@ approval. This MVP does not launch stdio servers or implement OAuth discovery.
   deployment tables manually. Migration `0002` records each evaluation's
   configuration and creation time; evaluations from before it have no timestamp.
   Migration `0004` tracks documents; chunks ingested before it have no document.
+  Migration `0005` adds key creation, last-use and expiry times, and indexes runs,
+  spans and audit entries by project and time. API replicas that start together take
+  turns migrating.
+- Before exposing SI, follow [Production deployment](../README.md#production-deployment):
+  `SI_ENV=production` refuses to start with demo or missing secrets.
+- Quote the `X-Request-ID` response header (shown in console error messages) when
+  reporting a failure; the API logs it with every request.
+- Set `SI_RETENTION_DAYS` and `SI_AUDIT_RETENTION_DAYS` to purge old traces, finished
+  runs, short-term memories and audit entries hourly, or run
+  `docker compose exec worker python -m si.retention` to purge now.
 - Project API keys are returned once; admins revoke them through the API, the
   console's **Settings** tab, or `si key revoke`.
 - Redis quotas/cache/jobs and Postgres application records have separate persistent
   volumes. Back up both for durable run state; Redis data is not the audit source.
 - Changing Postgres credentials after initialization also requires rotating them
   inside Postgres. Environment changes alone do not change the existing DB user.
-- CORS permits the configured console origin and exposes `Retry-After` to it; it
-  is not an authentication boundary.
-- `NEXT_PUBLIC_API_URL` is baked into the web build; rebuild when changing it.
+- CORS permits the configured console origin and exposes `Retry-After` and
+  `X-Request-ID` to it; it is not an authentication boundary.
+- `NEXT_PUBLIC_API_URL` is baked into the web build, including the console's CSP
+  `connect-src`; rebuild when changing it.
 - Configure budgets and outbound allowlists before exposing any public endpoint.

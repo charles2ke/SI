@@ -3,23 +3,28 @@ import hashlib
 import json
 import logging
 import os
+import re
 import string
 import time
 from contextlib import asynccontextmanager
+from datetime import timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any
 
 from alembic.config import Config
-from arq import create_pool
-from arq.connections import RedisSettings
+from arq.connections import ArqRedis
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from redis.exceptions import RedisError
 from sqlalchemy import and_, delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.concurrency import run_in_threadpool
+from starlette.types import Scope
 
 from alembic import command
 from si.auth import audit, bootstrap, hash_key, issue_key, require_admin, require_key
@@ -40,7 +45,9 @@ from si.db import (
     engine,
     get_session,
     new_id,
+    now,
 )
+from si.middleware import BodyLimitMiddleware, ErrorEnvelopeMiddleware, RequestContextMiddleware
 from si.quotas import get_redis, reserve
 from si.quotas import usage as quota_usage
 from si.schemas import (
@@ -60,52 +67,64 @@ from si.schemas import (
     Search,
     UrlIngest,
 )
+from si.tracing import content as trace_content
 from si.tracing import record_span
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 
 
+@lru_cache(maxsize=1)
+def run_queue() -> ArqRedis:
+    # Shared and lazily connected, so enqueueing reuses pooled connections.
+    return ArqRedis.from_url(settings.redis_url, socket_connect_timeout=5, socket_timeout=10)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    settings.validate()
     await asyncio.to_thread(command.upgrade, Config(str(Path(__file__).parents[1] / "alembic.ini")), "head")
     await asyncio.to_thread(bootstrap)
     try:
         yield
     finally:
         await get_redis().aclose()
+        if run_queue.cache_info().currsize:
+            await run_queue().aclose()
 
 
-app = FastAPI(title="SI", version="0.1.0", lifespan=lifespan)
+UPLOAD_PATH = re.compile(r"/v1/collections/[^/]+/documents/?")
+# Uploads read 10 MiB plus one byte; allow multipart framing on top of that.
+UPLOAD_LIMIT = 11 * 1024 * 1024
+
+
+def request_body_limit(scope: Scope) -> int:
+    if scope["method"] == "POST" and UPLOAD_PATH.fullmatch(scope["path"]):
+        return UPLOAD_LIMIT
+    return settings.max_request_bytes
+
+
+DOCS = settings.enable_docs
+app = FastAPI(title="SI", version="0.1.0", lifespan=lifespan, docs_url="/docs" if DOCS else None,
+              redoc_url="/redoc" if DOCS else None, openapi_url="/openapi.json" if DOCS else None)
+# Added innermost first: requests pass RequestContext, CORS, ErrorEnvelope, BodyLimit, GZip.
+# SSE responses are never compressed, so events are not held back.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+app.add_middleware(BodyLimitMiddleware, limit=request_body_limit)
+app.add_middleware(ErrorEnvelopeMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in
                    os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",") if origin.strip()],
     allow_methods=["GET", "POST", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type", "X-API-Key", "Last-Event-ID"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key", "Last-Event-ID", "X-Request-ID"],
     # Browsers hide non-safelisted response headers unless they are exposed.
-    expose_headers=["Retry-After"],
+    expose_headers=["Retry-After", "X-Request-ID"],
 )
+app.add_middleware(RequestContextMiddleware, hsts=settings.production)
 DB = Annotated[Session, Depends(get_session)]
 Key = Annotated[APIKey, Depends(require_key)]
 Admin = Annotated[APIKey, Depends(require_admin)]
 RedisDep = Annotated[Any, Depends(get_redis)]
-
-
-@app.middleware("http")
-async def request_log(request: Request, call_next):
-    started = time.perf_counter()
-    try:
-        response = await call_next(request)
-    finally:
-        span = getattr(request.state, "trace_span", None)
-        if span is not None:
-            span.latency_ms = (time.perf_counter() - started) * 1000
-            span.outputs = {"status": getattr(locals().get("response"), "status_code", 500)}
-            request.state.trace_session.commit()
-    logging.getLogger("si").info(json.dumps({
-        "method": request.method, "path": request.url.path, "status": response.status_code,
-        "latency_ms": round((time.perf_counter() - started) * 1000, 2)}))
-    return response
 
 
 def owned(session: Session, model: Any, identity: str, project_id: str):
@@ -134,12 +153,17 @@ def live():
     return {"status": "ok"}
 
 
+def ping_database() -> None:
+    with engine.connect() as connection:
+        connection.execute(text("SELECT 1"))
+
+
 @app.get("/health/ready")
 async def ready(redis: RedisDep):
     try:
-        with engine.connect() as connection:
-            connection.execute(text("SELECT 1"))
-        await redis.ping()
+        async with asyncio.timeout(5):
+            await run_in_threadpool(ping_database)
+            await redis.ping()
     except Exception:  # noqa: BLE001 - any dependency failure means not ready
         return JSONResponse({"status": "unavailable"}, status_code=503)
     return {"status": "ready"}
@@ -154,12 +178,15 @@ def keys(session: DB, key: Admin):
 @app.post("/v1/api-keys", status_code=201)
 def create_key(body: KeyCreate, session: DB, key: Admin):
     raw = issue_key()
-    item = APIKey(project_id=key.project_id, key_hash=hash_key(raw), **body.model_dump())
+    expires_at = now() + timedelta(days=body.expires_in_days) if body.expires_in_days else None
+    item = APIKey(project_id=key.project_id, key_hash=hash_key(raw), name=body.name,
+                  role=body.role, expires_at=expires_at)
     session.add(item)
     session.flush()
     audit(session, key, "api_key.create", item.id)
     session.commit()
-    return {"id": item.id, "name": item.name, "role": item.role, "key": raw}
+    return {"id": item.id, "name": item.name, "role": item.role,
+            "expires_at": jsonable_encoder(item.expires_at), "key": raw}
 
 
 @app.delete("/v1/api-keys/{key_id}", status_code=204)
@@ -174,7 +201,8 @@ def revoke_key(key_id: str, session: DB, key: Admin):
 def me(session: DB, key: Key):
     project = session.get(Project, key.project_id)
     return {"id": key.id, "name": key.name, "role": key.role, "project_id": key.project_id,
-            "project_name": project.name if project else None}
+            "project_name": project.name if project else None,
+            "expires_at": jsonable_encoder(key.expires_at)}
 
 
 @app.get("/v1/usage")
@@ -309,9 +337,10 @@ async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
         raise HTTPException(502, "Model request failed") from exc
     await reservation.reconcile(result.input_tokens + result.output_tokens, result.cost)
     record_span(session, key.project_id, "gateway", body.model,
-                inputs={"messages": [message.model_dump() for message in body.messages]},
-                outputs={"model": result.model, "content": result.content,
-                         "tool_calls": [call.model_dump() for call in result.tool_calls]},
+                inputs=trace_content({"messages": [message.model_dump() for message in body.messages]}),
+                outputs={"model": result.model, **trace_content({
+                    "content": result.content,
+                    "tool_calls": [call.model_dump() for call in result.tool_calls]})},
                 latency_ms=(time.perf_counter() - started) * 1000,
                 tokens=result.input_tokens + result.output_tokens, cost=result.cost)
     audit(session, key, "chat.completions")
@@ -634,15 +663,10 @@ def update_agent(agent_id: str, body: AgentPatch, session: DB, key: Key):
 
 
 async def enqueue_run(run_id: str):
-    pool = None
     try:
-        pool = await create_pool(RedisSettings.from_dsn(settings.redis_url))
-        await pool.enqueue_job("execute_agent", run_id, _job_id=f"run:{run_id}:{new_id()}")
+        await run_queue().enqueue_job("execute_agent", run_id, _job_id=f"run:{run_id}:{new_id()}")
     except (RedisError, OSError) as exc:
         raise HTTPException(503, "Worker queue unavailable; run remains queued for recovery") from exc
-    finally:
-        if pool:
-            await pool.aclose()
 
 
 @app.post("/v1/agents/{agent_id}/runs", status_code=201)
@@ -735,13 +759,16 @@ async def run_events(run_id: str, session: DB, key: Key, request: Request):
     except ValueError as exc:
         raise HTTPException(400, "Invalid Last-Event-ID") from exc
 
+    def poll() -> tuple[list[Any], str]:
+        with session_factory() as polling_session:
+            run = owned(polling_session, Run, run_id, key.project_id)
+            return list(run.events[offset:]), run.status
+
     async def events():
         nonlocal offset
+        delay = 0.25
         while not await request.is_disconnected():
-            with session_factory() as polling_session:
-                run = owned(polling_session, Run, run_id, key.project_id)
-                pending_events = list(run.events[offset:])
-                status = run.status
+            pending_events, status = await run_in_threadpool(poll)
             for index, event in enumerate(pending_events, start=offset):
                 yield f"id: {index}\ndata: {json.dumps(event)}\n\n"
                 offset = index + 1
@@ -749,7 +776,9 @@ async def run_events(run_id: str, session: DB, key: Key, request: Request):
                 yield "data: [DONE]\n\n"
                 break
             yield ": heartbeat\n\n"
-            await asyncio.sleep(0.25)
+            # Poll quickly while events flow and back off while a step is quiet.
+            delay = 0.25 if pending_events else min(delay * 2, 1.0)
+            await asyncio.sleep(delay)
     return StreamingResponse(events(), media_type="text/event-stream")
 
 
@@ -771,13 +800,22 @@ async def approve(run_id: str, body: Approval, session: DB, key: Key, redis: Red
 
 @app.get("/v1/traces")
 def traces(session: DB, key: Key, run_id: str | None = None,
-           kind: Annotated[str | None, Query(max_length=50)] = None):
+           kind: Annotated[str | None, Query(max_length=50)] = None,
+           before: Annotated[str | None, Query(max_length=36)] = None,
+           limit: Annotated[int, Query(ge=1, le=500)] = 500):
     query = select(Span).where(Span.project_id == key.project_id)
     if run_id:
         query = query.where(Span.run_id == run_id)
     if kind:
         query = query.where(Span.kind == kind)
-    return [serialize(item) for item in session.scalars(query.order_by(Span.created_at.desc()).limit(500))]
+    if before:
+        cursor = owned(session, Span, before, key.project_id)
+        query = query.where(or_(
+            Span.created_at < cursor.created_at,
+            and_(Span.created_at == cursor.created_at, Span.id < cursor.id),
+        ))
+    return [serialize(item) for item in session.scalars(
+        query.order_by(Span.created_at.desc(), Span.id.desc()).limit(limit))]
 
 
 @app.get("/v1/prompts")

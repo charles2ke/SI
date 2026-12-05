@@ -1,19 +1,33 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { list, type Api, type Row } from "@/lib/api";
-import { ConfirmButton, ErrorBox, Notice, ResourceStatus, clip, segment, time, useAction, useResource } from "@/components/common";
+import { ConfirmButton, ErrorBox, Notice, ResourceStatus, clip, day, instant, segment, time, useAction, useResource } from "@/components/common";
 
 const ROLES = [
   ["developer", "Developer", "Builds and runs agents, knowledge, memory, prompts, and evals."],
   ["viewer", "Viewer", "Read-only: can list and inspect everything but change nothing."],
   ["admin", "Admin", "Everything a developer can do, plus API keys and the audit log."],
 ] as const;
+const EXPIRY = [["", "Never"], ["30", "30 days"], ["90", "90 days"], ["365", "1 year"]] as const;
+const BADGES = { Active: "", Expired: "warn", Revoked: "status-cancelled" } as const;
 const FAMILIES = ["agent.", "api_key.", "chat.", "collection.", "document.", "eval.", "memory.", "prompt.", "run."];
 const PAGE = 50;
 const count = (value: number) => value.toLocaleString();
 const money = (value: number) => `$${value.toFixed(value > 0 && value < 1 ? 4 : 2)}`;
 const describe = (role: unknown) => ROLES.find(([id]) => id === role)?.[2] ?? "";
+
+/** Expired keys stay unrevoked in the list, but the API rejects them. */
+function status(row: Row): keyof typeof BADGES {
+  if (row.revoked) return "Revoked";
+  const expires = instant(row.expires_at);
+  return expires && expires.getTime() <= Date.now() ? "Expired" : "Active";
+}
+const rank = (row: Row) => Object.keys(BADGES).indexOf(status(row));
+
+function When({ value, empty }: { value: unknown; empty: string }) {
+  return instant(value) ? <time dateTime={String(value)} title={time(value)}>{day(value)}</time> : <span className="muted">{empty}</span>;
+}
 
 function Meter({ label, period, value, format = count }: { label: string; period: string; value: unknown; format?: (value: number) => string }) {
   const { used = 0, limit = 0 } = (value && typeof value === "object" ? value : {}) as { used?: number; limit?: number };
@@ -28,17 +42,27 @@ function Keys({ api, self }: { api: Api; self: string }) {
   const keys = useResource(api, "/v1/api-keys");
   const [name, setName] = useState("");
   const [role, setRole] = useState("developer");
+  const [expires, setExpires] = useState("");
   const [issued, setIssued] = useState<Row | null>(null);
+  const [copied, setCopied] = useState("");
+  const secret = useRef<HTMLInputElement>(null);
+  const roleHint = useId();
   const action = useAction();
-  const sorted = [...keys.rows].sort((a, b) => Number(Boolean(a.revoked)) - Number(Boolean(b.revoked)));
+  const sorted = [...keys.rows].sort((a, b) => rank(a) - rank(b));
   function create() {
     void action.perform(async () => {
-      setIssued(null);
-      const created = await api.request("/v1/api-keys", { method: "POST", body: JSON.stringify({ name: name.trim(), role }) }) as Row;
+      setIssued(null); setCopied("");
+      const body = { name: name.trim(), role, ...(expires ? { expires_in_days: Number(expires) } : {}) };
+      const created = await api.request("/v1/api-keys", { method: "POST", body: JSON.stringify(body) }) as Row;
       setIssued(created); setName("");
       await keys.refresh();
     });
   }
+  async function copy() {
+    try { await navigator.clipboard.writeText(String(issued?.key ?? "")); setCopied("Copied to the clipboard."); }
+    catch { secret.current?.select(); setCopied("The browser blocked copying. The key is selected; copy it manually."); }
+  }
+  function dismiss() { setIssued(null); setCopied(""); }
   function revoke(row: Row) {
     void action.perform(async () => {
       await api.request(`/v1/api-keys/${segment(row.id)}`, { method: "DELETE" });
@@ -52,24 +76,31 @@ function Keys({ api, self }: { api: Api; self: string }) {
     <ResourceStatus {...keys} /><ErrorBox error={action.error} /><Notice notice={action.notice} />
     {issued && <section className="secret" aria-label="New API key">
       <strong>{String(issued.name)}<span className="badge">{String(issued.role)}</span></strong>
-      <label>Copy this key now. SI will not show it again.<input className="code-input" readOnly value={String(issued.key ?? "")} onFocus={e => e.currentTarget.select()} /></label>
-      <button type="button" onClick={() => setIssued(null)}>I’ve stored it</button>
+      <label>Copy this key now. SI will not show it again.<input ref={secret} className="code-input" readOnly value={String(issued.key ?? "")} onFocus={e => e.currentTarget.select()} /></label>
+      <p className="muted">{issued.expires_at ? `Expires ${time(issued.expires_at)}.` : "Never expires. Revoke it when it is no longer needed."}</p>
+      <div className="actions">
+        <button type="button" className="primary" onClick={() => void copy()}>Copy key</button>
+        <button type="button" onClick={dismiss}>I’ve stored it</button>
+        <span className="muted" aria-live="polite">{copied}</span>
+      </div>
     </section>}
     <form className="filters" onSubmit={e => { e.preventDefault(); create(); }}>
       <label>Key name<input required maxLength={200} value={name} onChange={e => setName(e.target.value)} placeholder="CI pipeline" /></label>
-      <label>Role<select value={role} onChange={e => setRole(e.target.value)}>{ROLES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
+      <label>Role<select value={role} onChange={e => setRole(e.target.value)} aria-describedby={roleHint}>{ROLES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
+      <label>Expires<select value={expires} onChange={e => setExpires(e.target.value)}>{EXPIRY.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+      <p id={roleHint} className="muted hint">{describe(role)}</p>
       <button className="primary" disabled={action.busy || !name.trim()}>Create key</button>
     </form>
-    <p className="muted hint">{describe(role)}</p>
     {sorted.length > 0 && <div className="table-wrap"><table>
-      <thead><tr><th>Name</th><th className="fit">Role</th><th className="fit">Status</th><th>ID</th><th className="fit"><span className="sr-only">Actions</span></th></tr></thead>
-      <tbody>{sorted.map(row => <tr key={String(row.id)}>
-        <td className="words">{String(row.name)}{row.id === self && <span className="badge">this key</span>}</td>
+      <thead><tr><th>Name</th><th className="fit">Role</th><th className="fit">Status</th><th className="fit">Expires</th><th className="fit">Last used</th><th className="fit"><span className="sr-only">Actions</span></th></tr></thead>
+      <tbody>{sorted.map(row => { const state = status(row); return <tr key={String(row.id)}>
+        <td className="words">{String(row.name)}{row.id === self && <span className="badge">this key</span>}<small><code>{String(row.id)}</code></small></td>
         <td className="fit">{String(row.role)}</td>
-        <td className="fit"><span className={`badge ${row.revoked ? "status-cancelled" : ""}`}>{row.revoked ? "Revoked" : "Active"}</span></td>
-        <td><code>{String(row.id)}</code></td>
+        <td className="fit"><span className={`badge ${BADGES[state]}`}>{state}</span></td>
+        <td className="fit"><When value={row.expires_at} empty="Never" /></td>
+        <td className="fit"><When value={row.last_used_at} empty="Never" /></td>
         <td className="fit">{!row.revoked && row.id !== self && <ConfirmButton label="Revoke" confirm="Revoke key" name={`Revoke ${String(row.name)}`} disabled={action.busy} onConfirm={() => revoke(row)} />}</td>
-      </tr>)}</tbody>
+      </tr>; })}</tbody>
     </table></div>}
   </section>;
 }
@@ -136,6 +167,7 @@ export function Settings({ api }: { api: Api }) {
           <dt>Role</dt><dd><span className="badge">{String(identity.role ?? "")}</span><small>{describe(identity.role)}</small></dd>
           <dt>Project</dt><dd>{String(identity.project_name ?? identity.project_id ?? "")}</dd>
           <dt>Key ID</dt><dd><code>{String(identity.id ?? "")}</code></dd>
+          <dt>Expires</dt><dd>{identity.expires_at ? time(identity.expires_at) : "Never"}</dd>
         </dl>}
       </section>
       <section className="panel padded" aria-label="Usage">
