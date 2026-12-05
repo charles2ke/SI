@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 DEMO_KEY = "si-local-development"
 MIN_SECRET_LENGTH = 16
 ENVIRONMENTS = ("development", "production")
+PROVIDERS = ("mock", "openai", "anthropic", "gemini", "ergo", "compatible")
 
 
 def _env(name: str, default: str = "") -> str:
@@ -55,6 +56,9 @@ class Settings:
     db_max_overflow: int = field(default_factory=lambda: int(_env("SI_DB_MAX_OVERFLOW", "10")))
     python_tool: bool = field(default_factory=lambda: _env(
         "SI_ENABLE_PYTHON_TOOL").lower() == "true")
+    # Empty allows every configured provider; the gateway enforces the list.
+    allowed_providers: tuple[str, ...] = field(default_factory=lambda: tuple(
+        name.strip().lower() for name in _env("SI_ALLOWED_PROVIDERS").split(",") if name.strip()))
 
     @property
     def production(self) -> bool:
@@ -72,6 +76,9 @@ class Settings:
                                 ("SI_AUDIT_RETENTION_DAYS", self.audit_retention_days))
             if value < 0
         ]
+        if unknown := sorted(set(self.allowed_providers) - set(PROVIDERS)):
+            found.append(f"SI_ALLOWED_PROVIDERS names unknown providers: {', '.join(unknown)}; "
+                         f"use {', '.join(PROVIDERS)}")
         if not self.production:
             return found
         if self.bootstrap_key == DEMO_KEY or len(self.bootstrap_key) < MIN_SECRET_LENGTH:

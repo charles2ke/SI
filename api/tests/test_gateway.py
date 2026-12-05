@@ -16,7 +16,8 @@ def clear_credentials(monkeypatch):
     for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
                 "OPENAI_COMPATIBLE_BASE_URL", "OPENAI_COMPATIBLE_API_KEY", "EMBEDDING_MODEL",
                 "OPENAI_MODEL", "ANTHROPIC_MODEL", "GEMINI_MODEL", "OPENAI_COMPATIBLE_MODEL",
-                "ERGO_API_KEY", "ERGO_BASE_URL", "ERGO_MODEL", "ERGO_REASONING_EFFORT"):
+                "ERGO_API_KEY", "ERGO_BASE_URL", "ERGO_MODEL", "ERGO_REASONING_EFFORT",
+                "ANTHROPIC_BASE_URL", "SI_ALLOWED_PROVIDERS"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -540,3 +541,128 @@ async def test_stream_does_not_silently_hide_provider_error(monkeypatch):
     transport = httpx2.MockTransport(lambda req: httpx2.Response(200, text=body))
     with pytest.raises(GatewayError, match="streams failed"):
         _ = [chunk async for chunk in Gateway(transport=transport).stream(request(model="openai:test"))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_anthropic_default_endpoint_is_unchanged(monkeypatch, stream):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    def handle(req):
+        assert str(req.url) == "https://api.anthropic.com/v1/messages"
+        assert (req.headers["x-api-key"], req.headers["anthropic-version"]) == ("test-key", "2023-06-01")
+        if stream:
+            return httpx2.Response(200, text='data: {"type": "content_block_delta", "delta": {"text": "ok"}}\n\n')
+        return httpx2.Response(200, json={"content": [{"type": "text", "text": "ok"}]})
+    gateway = Gateway(transport=httpx2.MockTransport(handle), retries=0)
+    if stream:
+        assert [chunk async for chunk in gateway.stream(request(model="anthropic:test"))] == ["ok"]
+    else:
+        assert (await gateway.chat(request(model="anthropic:test"))).content == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_anthropic_base_url_targets_bedrock_messages_api(monkeypatch, stream):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "bedrock-key")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1/")
+    monkeypatch.setenv("ANTHROPIC_MODEL", "us.anthropic.claude-sonnet-5")
+    def handle(req):
+        assert str(req.url) == "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1/messages"
+        assert (req.headers["x-api-key"], req.headers["anthropic-version"]) == ("bedrock-key", "2023-06-01")
+        payload = json.loads(req.content)
+        assert payload["model"] == "us.anthropic.claude-sonnet-5" and payload.get("stream", False) is stream
+        assert "temperature" not in payload and "thinking" not in payload
+        if stream:
+            return httpx2.Response(200, text='data: {"type": "content_block_delta", "delta": {"text": "ok"}}\n\n')
+        return httpx2.Response(200, json={"content": [{"type": "text", "text": "ok"}]})
+    gateway = Gateway(transport=httpx2.MockTransport(handle), retries=0)
+    assert gateway.route("best") == "anthropic:us.anthropic.claude-sonnet-5"
+    if stream:
+        assert [chunk async for chunk in gateway.stream(request(model="best"))] == ["ok"]
+    else:
+        assert (await gateway.chat(request(model="best"))).content == "ok"
+
+
+def configure_every_provider(monkeypatch):
+    for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "ERGO_API_KEY"):
+        monkeypatch.setenv(key, "test-key")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "https://factory.internal/v1")
+
+
+def test_allowlist_limits_listing_and_routing(monkeypatch):
+    configure_every_provider(monkeypatch)
+    gateway = Gateway()
+    assert {item["provider"] for item in gateway.list_models() if item["available"]} == {
+        "mock", "openai", "anthropic", "gemini", "ergo", "compatible"}
+    monkeypatch.setenv("SI_ALLOWED_PROVIDERS", " Anthropic , compatible")
+    assert {item["provider"] for item in gateway.list_models() if item["available"]} == {
+        "mock", "anthropic", "compatible"}
+    assert not gateway.model_info("openai:gpt-6-luna")["available"]
+    assert gateway.route("cheapest").startswith("compatible:")
+    assert gateway.route("fastest").startswith("compatible:")
+    assert gateway.route("best").startswith("anthropic:")
+    # No allowed provider is configured: routing uses the in-process mock, as with no keys.
+    monkeypatch.setenv("SI_ALLOWED_PROVIDERS", "ergo")
+    monkeypatch.delenv("ERGO_API_KEY")
+    assert gateway.route("cheapest") == "mock"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("model", ["auto", "cheapest", "fastest", "best", "openai:gpt-6-luna",
+                                   "gemini:test", "ergo:test", "claude-test"])
+async def test_allowlist_blocks_every_request_outside_it(monkeypatch, stream, model):
+    configure_every_provider(monkeypatch)
+    monkeypatch.setenv("SI_ALLOWED_PROVIDERS", "compatible")
+    hosts = []
+    def handle(req):
+        hosts.append(req.url.host)
+        if stream:
+            return httpx2.Response(200, text='data: {"choices": [{"delta": {"content": "ok"}}]}\n\n')
+        return httpx2.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+    # Disallowed explicit models and fallbacks are skipped without any network call.
+    gateway = Gateway(transport=httpx2.MockTransport(handle), retries=0,
+                      fallback_models=["anthropic:test", "openai:test", "compatible:local"])
+    if stream:
+        assert [chunk async for chunk in gateway.stream(request(model=model))] == ["ok"]
+    else:
+        assert (await gateway.chat(request(model=model))).model.startswith("compatible:")
+    assert hosts == ["factory.internal"]
+
+
+@pytest.mark.asyncio
+async def test_allowlist_without_allowed_fallback_fails_closed(monkeypatch):
+    configure_every_provider(monkeypatch)
+    monkeypatch.setenv("SI_ALLOWED_PROVIDERS", "anthropic")
+    def unexpected_network(req):
+        raise AssertionError(f"Unexpected provider call to {req.url.host}")
+    gateway = Gateway(transport=httpx2.MockTransport(unexpected_network), retries=2,
+                      fallback_models=["openai:test", "gemini:test"])
+    with pytest.raises(GatewayError, match="All configured model attempts"):
+        await gateway.chat(request(model="openai:gpt-6-luna"))
+    with pytest.raises(GatewayError, match="All configured model streams"):
+        _ = [chunk async for chunk in gateway.stream(request(model="ergo:test"))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("embedding_model", ["openai:text-embedding-3-small", "text-embedding-3-small"])
+async def test_allowlist_blocks_embeddings_outside_it(monkeypatch, embedding_model):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("EMBEDDING_MODEL", embedding_model)
+    monkeypatch.setenv("SI_ALLOWED_PROVIDERS", "anthropic,compatible")
+    def unexpected_network(req):
+        raise AssertionError(f"Unexpected provider call to {req.url.host}")
+    with pytest.raises(GatewayError, match="not allowed by SI_ALLOWED_PROVIDERS"):
+        await Gateway(transport=httpx2.MockTransport(unexpected_network)).embed(["a"])
+
+
+@pytest.mark.asyncio
+async def test_allowlist_permits_in_factory_embeddings(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "http://embeddings.factory.internal:8000/v1")
+    monkeypatch.setenv("EMBEDDING_MODEL", "embed")
+    monkeypatch.setenv("SI_ALLOWED_PROVIDERS", "compatible")
+    def handle(req):
+        assert str(req.url) == "http://embeddings.factory.internal:8000/v1/embeddings"
+        return httpx2.Response(200, json={"data": [{"index": 0, "embedding": [0.5] * 64}]})
+    assert await Gateway(transport=httpx2.MockTransport(handle)).embed(["a"]) == [[0.5] * 64]

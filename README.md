@@ -149,9 +149,11 @@ changing the env value does not revoke previously issued keys.
 | `SI_KEY_HASH_SECRET` | HMAC secret for stored key hashes, 16+ characters; required in production, otherwise defaults to `SI_BOOTSTRAP_KEY` |
 | `POSTGRES_PASSWORD`, `REDIS_PASSWORD` | Compose database and Redis passwords; the demo defaults are not production credentials. Use URL-safe characters for Redis |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` | Optional hosted adapters |
+| `ANTHROPIC_BASE_URL` | Anthropic Messages API base URL, including `/v1` (default `https://api.anthropic.com/v1`); see [AWS AI Factory](#aws-ai-factory-and-on-premises-deployments) for Bedrock |
 | `OPENAI_COMPATIBLE_BASE_URL`, `OPENAI_COMPATIBLE_API_KEY` | Ollama/vLLM or another compatible service |
 | `ERGO_API_KEY`, `ERGO_BASE_URL`, `ERGO_MODEL`, `ERGO_REASONING_EFFORT` | Optional [Amazon Ergo](#amazon-ergo) through Bedrock or a self-hosted server |
 | `EMBEDDING_MODEL` | Optional OpenAI/compatible embedding model; must support 64-dimensional vectors |
+| `SI_ALLOWED_PROVIDERS` | Comma-separated providers SI may call (`openai`, `anthropic`, `gemini`, `ergo`, `compatible`); empty allows every configured one. Unknown names stop startup |
 | `SI_RATE_LIMIT` | Requests/minute per project (default 120) |
 | `SI_MONTHLY_TOKENS`, `SI_MONTHLY_COST` | Monthly project budgets (default 1,000,000 tokens / 100 USD) |
 | `SI_CACHE_TTL` | Deterministic chat response cache lifetime (default 300 seconds) |
@@ -210,6 +212,114 @@ Ergo, the 8,192-token default applies to all candidates. Budgets are reconciled 
 usage afterward. The gateway abandons a call after 30 seconds without data, then retries
 it, so long answers at high efforts can fail. Tests mock Bedrock; live calls aren't part
 of CI.
+
+### AWS AI Factory and on-premises deployments
+
+[AWS AI Factories](https://aws.amazon.com/about-aws/global-infrastructure/ai-factories/)
+run Amazon Bedrock and other AWS services in a customer's own data center. To keep
+prompts, retrieved chunks and embeddings on models inside the factory, run SI on factory
+compute and configure it as follows.
+
+**Nothing here has been tested against an AI Factory or live Bedrock.** The Bedrock
+details below come from AWS's public Bedrock documentation for AWS Regions (December
+2026). AWS doesn't publicly document endpoint hostnames, API paths, authentication or
+model IDs inside a factory, so all of them are configurable; get them from AWS for your
+factory. SI's tests use mocked HTTP transports only.
+
+**Claude through Bedrock.** Bedrock documents an Anthropic Messages API at
+`https://bedrock-runtime.REGION.amazonaws.com/anthropic/v1/messages` that accepts a
+Bedrock API key in `x-api-key` and `anthropic-version: 2023-06-01`, which is what SI's
+`anthropic` provider sends. Set:
+
+```sh
+ANTHROPIC_API_KEY=<Bedrock API key>
+ANTHROPIC_BASE_URL=https://bedrock-runtime.REGION.amazonaws.com/anthropic/v1  # or the factory's endpoint
+ANTHROPIC_MODEL=<Bedrock model ID, e.g. us.anthropic.claude-sonnet-5 in an AWS Region>
+```
+
+SI appends `/messages`, so include `/v1` (unlike the Anthropic SDK's variable of the same
+name). With the default URL nothing changes. For Bedrock model IDs, SI sends neither
+`temperature` nor the built-in model's `thinking` setting; cost estimates use the built-in
+Claude price. Streaming sends `"stream": true` to the same path; whether Bedrock in a
+factory streams that way is unverified.
+
+**Other models.** For OpenAI models, AWS documents a Bedrock OpenAI-compatible endpoint
+(`https://bedrock-runtime.REGION.amazonaws.com/openai/v1`) that the `compatible` provider
+can use through `OPENAI_COMPATIBLE_BASE_URL` and `OPENAI_COMPATIBLE_API_KEY`; this hasn't
+been tried. AWS doesn't list Amazon Ergo among AI Factory models ("Model availability
+varies by geography"); unless that changes, self-host its open weights in the factory and
+set `ERGO_BASE_URL` to that server.
+
+**Keep requests in the factory.** Set `SI_ALLOWED_PROVIDERS` to the providers that point
+inside the factory, for example `SI_ALLOWED_PROVIDERS=anthropic,compatible`. Then:
+
+- explicit requests, `auto`/`cheapest`/`fastest`/`best` routing, `fallback_models`,
+  streaming and embeddings never call another provider, even if its key is set. A
+  disallowed model is skipped without a network call; if nothing allowed is left, the
+  request fails;
+- `/v1/models` lists only allowed providers that are configured;
+- unknown names stop the API and worker at startup.
+
+The in-process `mock` provider makes no network calls and stays available. As without
+keys, automatic routing falls back to `mock` when no allowed provider is configured, so
+check `/v1/models` after deploying. The allowlist checks provider names, not URLs: it
+can't stop an allowed provider's base URL from pointing outside the factory. Remove unused
+provider keys too, and enforce egress in the network (below).
+
+**Embeddings.** The `anthropic` provider has no embeddings, and SI calls only an
+OpenAI-compatible `/embeddings` API that returns 64-dimensional vectors (`dimensions: 64`).
+Bedrock's public documentation lists embedding models such as Titan Text Embeddings V2
+(256, 512 or 1,024 dimensions) through Bedrock's own APIs, not its OpenAI-compatible
+endpoint, so SI can't use them as is. Whether a factory's Bedrock offers embeddings at all
+is undocumented. Instead, serve an embedding model on factory GPUs behind an
+OpenAI-compatible API (for example vLLM) that honours `dimensions: 64`, which needs a
+model trained to be truncated (Matryoshka representation learning) to 64 dimensions, then
+set `OPENAI_COMPATIBLE_BASE_URL` to it, `EMBEDDING_MODEL=compatible:<served model name>`
+and include `compatible` in `SI_ALLOWED_PROVIDERS`. This hasn't been tested with a real
+model. The `compatible` provider has a single base URL, so chat through `compatible` would
+go to the same server. Leaving `EMBEDDING_MODEL` empty keeps the local mock vectors, which
+leave nothing but are not semantic.
+
+Another dimension isn't a setting. It needs code changes (the `Vector(64)` column in
+`api/si/db.py` and the 64-dimension checks in the gateway and `api/si/rag`), an Alembic
+migration of `chunks.embedding`, and re-ingesting every document, because stored vectors
+can't be converted.
+
+**Credentials.** SI reads static keys from the environment, which is fixed when a
+container starts. Bedrock also issues short-term API keys (up to 12 hours, e.g. from
+`aws-bedrock-token-generator`), but SI doesn't generate or refresh them: you would have to
+restart the API and worker with a new key before the old one expires. IAM credentials
+aren't supported.
+
+**Deployment.**
+
+- Run the Compose stack (or the same images) on compute inside the factory. Build the
+  images where a registry and package index are reachable, or mirror them, since the
+  factory network may not reach them.
+- Restrict egress from the API and worker to the factory's model endpoints, with host
+  firewall rules, security groups or network policy. Compose doesn't limit egress. The
+  console and browser need only the API.
+- If factory endpoints use a private CA, mount a PEM bundle and set `SSL_CERT_FILE` for
+  the API and worker, for example in `docker-compose.override.yml`. Model and embedding
+  calls then trust only that bundle, which httpx2 loads in place of the system store, so
+  include any public CAs still needed. A TLS connection to a private-CA server hasn't been
+  tested.
+
+  ```yaml
+  services:
+    api: &private-ca
+      environment:
+        SSL_CERT_FILE: /etc/si/ca-bundle.pem
+      volumes:
+        - ./ca-bundle.pem:/etc/si/ca-bundle.pem:ro
+    worker: *private-ca
+  ```
+
+- Model and embedding endpoints may use private addresses. URL ingestion, the HTTP tool
+  and MCP servers still accept only public addresses, even for hosts in
+  `HTTP_ALLOWED_HOSTS`, so document sources and MCP servers inside the factory network
+  can't be used; upload documents instead. Allowing specific private hosts would need its
+  own explicit opt-in and review, and isn't part of SI yet.
 
 ## Production deployment
 

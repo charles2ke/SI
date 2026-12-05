@@ -59,7 +59,10 @@ Ergo server in `ERGO_BASE_URL`, use a container-reachable hostname instead of
 `localhost`; containers' localhost refers to themselves. If Ergo requests fail, check
 that the Bedrock key hasn't expired and allows `bedrock:InvokeModel` and
 `bedrock:InvokeModelWithResponseStream` on the Ergo inference profiles; the gateway
-doesn't relay provider error details. Provider API adapters are covered by mocked
+doesn't relay provider error details. To keep requests on models inside your own
+infrastructure, such as an AWS AI Factory, see
+[AWS AI Factory](../README.md#aws-ai-factory-and-on-premises-deployments) for
+`ANTHROPIC_BASE_URL` and `SI_ALLOWED_PROVIDERS`. Provider API adapters are covered by mocked
 transport tests; live paid-provider behavior requires credentials and a separate
 smoke test.
 

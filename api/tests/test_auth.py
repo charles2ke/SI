@@ -114,7 +114,7 @@ def test_last_used_write_is_throttled(database, monkeypatch):
 
 def configure(monkeypatch, **values):
     for name in ("SI_ENV", "SI_BOOTSTRAP_KEY", "SI_KEY_HASH_SECRET", "SI_ENABLE_PYTHON_TOOL",
-                 "SI_ENABLE_DOCS", "SI_TRACE_CONTENT"):
+                 "SI_ENABLE_DOCS", "SI_TRACE_CONTENT", "SI_ALLOWED_PROVIDERS"):
         monkeypatch.delenv(name, raising=False)
     for name, value in values.items():
         monkeypatch.setenv(name, value)
@@ -138,6 +138,13 @@ def test_production_refuses_unsafe_configuration(monkeypatch):
     development = configure(monkeypatch, SI_BOOTSTRAP_KEY="", SI_KEY_HASH_SECRET="")
     assert development.bootstrap_key == development.key_hash_secret == DEMO_KEY
     assert development.problems() == []
+
+
+def test_allowed_providers_must_be_known(monkeypatch):
+    allowed = configure(monkeypatch, SI_ALLOWED_PROVIDERS=" Anthropic, compatible ,")
+    assert (allowed.allowed_providers, allowed.problems()) == (("anthropic", "compatible"), [])
+    typo = configure(monkeypatch, **PRODUCTION, SI_ALLOWED_PROVIDERS="antropic,compatible").problems()
+    assert len(typo) == 1 and typo[0].startswith("SI_ALLOWED_PROVIDERS names unknown providers: antropic;")
 
 
 def test_startup_refuses_unsafe_production_settings(monkeypatch):
