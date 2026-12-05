@@ -77,7 +77,7 @@ def authenticate(session: Session, raw: str) -> APIKey | None:
         raise HTTPException(401, "API key expired", headers={"WWW-Authenticate": "Bearer"})
     if key.last_used_at is None or as_utc(key.last_used_at) <= current - LAST_USED_RESOLUTION:
         key.last_used_at = current
-        session.commit()
+    session.commit()
     return key
 
 
