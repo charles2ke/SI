@@ -10,7 +10,10 @@ IDs are overridden. Built-in IDs and list prices (USD per 1M tokens) follow
 provider announcements as of November 2026 (Amazon Ergo: its December 2026 launch).
 Reasoning settings in ``_REQUEST_OPTIONS`` apply only to the exact model IDs listed
 there. Amazon Ergo uses Bedrock's OpenAI-compatible Chat Completions API, or
-ERGO_BASE_URL for another Region or a self-hosted server.
+ERGO_BASE_URL for another Region or a self-hosted server. ANTHROPIC_BASE_URL points the
+Anthropic adapter at another Messages API, such as Amazon Bedrock's. SI_ALLOWED_PROVIDERS
+(comma-separated provider names) makes every other provider unavailable; mock is always allowed
+because it makes no network calls.
 Paid-provider availability is not verified by this module.
 No prompt or credentials are included in provider error messages.
 """
@@ -66,6 +69,7 @@ _LEGACY_SAMPLING = {
     "gemini": re.compile(r"gemini-[12]\.|gemma-"),
     "ergo": re.compile(r"(?!)"),
 }
+_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 _ERGO_BASE_URL = "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1"
 # Ergo always reasons, and its reasoning tokens count toward the output limit. AWS recommends at
 # least 8,192, which requests that leave max_tokens unset get; explicit limits are sent unchanged.
@@ -104,6 +108,14 @@ KEYS = {
 
 class GatewayError(RuntimeError):
     """A provider failed, or returned an invalid normalized response."""
+
+
+def allowed_providers() -> set[str] | None:
+    """Providers named by SI_ALLOWED_PROVIDERS, or None when it is unset (no restriction)."""
+    value = os.getenv("SI_ALLOWED_PROVIDERS", "").strip()
+    if not value:
+        return None
+    return {name.strip().lower() for name in value.split(",") if name.strip()}
 
 
 def _arguments(value: Any) -> dict[str, Any]:
@@ -193,6 +205,9 @@ class Gateway:
     def _available(provider: str) -> bool:
         if provider == "mock":
             return True
+        allowed = allowed_providers()
+        if allowed is not None and provider not in allowed:
+            return False
         if provider == "compatible":
             return bool(os.getenv("OPENAI_COMPATIBLE_BASE_URL"))
         if provider == "ergo":
@@ -346,12 +361,16 @@ class Gateway:
 
     def _endpoint(self, provider: str, name: str, *, stream: bool = False) -> tuple[str, dict[str, str]]:
         key = os.getenv(KEYS[provider], "")
+        allowed = allowed_providers()
+        if allowed is not None and provider not in allowed:
+            raise GatewayError("Provider is not allowed by SI_ALLOWED_PROVIDERS")
         if not self._available(provider):
             raise GatewayError("Provider is not configured")
         if provider == "anthropic":
             # Version 2026-10-21 rejects every sampling parameter; 2023-06-01 still lets older
-            # Claude models honour temperature.
-            return "https://api.anthropic.com/v1/messages", {
+            # Claude models honour temperature. Bedrock's Messages API documents 2023-06-01 too.
+            base = os.getenv("ANTHROPIC_BASE_URL") or _ANTHROPIC_BASE_URL
+            return f"{base.rstrip('/')}/messages", {
                 "x-api-key": key, "anthropic-version": "2023-06-01",
             }
         if provider == "gemini":
