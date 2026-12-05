@@ -2,10 +2,28 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
 
 from si.config import settings
 from si.db import Agent, Audit, Memory, Run, Span
-from si.retention import purge
+from si.retention import _purge_runs, purge
+
+
+def test_run_retention_locks_selected_rows():
+    statements = []
+
+    class EmptyResult:
+        def all(self):
+            return []
+
+    class Session:
+        def scalars(self, statement):
+            statements.append(statement)
+            return EmptyResult()
+
+    assert _purge_runs(Session(), Run.status == "interrupted") == (0, 0)
+    sql = str(statements[0].compile(dialect=postgresql.dialect()))
+    assert "FOR UPDATE" in sql
 
 
 def test_purge_removes_only_expired_records(database, monkeypatch):

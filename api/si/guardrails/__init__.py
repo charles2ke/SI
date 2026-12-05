@@ -32,8 +32,11 @@ SECRET = re.compile(
     r"(?:-----END [A-Z ]{0,40}PRIVATE KEY-----)?|"
     r"\b(?:si_[A-Za-z0-9_-]{32,}|sk-[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}\b|"
     r"gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|xox[abprs]-[A-Za-z0-9-]{10,}|"
-    r"AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"
+    r"AIza[0-9A-Za-z_-]{35})"
 )
+JWT_CANDIDATE = re.compile(r"\beyJ[A-Za-z0-9_.-]*")
+JWT_SEGMENT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\Z")
+JWT_OTHER_SEGMENT = re.compile(r"[A-Za-z0-9_-]{8,}\Z")
 # RFC 5321 length bounds keep matching linear; unbounded parts backtrack quadratically.
 EMAIL = re.compile(r"\b[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]{1,253}\.[A-Z]{2,63}\b", re.IGNORECASE)
 CARD = re.compile(r"(?<![\w-])\d(?:[ -]?\d){12,18}(?![\w-])")
@@ -51,6 +54,22 @@ def _card(match: re.Match[str]) -> str:
         return match.group()
     total = sum(digits[-1::-2]) + sum(sum(divmod(digit * 2, 10)) for digit in digits[-2::-2])
     return "[REDACTED_CARD]" if total % 10 == 0 else match.group()
+
+
+def _redact_jwts(text: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        candidate = match.group()
+        token = candidate.rstrip(".")
+        parts = token.split(".")
+        valid = (
+            len(parts) == 3
+            and JWT_SEGMENT.fullmatch(parts[0])
+            and JWT_SEGMENT.fullmatch(parts[1])
+            and JWT_OTHER_SEGMENT.fullmatch(parts[2])
+        )
+        return f"[REDACTED_SECRET]{candidate[len(token):]}" if valid else candidate
+
+    return JWT_CANDIDATE.sub(replace, text)
 
 
 Stage = Callable[[str], str]
@@ -91,6 +110,7 @@ class Guardrails:
         for stage in self.post_stages:
             text = stage(text)
         text = SECRET.sub("[REDACTED_SECRET]", text)
+        text = _redact_jwts(text)
         text = EMAIL.sub("[REDACTED_EMAIL]", text)
         # Cards and SSNs first: the phone pattern would otherwise claim their digits.
         text = CARD.sub(_card, text)

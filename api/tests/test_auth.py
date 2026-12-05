@@ -10,9 +10,9 @@ import pytest
 from sqlalchemy import select
 
 from si import main
-from si.auth import hash_key
+from si.auth import authenticate, hash_key
 from si.config import DEMO_KEY, Settings
-from si.db import APIKey, Audit
+from si.db import APIKey, Audit, as_utc
 
 PRODUCTION = {"SI_ENV": "production", "SI_BOOTSTRAP_KEY": "b" * 32, "SI_KEY_HASH_SECRET": "h" * 32}
 
@@ -95,6 +95,21 @@ def test_keys_expire_and_record_last_use(client, database):
         session.commit()
     expired = client.get("/v1/agents", headers={"x-api-key": created["key"]})
     assert (expired.status_code, expired.json()["detail"]) == (401, "API key expired")
+
+
+def test_last_used_write_is_throttled(database, monkeypatch):
+    current = [datetime(2026, 1, 1, tzinfo=UTC)]
+    monkeypatch.setattr("si.auth.now", lambda: current[0])
+    recent = current[0] - timedelta(minutes=1)
+    with database() as session:
+        key = session.get(APIKey, "admin-key")
+        key.last_used_at = recent
+        session.commit()
+    with database() as session:
+        assert as_utc(authenticate(session, "admin").last_used_at) == recent
+    current[0] += timedelta(minutes=4)
+    with database() as session:
+        assert as_utc(authenticate(session, "admin").last_used_at) == current[0]
 
 
 def configure(monkeypatch, **values):

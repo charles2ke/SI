@@ -36,9 +36,13 @@ export function Traces({ api, runId = "" }: { api: Api; runId?: string }) {
     const request = generation.current;
     const before = traces.at(-1)?.id;
     void action.perform(async () => {
-      const page = list(await api.request(`/v1/traces?${query}&before=${segment(before)}`));
-      if (request !== generation.current) return;
-      setOlder(current => [...current, ...page]); setDone(page.length < PAGE);
+      try {
+        const page = list(await api.request(`/v1/traces?${query}&before=${segment(before)}`));
+        if (request !== generation.current) return;
+        setOlder(current => [...current, ...page]); setDone(page.length < PAGE);
+      } catch (error) {
+        if (request === generation.current) throw error;
+      }
     });
   }
   return <div className="panel padded">

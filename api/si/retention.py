@@ -36,7 +36,9 @@ def _purge(session: Session, model: Any, *conditions: ColumnElement[bool]) -> in
 
 def _purge_runs(session: Session, *conditions: ColumnElement[bool]) -> tuple[int, int]:
     runs = spans = 0
-    while ids := session.scalars(select(Run.id).where(*conditions).limit(BATCH)).all():
+    while ids := session.scalars(
+        select(Run.id).where(*conditions).limit(BATCH).with_for_update()
+    ).all():
         spans += _delete(session, delete(Span).where(Span.run_id.in_(ids)))
         runs += _delete(session, delete(Run).where(Run.id.in_(ids)))
         session.commit()

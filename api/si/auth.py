@@ -3,11 +3,11 @@ import logging
 import secrets
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 from fastapi import Depends, HTTPException, Request
-from sqlalchemy import select
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy import or_, select, update
+from sqlalchemy.engine import Connection, CursorResult, Engine
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -75,8 +75,23 @@ def authenticate(session: Session, raw: str) -> APIKey | None:
     current = now()
     if key.expires_at is not None and as_utc(key.expires_at) <= current:
         raise HTTPException(401, "API key expired", headers={"WWW-Authenticate": "Bearer"})
-    if key.last_used_at is None or as_utc(key.last_used_at) <= current - LAST_USED_RESOLUTION:
-        key.last_used_at = current
+    result = cast(
+        CursorResult[Any],
+        session.execute(
+            update(APIKey)
+            .where(
+                APIKey.id == key.id,
+                or_(
+                    APIKey.last_used_at.is_(None),
+                    APIKey.last_used_at <= current - LAST_USED_RESOLUTION,
+                ),
+            )
+            .values(last_used_at=current)
+            .execution_options(synchronize_session="fetch")
+        )
+    )
+    if result.rowcount != 1:
+        session.refresh(key, attribute_names=["last_used_at"])
     session.commit()
     return key
 

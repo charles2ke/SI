@@ -1064,6 +1064,35 @@ test("traces load older spans page by page", async ({ page }, testInfo) => {
   expect(queries).toEqual(["limit=50", "limit=50&before=span-050"]);
 });
 
+test("stale trace-page errors do not appear after changing filters", async ({ page }) => {
+  const queries: string[] = [];
+  let markOlderStarted!: () => void;
+  let releaseOlder!: (result: Reply) => void;
+  const olderStarted = new Promise<void>(resolve => { markOlderStarted = resolve; });
+  const pendingOlder = new Promise<Reply>(resolve => { releaseOlder = resolve; });
+  const span = (n: number) => ({ id: `span-${String(n).padStart(3, "0")}`, kind: "request", name: `GET /v1/agents/${n}`, run_id: null, latency_ms: 2, tokens: 0, cost: 0, created_at: "2025-01-02T10:00:00", inputs: {}, outputs: {} });
+  await mock(page, async (path, method, body, query) => {
+    if (path !== "/v1/traces") return;
+    queries.push(query.toString());
+    if (query.has("before")) {
+      markOlderStarted();
+      return pendingOlder;
+    }
+    if (query.has("kind")) return [];
+    return Array.from({ length: 50 }, (_, i) => span(1 + i));
+  });
+  await connect(page); await go(page, "Traces");
+  await expect(page.locator(".trace")).toHaveCount(50);
+  await page.getByRole("button", { name: "Load older spans" }).click();
+  await olderStarted;
+  await page.getByLabel("Kind").selectOption("model");
+  await expect.poll(() => queries).toContain("kind=model&limit=50");
+  const failedResponse = page.waitForResponse(response => response.url().includes("before=span-050"));
+  releaseOlder(new Reply(500, { detail: "Old cursor failed" }));
+  await failedResponse;
+  await expect(page.locator(".error")).toHaveCount(0);
+});
+
 test("SSE parser preserves partial UTF-8, line boundaries, final events and DONE", async () => {
   const bytes = new TextEncoder().encode('data: {"choices":\r\ndata: [{"delta":{"content":"🌍"}}]}\r\n\r\ndata: {"choices":[{"delta":{"content":" ok"}}]}\n\ndata: [DONE]\n\ndata: invalid\n\n');
   const stream = new ReadableStream<Uint8Array>({ start(controller) { for (let i = 0; i < bytes.length; i++) controller.enqueue(bytes.slice(i, i + 1)); controller.close(); } });

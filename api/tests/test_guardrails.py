@@ -27,6 +27,7 @@ def test_normal_input_and_redaction():
 
 
 @pytest.mark.parametrize("secret", [
+    "eyJ" + "a" * 8 + ".eyJ" + "b" * 8 + "." + "c" * 8,
     "si_" + "c" * 43, "sk-" + "A1" * 12, "AKIA" + "ABCDEFGHIJKLMNOP", "ghp_" + "a" * 36,
     "github_pat_" + "a" * 30, "xoxb-1234567890-abc", "AIza" + "b" * 35,
     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLXZhbHVl",
@@ -49,6 +50,7 @@ def test_redacts_private_keys_cards_and_ssns():
 @pytest.mark.parametrize("text", [
     "1-" * 32000, "a." * 32000 + "@", "a@" + "b." * 32000, "4 " * 32000, "123-45-" * 9000,
     "-----BEGIN RSA PRIVATE KEY-----" + "-" * 64000,
+    ("eyJ" + "a" * 8 + "-") * 1500,
 ])
 def test_redaction_stays_fast_on_hostile_output(text):
     # The previous unbounded email pattern took seconds here and blocked the event loop.
