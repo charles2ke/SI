@@ -427,6 +427,26 @@ GitHub Actions runs these checks with Postgres/Redis services, builds Docker ima
 and uploads browser reports/screenshots. Health: `/health`; readiness:
 `/health/ready` checks database and Redis.
 
+## Demo site (GitHub Pages)
+
+`.github/workflows/pages.yml` builds the console as a static export and publishes it to
+https://charles2ke.github.io/SI/ on every push to `main` (pull requests only build it). Enable it
+once under **Settings → Pages → Build and deployment → Source: GitHub Actions**.
+
+Pages hosts only the console, not the API, so it needs an SI API it can reach. By default the
+build targets `http://localhost:8000`. To use another API, set the `SI_PAGES_API_URL` repository
+variable to that API's URL. Either way, add `https://charles2ke.github.io` to that API's
+`CORS_ORIGINS`. Static hosting cannot send the console's security headers (CSP, frame
+protection), so use your own deployment for production keys.
+
+To preview the export locally, run this from `web/`:
+
+```bash
+SI_STATIC_EXPORT=true SI_BASE_PATH=/SI pnpm build
+mkdir -p /tmp/site && rm -rf /tmp/site/SI && cp -r out /tmp/site/SI
+python3 -m http.server 8080 -d /tmp/site   # open http://localhost:8080/SI/
+```
+
 ## Security boundaries
 
 Projects separate data by API key, but SI is **not a hostile multi-tenant security
