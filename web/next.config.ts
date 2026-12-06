@@ -54,4 +54,13 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+// Static hosts such as GitHub Pages serve a plain export, often under a sub-path, and cannot
+// send the headers above; export mode also rules out Cache Components and partial prefetching.
+const staticConfig: NextConfig = {
+  output: "export",
+  basePath: process.env.SI_BASE_PATH || undefined,
+  poweredByHeader: false,
+  turbopack: nextConfig.turbopack,
+};
+
+export default process.env.SI_STATIC_EXPORT === "true" ? staticConfig : nextConfig;
