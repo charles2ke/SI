@@ -148,6 +148,58 @@ stops a run and `POST /v1/runs/{id}/resume` requeues an interrupted one. See the
   It counts `gateway` and `embedding` spans, so agent model calls (which go through
   the gateway) are counted once. Cost is SI's estimate; check it against provider billing.
 
+### Review, online evaluation, experiments and notifications
+
+- **Annotation queues.** `/v1/annotation-queues` collects runs for people to review.
+  `POST /v1/annotation-queues/{id}/items` adds runs, `GET .../next` returns the oldest
+  pending run, and `POST .../items/{item_id}` scores (0–1, with a comment) or skips it.
+  Each score is also stored as run feedback with `source: "annotation"`. Any number of
+  reviewers can work one queue; each item is reviewed once.
+- **Online evaluation.** `/v1/online-evals` attaches a scorer (`exact_match`, `contains`,
+  `regex`, `json_schema` or `llm_judge` with grading criteria) to an agent with a
+  `sample_rate`. When a run completes, the worker scores a deterministic sample of runs
+  and stores each score as feedback with `source: "online:<rule id>"`. LLM-judge rules
+  call the gateway, so they count against project budgets.
+- **Prompt A/B experiments.** `/v1/experiments` splits traffic between prompt versions or
+  labels by weight. `POST /v1/experiments/{id}/render {subject, variables}` assigns the
+  subject (for example a user id) to a variant deterministically, renders that prompt and
+  records an exposure; report outcomes with `POST .../exposures/{exposure_id}/outcome` and
+  compare variants with `GET .../results`. The results show counts and averages only; SI
+  does not compute statistical significance.
+- **Dataset versioning.** Every change to a saved dataset's cases creates a new version.
+  `GET /v1/datasets/{id}/versions` lists them, `POST .../versions/{v}/restore` makes an old
+  one current again (as a new version), and `POST /v1/evals` accepts `dataset_version`
+  to evaluate against a fixed snapshot.
+- **Webhooks.** Admins register receivers with `/v1/webhooks` for `run.completed`,
+  `run.failed`, `eval.completed`, `alert.triggered` or `*`. Deliveries come from the worker
+  and are signed: `X-SI-Signature` is `sha256=` + hex HMAC-SHA256 of
+  `"<X-SI-Timestamp>.<body>"` with the secret shown once at creation
+  (`si_sdk.verify_webhook` checks it). Receiver hosts must be in `HTTP_ALLOWED_HOSTS`
+  and resolve to public addresses. Each event is attempted once; the last status is shown
+  on the webhook, and `POST /v1/webhooks/{id}/test` sends a test event. Run payloads
+  include input and output only when `SI_TRACE_CONTENT` is on.
+- **Alerts.** `/v1/alerts` watches `error_rate` or `negative_feedback_rate` (score below
+  0.5) for the project or one agent, or project-wide `cost` or `avg_latency_ms` of model
+  calls, over a window. The worker checks rules every 5 minutes (`POST /v1/alerts/{id}/check`
+  checks now) and sends `alert.triggered` webhooks, at most once per cooldown.
+- **OpenTelemetry export.** `GET /v1/otel/traces?run_id=` returns spans as OTLP/HTTP JSON.
+  Set `SI_OTLP_ENDPOINT` (and optionally `SI_OTLP_HEADERS`, `k=v,k2=v2`) for the worker to
+  push new spans every minute to any OTLP collector (Jaeger, Tempo, Honeycomb, Datadog…).
+  Spans of one run share a trace id; spans are flat, without parent links.
+- **Single sign-on.** Set the `SI_OIDC_*` variables to let people sign in to the console
+  with any OpenID Connect provider (Okta, Entra ID, Google, Keycloak…). Sign-in uses the
+  authorization code flow with PKCE and issues a short-lived API key named `SSO: <email>`
+  with the configured role, recorded in the audit log. Only emails in
+  `SI_OIDC_ADMIN_EMAILS` (admin) or `SI_OIDC_ALLOWED_DOMAINS` (`SI_OIDC_ROLE`) may sign in.
+  The ID token comes straight from the provider's token endpoint over TLS, so SI validates
+  its claims (issuer, audience, expiry, nonce) but not its signature, as OpenID Connect
+  Core 1.0 §3.1.3.7 permits. SSO keys belong to one project (`SI_OIDC_PROJECT`); there is
+  no per-user account model beyond the key name.
+
+### Workflow Builder integration
+
+[`integrations/workflowbuilder`](integrations/workflowbuilder/README.md) adds SI nodes to the open-source [Workflow Builder](https://github.com/synergycodes/workflowbuilder): palette items for the editor and Temporal executors that call the SI API (agents, prompts, chat, search, evals and more). Build it with `pnpm install && pnpm build` in that directory. It has unit tests with a mocked API; it has not been run inside a real editor or Temporal worker.
+
 ### Compared with similar platforms
 
 SI was compared with the feature areas that LLM-ops platforms such as Langfuse,
@@ -166,13 +218,13 @@ summarises SI's coverage. It is not a detailed per-product comparison.
 | User feedback on runs | Yes |
 | Agents with tools, approvals, memory and RAG | Yes |
 | Audit log, RBAC, expiring keys, retention | Yes |
-| Annotation queues, multi-reviewer labelling | Not yet |
-| Online evaluation of live traffic | Not yet |
-| Prompt A/B experiments and dataset versioning | Not yet |
-| Webhooks and alerts | Not yet |
-| OpenTelemetry export | Not yet |
-| SSO and per-user identity | Not yet |
-| Visual workflow builder | Not planned (see [deliberate limits](docs/architecture.md#deliberate-limits)) |
+| Annotation queues, multi-reviewer labelling | Yes (Annotations tab) |
+| Online evaluation of live traffic | Yes (sampled, per agent) |
+| Prompt A/B experiments and dataset versioning | Yes (no significance testing) |
+| Webhooks and alerts | Yes (signed webhooks; single attempt, no retries) |
+| OpenTelemetry export | Yes (OTLP/HTTP JSON pull and push) |
+| SSO and per-user identity | SSO with OpenID Connect; identity is per short-lived key |
+| Visual workflow builder | Through the open-source [Workflow Builder](https://github.com/synergycodes/workflowbuilder); see [integrations/workflowbuilder](integrations/workflowbuilder/README.md). SI has no built-in editor |
 
 ## Layers
 
@@ -218,6 +270,10 @@ changing the env value does not revoke previously issued keys.
 | `SI_TRACE_CONTENT` | `false` keeps prompts, responses, tool data and search queries out of trace spans (default `true`) |
 | `SI_RETENTION_DAYS`, `SI_AUDIT_RETENTION_DAYS` | Days to keep traces, finished runs and short-term memories / audit entries (default `0` keeps them) |
 | `SI_DB_POOL_SIZE`, `SI_DB_MAX_OVERFLOW` | Postgres connections per API or worker process (default 5, plus 10 overflow) |
+| `SI_OTLP_ENDPOINT`, `SI_OTLP_HEADERS` | OTLP/HTTP collector the worker pushes spans to (`/v1/traces` is appended), and its headers as `k=v,k2=v2` |
+| `SI_OIDC_ISSUER`, `SI_OIDC_CLIENT_ID`, `SI_OIDC_CLIENT_SECRET`, `SI_OIDC_REDIRECT_URI` | Enable [single sign-on](#review-online-evaluation-experiments-and-notifications); the redirect URI is `<API URL>/v1/auth/sso/callback` |
+| `SI_OIDC_ALLOWED_DOMAINS`, `SI_OIDC_ADMIN_EMAILS`, `SI_OIDC_ROLE` | Who may sign in: emails in allowed domains get `SI_OIDC_ROLE` (default `viewer`); listed emails get `admin` |
+| `SI_OIDC_PROJECT`, `SI_OIDC_SESSION_HOURS`, `SI_CONSOLE_URL` | Project for SSO keys (default `default`), their lifetime (default 12 hours), and the console URL to return to |
 
 Embeddings default to deterministic 64-dimensional mock vectors, even if chat
 provider keys are configured. They support the demo, not semantic search quality.

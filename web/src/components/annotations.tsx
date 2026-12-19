@@ -142,7 +142,7 @@ function Review({ api, action, base, item, pending, onDone }: { api: Api; action
     <div className="actions">
       <button type="button" className="primary" disabled={action.busy} onClick={() => score(1)}>👍 Good (1)</button>
       <button type="button" disabled={action.busy} onClick={() => score(0)}>👎 Bad (0)</button>
-      <form className="actions inline-form" onSubmit={e => { e.preventDefault(); score(Number(custom)); }}>
+      <form className="actions" onSubmit={e => { e.preventDefault(); score(Number(custom)); }}>
         <label className="sr-only" htmlFor="annotation-score">Custom score</label>
         <input id="annotation-score" type="number" min={0} max={1} step={0.05} required value={custom} onChange={e => setCustom(e.target.value)} placeholder="0–1" />
         <button disabled={action.busy || custom === ""}>Submit score</button>

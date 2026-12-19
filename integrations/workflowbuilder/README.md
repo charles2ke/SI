@@ -169,7 +169,15 @@ list, or a JSON array.
 **Retries and duplicates.** Requests that create something (chat, eval, starting a run,
 feedback, an experiment exposure) can be sent twice if a response is lost and Temporal retries.
 Agent runs are protected by the heartbeat resume once the first response arrives. The other
-calls are not, which is the usual at-least-once activity trade-off.
+calls are not, which is the usual at-least-once activity trade-off. One SI-specific case: when
+SI's worker queue (Redis) is down, `POST /v1/agents/{id}/runs` answers 503 but keeps the run
+queued for recovery. The retry then starts a second run. Experiment exposures are deduplicated
+per subject by SI, and re-queuing a run for annotation is reported as `skipped`.
+
+**Rate limits.** SI limits requests per API key (`SI_RATE_LIMIT`, 120 per minute by default).
+Each waiting `si-agent` node polls once per `pollIntervalMs`. A 429 while polling is tolerated,
+and a 429 elsewhere is retried by Temporal. Still, many concurrent agent nodes should use a larger
+interval or a key with a higher limit.
 
 ## Develop
 
@@ -200,6 +208,13 @@ Verified:
 - The request and response shapes of the existing SI endpoints, read from `api/si/main.py` and
   `api/si/schemas.py`: chat, prompt render, agent runs and their statuses, collection search
   (which takes `limit`), evals and run feedback.
+- A live smoke run against this repo's API. I ran `uvicorn si.main:app` on SQLite, with Redis and
+  the `arq` worker, and called each executor directly (outside Temporal) against seeded resources:
+  - chat, prompt render and experiment render (variant B, version 2)
+  - an agent run, background → polled → completed, with the mock model
+  - search on an empty collection and an eval with `passed: true`
+  - feedback on that run, and annotate (`added: 1`, then `skipped: 1`)
+  - an unknown agent → permanent `si_http_404`, and a wrong key → permanent `si_http_401`
 - Unit tests with a mocked `fetch` cover:
   - chat request and output, including the auth header
   - 429 → transient, network error → transient, 422 → permanent
@@ -218,7 +233,5 @@ Not verified:
 - A real Temporal worker run. Heartbeat-based resume and activity cancellation follow the
   `@temporalio/activity` API but were not exercised. Outside an activity the executors skip
   heartbeats.
-- `POST /v1/experiments/{id}/render` and `POST /v1/annotation-queues/{id}/items`. These are
-  written to the agreed contracts while the endpoints are being added to SI, and were not tested
-  against a server.
-- Running the executors against a live SI server.
+- `waiting_approval` against a live server (an agent whose tool needs approval); it is covered
+  only by the mocked tests.

@@ -84,14 +84,19 @@ async def deliver(session: Session, hook: Webhook, event: str, data: dict[str, A
                "X-SI-Signature": sign(hook.secret, timestamp, body)}
     status: int | None = None
     error: str | None = None
+    # Filled once the receiver answers with a 2xx status, before the body is read.
+    accepted: dict[str, str] = {}
     try:
         await safe_fetch(hook.url, allowed_hosts=allowed_hosts(), method="POST", content=body,
-                         headers=headers, max_bytes=10_000, timeout=10)
+                         headers=headers, max_bytes=10_000, timeout=10, response_headers=accepted)
         status = 200
     except httpx2.HTTPStatusError as exc:
         status, error = exc.response.status_code, f"Receiver returned HTTP {exc.response.status_code}"
     except (UnsafeURLError, ValueError) as exc:
-        error = str(exc)
+        if accepted and not isinstance(exc, UnsafeURLError):
+            status = 200  # Accepted; only the acknowledgement body was too large to read.
+        else:
+            error = str(exc)
     except Exception as exc:  # noqa: BLE001 - network failures are recorded, not raised
         error = f"Delivery failed: {type(exc).__name__}"
     hook.last_status, hook.last_error, hook.last_delivery_at = status, error, now()

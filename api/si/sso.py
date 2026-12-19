@@ -25,6 +25,7 @@ from si.config import settings
 STATE_TTL = 600
 DISCOVERY_TTL = 3600
 CLOCK_SKEW = 120
+COOKIE = "si_sso"
 # Tests replace this with an httpx2.MockTransport.
 transport: Any = None
 _discovery: dict[str, Any] = {}
@@ -63,7 +64,12 @@ def _challenge(verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
 
 
-async def login_url(redis: Any) -> str:
+def _binding(state: str) -> str:
+    return hashlib.sha256(f"si-sso:{state}".encode()).hexdigest()
+
+
+async def login_url(redis: Any) -> tuple[str, str]:
+    """The provider's sign-in URL, and the cookie value that binds it to this browser."""
     document = await discover()
     state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
     await redis.set(f"si:sso:{state}", json.dumps({"nonce": nonce, "verifier": verifier}),
@@ -75,7 +81,7 @@ async def login_url(redis: Any) -> str:
         "code_challenge": _challenge(verifier), "code_challenge_method": "S256",
     })
     separator = "&" if "?" in document["authorization_endpoint"] else "?"
-    return f"{document['authorization_endpoint']}{separator}{query}"
+    return f"{document['authorization_endpoint']}{separator}{query}", _binding(state)
 
 
 def decode_claims(token: str) -> dict[str, Any]:
@@ -124,8 +130,10 @@ def role_for(email: str) -> str:
     raise SSOError("This account is not allowed to sign in")
 
 
-async def complete(redis: Any, code: str, state: str) -> tuple[str, str]:
+async def complete(redis: Any, code: str, state: str, binding: str | None) -> tuple[str, str]:
     """Exchange the authorization code; return the signed-in email and its role."""
+    if not binding or not secrets.compare_digest(binding, _binding(state)):
+        raise SSOError("Sign-in must finish in the browser that started it; start again")
     raw = await redis.getdel(f"si:sso:{state}")
     if raw is None:
         raise SSOError("Sign-in expired or was already used; start again")

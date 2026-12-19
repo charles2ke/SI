@@ -1740,21 +1740,29 @@ async def sso_login(redis: RedisDep):
     if not settings.oidc_enabled:
         raise HTTPException(404, "Single sign-on is not configured")
     try:
-        return RedirectResponse(await sso.login_url(redis), status_code=302)
+        url, binding = await sso.login_url(redis)
     except (sso.SSOError, httpx2.HTTPError) as exc:
         raise HTTPException(502, "Identity provider unavailable") from exc
+    response = RedirectResponse(url, status_code=302)
+    # Ties the callback to the browser that started sign-in, so a stolen callback URL
+    # cannot sign someone else in (login CSRF).
+    response.set_cookie(sso.COOKIE, binding, max_age=sso.STATE_TTL, path="/v1/auth/sso",
+                        httponly=True, samesite="lax",
+                        secure=settings.oidc_redirect_uri.startswith("https://"))
+    return response
 
 
 def console_redirect(fragment: dict[str, str]) -> RedirectResponse:
     # The fragment is never sent to servers, so the key stays out of logs and referrers.
     response = RedirectResponse(f"{settings.console_url}/#{urlencode(fragment)}", status_code=302)
+    response.delete_cookie(sso.COOKIE, path="/v1/auth/sso")
     response.headers["Cache-Control"] = "no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
 
 @app.get("/v1/auth/sso/callback")
-async def sso_callback(session: DB, redis: RedisDep,
+async def sso_callback(request: Request, session: DB, redis: RedisDep,
                        code: Annotated[str | None, Query(max_length=4096)] = None,
                        state: Annotated[str | None, Query(max_length=200)] = None,
                        error: Annotated[str | None, Query(max_length=200)] = None):
@@ -1763,7 +1771,7 @@ async def sso_callback(session: DB, redis: RedisDep,
     if error or not code or not state:
         return console_redirect({"si_error": "Sign-in was cancelled or rejected"})
     try:
-        email, role = await sso.complete(redis, code, state)
+        email, role = await sso.complete(redis, code, state, request.cookies.get(sso.COOKIE))
     except sso.SSOError as exc:
         return console_redirect({"si_error": str(exc)})
     except httpx2.HTTPError:

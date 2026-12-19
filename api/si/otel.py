@@ -24,6 +24,9 @@ from si.db import Span, as_utc
 log = logging.getLogger("si")
 CURSOR_KEY = "si:otlp:cursor"
 BATCH = 500
+# Batches per push, and the size kept of content attributes, so collectors accept them.
+MAX_BATCHES = 20
+MAX_ATTRIBUTE = 8_000
 # OTLP SpanKind: INTERNAL for SI work, CLIENT for calls to model providers.
 KINDS = {"gateway": 3, "embedding": 3}
 
@@ -65,10 +68,10 @@ def to_otlp_span(span: Span) -> dict[str, Any]:
         attributes += [_attribute("gen_ai.request.model", span.name),
                        _attribute("gen_ai.usage.total_tokens", int(span.tokens or 0))]
     # Content is already redacted at record time when SI_TRACE_CONTENT=false.
-    if span.inputs:
-        attributes.append(_attribute("si.inputs", span.inputs))
-    if span.outputs:
-        attributes.append(_attribute("si.outputs", span.outputs))
+    for name, value in (("si.inputs", span.inputs), ("si.outputs", span.outputs)):
+        if value:
+            text = value if isinstance(value, str) else json.dumps(value, default=str)
+            attributes.append(_attribute(name, text[:MAX_ATTRIBUTE]))
     failed = isinstance(span.outputs, dict) and "error" in span.outputs
     otlp: dict[str, Any] = {
         "traceId": trace_id(span),
@@ -115,25 +118,36 @@ def headers() -> dict[str, str]:
 async def push(session: Session, redis: Any, transport: Any = None) -> int:
     """Send spans recorded since the last push to the configured collector.
 
-    The cursor only advances after the collector accepts a batch, so failed pushes retry.
+    Sends batches until caught up (at most ``MAX_BATCHES`` per call). The cursor advances
+    when the collector accepts a batch, or permanently rejects it (a 4xx other than 408
+    or 429), so one bad batch cannot stall the export; other failures are retried later.
     """
     if not settings.otlp_endpoint:
         return 0
-    statement = select(Span)
-    if raw := await redis.get(CURSOR_KEY):
-        created, _, last_id = (raw.decode() if isinstance(raw, bytes) else raw).partition("|")
-        after = datetime.fromisoformat(created)
-        statement = statement.where(or_(Span.created_at > after,
-                                        and_(Span.created_at == after, Span.id > last_id)))
-    spans = session.scalars(statement.order_by(Span.created_at, Span.id).limit(BATCH)).all()
-    if not spans:
-        return 0
+    sent = 0
     async with httpx2.AsyncClient(timeout=10, transport=transport) as client:
-        response = await client.post(endpoint(), content=json.dumps(to_otlp(spans)).encode(),
-                                     headers=headers())
-    if response.status_code >= 300:
-        log.warning(json.dumps({"event": "otlp_push_failed", "status": response.status_code}))
-        return 0
-    last = spans[-1]
-    await redis.set(CURSOR_KEY, f"{as_utc(last.created_at).isoformat()}|{last.id}")
-    return len(spans)
+        for _ in range(MAX_BATCHES):
+            statement = select(Span)
+            if raw := await redis.get(CURSOR_KEY):
+                created, _, last_id = (raw.decode() if isinstance(raw, bytes) else raw).partition("|")
+                after = datetime.fromisoformat(created)
+                statement = statement.where(or_(Span.created_at > after,
+                                                and_(Span.created_at == after, Span.id > last_id)))
+            spans = session.scalars(statement.order_by(Span.created_at, Span.id).limit(BATCH)).all()
+            if not spans:
+                break
+            response = await client.post(endpoint(), content=json.dumps(to_otlp(spans)).encode(),
+                                         headers=headers())
+            status = response.status_code
+            if status >= 300:
+                log.warning(json.dumps({"event": "otlp_push_failed", "status": status,
+                                        "spans": len(spans)}))
+                if not 400 <= status < 500 or status in (408, 429):
+                    break
+            else:
+                sent += len(spans)
+            last = spans[-1]
+            await redis.set(CURSOR_KEY, f"{as_utc(last.created_at).isoformat()}|{last.id}")
+            if len(spans) < BATCH:
+                break
+    return sent

@@ -172,12 +172,39 @@ dataset edits do not change past results; list them with
 `GET /v1/evals`. Each case passes when its score reaches the threshold; CI gating
 on the overall score lives in the CLI, which sends its `--threshold` so both agree.
 LLM-judge scores are model-dependent, so deterministic scorers are preferred for
-regression gates. Traces are database records; an external OpenTelemetry collector
-is optional future deployment integration, not required to run the MVP.
+regression gates. Traces are database records; `GET /v1/otel/traces` exports them as
+OTLP/HTTP JSON, and with `SI_OTLP_ENDPOINT` set the worker pushes new spans to a
+collector every minute, advancing a Redis cursor only after the collector accepts a batch.
+Saved datasets keep every version of their cases (`dataset_versions`); evals can pin one.
+
+## Follow-up work after a run
+
+When a run completes or fails, the API or worker queues a `process_run` job only if the
+project has a matching webhook or an enabled online evaluation rule for the agent. That
+job scores a deterministic sample of completed runs (`sha256(rule id, run id)` against the
+rule's `sample_rate`), stores each score as feedback once, then delivers `run.completed`
+or `run.failed` webhooks. Webhook deliveries use the same public-host allowlist and
+DNS checks as HTTP tools, are signed with a per-webhook secret, and are attempted once.
+An `alert` cron checks alert rules every 5 minutes. Prompt experiments assign subjects
+to variants with `sha256(experiment id, subject)`, so assignment is stable without
+storing a lookup table; exposures and outcomes are stored per subject and variant.
+
+Annotation queue reviews and online scores are both stored as `feedback` rows, marked by
+`source` (`user`, `annotation` or `online:<rule id>`), so analytics and datasets treat
+them alike.
+
+Single sign-on uses the OpenID Connect authorization code flow with PKCE. The state,
+nonce and code verifier are kept in Redis for 10 minutes and used once. A successful
+sign-in creates an expiring API key and returns it to the console in the URL fragment,
+which browsers do not send to servers.
 
 ## Deliberate limits
 
-- No fine-tuning, hosted GPU provisioning, visual workflow builder, or enterprise SSO.
+- No fine-tuning or hosted GPU provisioning. SI has no built-in visual workflow editor;
+  it integrates with the open-source Workflow Builder instead (`integrations/workflowbuilder`).
+- SSO issues project-scoped API keys; there are no per-user accounts, SCIM or SAML.
+  ID-token signatures are not verified (the token comes directly from the provider over TLS).
+- Webhooks are attempted once, without retries or a delivery log.
 - Mock vectors are repeatable but not meaningful semantic embeddings.
 - Prices/token estimates require operator verification against provider billing.
 - No distributed workflow exactly-once guarantee; persisted observations and

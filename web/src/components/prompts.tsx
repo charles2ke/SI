@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import type { Api, Row } from "@/lib/api";
-import { ConfirmButton, ErrorBox, Notice, ResourceStatus, placeholders, plural, segment, useAction, useResource } from "@/components/common";
+import { ConfirmButton, ErrorBox, Notice, ResourceStatus, StatusBadge, placeholders, plural, rows, score, segment, time, useAction, useResource } from "@/components/common";
 
 const labelsOf = (row: Row | undefined) => Array.isArray(row?.labels) ? row.labels.map(String) : [];
 
@@ -68,7 +68,7 @@ export function Prompts({ api }: { api: Api }) {
     });
   }
 
-  return <div className="split">
+  return <div className="stack"><div className="split">
     <div className="panel">
       <div className="panel-heading"><h2>Prompt library</h2><button onClick={() => choose(null)}>+ New</button></div>
       <ResourceStatus {...prompts} />
@@ -121,5 +121,125 @@ export function Prompts({ api }: { api: Api }) {
         <button className="primary" disabled={action.busy}>Create prompt</button>
       </form>}
     </div>
+  </div>
+  <Experiments api={api} entries={entries} />
+  </div>;
+}
+
+type Variant = { name: string; ref: string; weight: string };
+const VARIANT_NAME = /^[A-Za-z0-9_-]{1,50}$/;
+const starter = (): Variant[] => [{ name: "control", ref: "latest", weight: "1" }, { name: "candidate", ref: "", weight: "1" }];
+// Refs are strings on the wire; accept "v2" as shorthand for version 2.
+const variantRef = (ref: string) => /^v\d+$/i.test(ref.trim()) ? ref.trim().slice(1) : ref.trim();
+const summary = (value: unknown) => rows(value).map(item => `${String(item.name)} → ${/^\d+$/.test(String(item.ref)) ? `v${String(item.ref)}` : String(item.ref)}`).join(" · ");
+
+/** A/B test prompt versions: apps render through the experiment and report outcomes per exposure. */
+function Experiments({ api, entries }: { api: Api; entries: { name: string; versions: Row[] }[] }) {
+  const experiments = useResource(api, "/v1/experiments");
+  const [name, setName] = useState("");
+  const [promptName, setPromptName] = useState("");
+  const [variants, setVariants] = useState<Variant[]>(starter);
+  const [open, setOpen] = useState("");
+  const action = useAction();
+  const promptChoice = promptName || entries[0]?.name || "";
+  const entry = entries.find(item => item.name === promptChoice);
+  const refs = entry ? [...entry.versions.map(row => `v${String(row.version)}`), ...new Set(entry.versions.flatMap(labelsOf))] : [];
+  const names = variants.map(item => item.name.trim());
+  const valid = variants.every(item => VARIANT_NAME.test(item.name.trim()) && item.ref.trim() && Number(item.weight) > 0) && new Set(names).size === names.length;
+
+  function update(index: number, change: Partial<Variant>) { setVariants(variants.map((item, i) => i === index ? { ...item, ...change } : item)); }
+  function create() {
+    void action.perform(async () => {
+      const body = { name: name.trim(), prompt_name: promptChoice, variants: variants.map(item => ({ name: item.name.trim(), ref: variantRef(item.ref), weight: Number(item.weight) })) };
+      const created = await api.request("/v1/experiments", { method: "POST", body: JSON.stringify(body) }) as Row;
+      setName(""); setVariants(starter());
+      await experiments.refresh();
+      return `Started experiment ${String(created.name)}.`;
+    });
+  }
+  function setStatus(experiment: Row, status: string) {
+    void action.perform(async () => {
+      await api.request(`/v1/experiments/${segment(experiment.id)}`, { method: "PATCH", body: JSON.stringify({ status }) });
+      await experiments.refresh();
+      return `${status === "running" ? "Started" : "Stopped"} ${String(experiment.name)}.`;
+    });
+  }
+  function remove(experiment: Row) {
+    void action.perform(async () => {
+      await api.request(`/v1/experiments/${segment(experiment.id)}`, { method: "DELETE" });
+      if (open === experiment.id) setOpen("");
+      await experiments.refresh();
+      return `Deleted experiment ${String(experiment.name)}.`;
+    });
+  }
+
+  return <section className="panel padded" aria-label="Experiments">
+    <div className="section-heading">
+      <div><h2>Experiments</h2><small>Split traffic between prompt versions and compare the outcomes your app reports.</small></div>
+      <button disabled={experiments.loading} onClick={() => void experiments.refresh()}>Refresh ↻</button>
+    </div>
+    <ErrorBox error={action.error} /><Notice notice={action.notice} />
+    <form aria-label="New experiment" onSubmit={e => { e.preventDefault(); create(); }}>
+      <div className="two-columns">
+        <label>Experiment name<input required maxLength={200} value={name} onChange={e => setName(e.target.value)} placeholder="Shorter greeting" /></label>
+        <label>Prompt to test<select required value={promptChoice} onChange={e => setPromptName(e.target.value)}>
+          {!entries.length && <option value="">No prompts yet</option>}
+          {entries.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}
+        </select></label>
+      </div>
+      <fieldset className="variants">
+        <legend>Variants</legend>
+        <small className="variants-hint">2–10. Each reference is a version number, a label, or latest{refs.length ? ` (available: ${refs.join(", ")})` : ""}. Traffic splits by weight.</small>
+        {variants.map((item, i) => <div className="variant" key={i} role="group" aria-label={`Variant ${i + 1}`}>
+          <label>Name<input required maxLength={50} pattern="[A-Za-z0-9_\-]{1,50}" value={item.name} onChange={e => update(i, { name: e.target.value })} /></label>
+          <label>Reference<input required maxLength={50} value={item.ref} onChange={e => update(i, { ref: e.target.value })} placeholder="2 or production" /></label>
+          <label>Weight<input type="number" required min={0.01} step="any" value={item.weight} onChange={e => update(i, { weight: e.target.value })} /></label>
+          <button type="button" className="subtle" aria-label={`Remove variant ${i + 1}`} disabled={variants.length <= 2} onClick={() => setVariants(variants.filter((_, j) => j !== i))}>✕</button>
+        </div>)}
+        <button type="button" disabled={variants.length >= 10} onClick={() => setVariants([...variants, { name: `variant-${variants.length + 1}`, ref: "", weight: "1" }])}>+ Add variant</button>
+      </fieldset>
+      {new Set(names).size !== names.length && <p className="hint run-error">Variant names must be unique.</p>}
+      <button className="primary" disabled={action.busy || !promptChoice || !name.trim() || !valid}>Create experiment</button>
+    </form>
+    <ResourceStatus {...experiments} />
+    {!experiments.loading && !experiments.error && !experiments.rows.length && <p className="muted">No experiments yet.</p>}
+    {experiments.rows.length > 0 && <div className="table-wrap run-section"><table>
+      <thead><tr><th>Experiment</th><th className="fit">Prompt</th><th>Variants</th><th className="fit">Status</th><th className="fit">Created</th><th><span className="sr-only">Actions</span></th></tr></thead>
+      <tbody>{experiments.rows.map(item => { const label = String(item.name); const running = item.status === "running"; return [
+        <tr key={String(item.id)}>
+          <td className="words">{label}<small><code>{String(item.id)}</code></small></td>
+          <td className="fit">{String(item.prompt_name)}</td>
+          <td>{summary(item.variants)}</td>
+          <td className="fit"><StatusBadge status={item.status} /></td>
+          <td className="fit">{time(item.created_at)}</td>
+          <td><div className="actions row-actions">
+            <button type="button" aria-expanded={open === item.id} aria-label={`${open === item.id ? "Hide" : "Show"} results for ${label}`} onClick={() => setOpen(open === item.id ? "" : String(item.id))}>Results</button>
+            <button type="button" aria-label={`${running ? "Stop" : "Start"} ${label}`} disabled={action.busy} onClick={() => setStatus(item, running ? "stopped" : "running")}>{running ? "Stop" : "Start"}</button>
+            <ConfirmButton label="Delete" confirm="Delete experiment" name={`Delete experiment ${label}`} disabled={action.busy} onConfirm={() => remove(item)} />
+          </div></td>
+        </tr>,
+        open === item.id && <tr key={`${String(item.id)}-results`} className="detail-row"><td colSpan={6}><ExperimentResults api={api} experiment={item} /></td></tr>,
+      ]; })}</tbody>
+    </table></div>}
+  </section>;
+}
+
+function ExperimentResults({ api, experiment }: { api: Api; experiment: Row }) {
+  const results = useResource(api, `/v1/experiments/${segment(experiment.id)}/results`);
+  const variants = results.value && typeof results.value === "object" ? rows((results.value as Row).variants) : [];
+  const best = Math.max(...variants.map(item => typeof item.average_score === "number" ? item.average_score : -1));
+  return <div role="region" aria-label={`Results for ${String(experiment.name)}`}>
+    <ResourceStatus {...results} />
+    {variants.length > 0 && <table className="nested">
+      <thead><tr><th>Variant</th><th className="fit">Reference</th><th className="fit">Weight</th><th className="fit">Exposures</th><th className="fit">Scored</th><th className="fit">Average</th></tr></thead>
+      <tbody>{variants.map(item => <tr key={String(item.name)}>
+        <td>{String(item.name)}{best >= 0 && item.average_score === best && <> <span className="badge status-completed">Leading</span></>}</td>
+        <td className="fit">{/^\d+$/.test(String(item.ref)) ? `v${String(item.ref)}` : String(item.ref)}</td>
+        <td className="fit">{String(item.weight)}</td>
+        <td className="fit">{Number(item.exposures) || 0}</td>
+        <td className="fit">{Number(item.scored) || 0}</td>
+        <td className="fit">{score(item.average_score)}</td>
+      </tr>)}</tbody>
+    </table>}
   </div>;
 }

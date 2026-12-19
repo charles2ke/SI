@@ -183,8 +183,192 @@ export function Settings({ api }: { api: Api }) {
       </section>
     </div>
     <div className="stack">
-      {me.value !== null && (identity.role === "admin" ? <><Keys api={api} self={String(identity.id)} /><AuditLog api={api} /></>
-        : <section className="panel padded" aria-label="Administration"><h2>Keys and audit log</h2><p className="muted">Managing API keys and reading the audit log need an admin key. This is a {String(identity.role)} key.</p></section>)}
+      {me.value !== null && (identity.role === "admin" ? <><Keys api={api} self={String(identity.id)} /><Webhooks api={api} /><Alerts api={api} /><AuditLog api={api} /></>
+        : <><section className="panel padded" aria-label="Administration"><h2>Keys, webhooks, and audit log</h2><p className="muted">Managing API keys and reading the audit log need an admin key. This is a {String(identity.role)} key. Webhooks need an admin key too.</p></section><Alerts api={api} /></>)}
     </div>
   </div>;
+}
+
+const EVENTS = [
+  ["run.completed", "Run completed"], ["run.failed", "Run failed"], ["eval.completed", "Evaluation completed"], ["alert.triggered", "Alert triggered"], ["*", "All events"],
+] as const;
+
+function Webhooks({ api }: { api: Api }) {
+  const hooks = useResource(api, "/v1/webhooks");
+  const [url, setUrl] = useState("");
+  const [events, setEvents] = useState<string[]>(["run.failed"]);
+  const [issued, setIssued] = useState<Row | null>(null);
+  const [copied, setCopied] = useState("");
+  const secret = useRef<HTMLInputElement>(null);
+  const action = useAction();
+  const toggleEvent = (event: string, on: boolean) => setEvents(on ? [...new Set([...events, event])] : events.filter(item => item !== event));
+
+  function create() {
+    void action.perform(async () => {
+      setIssued(null); setCopied("");
+      const created = await api.request("/v1/webhooks", { method: "POST", body: JSON.stringify({ url: url.trim(), events }) }) as Row;
+      setIssued(created); setUrl("");
+      await hooks.refresh();
+    });
+  }
+  async function copy() {
+    try { await navigator.clipboard.writeText(String(issued?.secret ?? "")); setCopied("Copied to the clipboard."); }
+    catch { secret.current?.select(); setCopied("The browser blocked copying. The secret is selected; copy it manually."); }
+  }
+  function dismiss() { setIssued(null); setCopied(""); }
+  function test(hook: Row) {
+    void action.perform(async () => {
+      const result = await api.request(`/v1/webhooks/${segment(hook.id)}/test`, { method: "POST" }) as Row;
+      await hooks.refresh();
+      if (!result.delivered) throw new Error(`Test delivery to ${String(hook.url)} failed${result.status ? ` with HTTP ${String(result.status)}` : ""}${result.error ? `: ${String(result.error)}` : "."}`);
+      return `Test delivered to ${String(hook.url)} (HTTP ${String(result.status)}).`;
+    });
+  }
+  function toggle(hook: Row) {
+    void action.perform(async () => {
+      await api.request(`/v1/webhooks/${segment(hook.id)}`, { method: "PATCH", body: JSON.stringify({ enabled: !hook.enabled }) });
+      await hooks.refresh();
+      return `${hook.enabled ? "Paused" : "Resumed"} ${String(hook.url)}.`;
+    });
+  }
+  function remove(hook: Row) {
+    void action.perform(async () => {
+      await api.request(`/v1/webhooks/${segment(hook.id)}`, { method: "DELETE" });
+      await hooks.refresh();
+      return `Deleted webhook ${String(hook.url)}.`;
+    });
+  }
+  return <section className="panel padded" aria-label="Webhooks">
+    <h2>Webhooks</h2>
+    <p className="muted">SI POSTs a signed JSON payload to each endpoint when a subscribed event happens. Verify the <code>X-SI-Signature</code> header with the endpoint’s secret.</p>
+    <ResourceStatus {...hooks} /><ErrorBox error={action.error} /><Notice notice={action.notice} />
+    {issued && <section className="secret" aria-label="New webhook secret">
+      <strong>{String(issued.url)}</strong>
+      <label>Copy this signing secret now. SI will not show it again.<input ref={secret} className="code-input" readOnly value={String(issued.secret ?? "")} onFocus={e => e.currentTarget.select()} /></label>
+      <div className="actions">
+        <button type="button" className="primary" onClick={() => void copy()}>Copy secret</button>
+        <button type="button" onClick={dismiss}>I’ve stored it</button>
+        <span className="muted" aria-live="polite">{copied}</span>
+      </div>
+    </section>}
+    <form onSubmit={e => { e.preventDefault(); create(); }}>
+      <label>Endpoint URL<input type="url" required maxLength={2000} value={url} onChange={e => setUrl(e.target.value)} placeholder="https://example.com/hooks/si" /></label>
+      <fieldset className="choices"><legend>Events</legend>
+        {EVENTS.map(([id, label]) => <label key={id} className="check"><input type="checkbox" checked={events.includes(id)} onChange={e => toggleEvent(id, e.target.checked)} /> {label} {id !== "*" && <code>{id}</code>}</label>)}
+      </fieldset>
+      <button className="primary" disabled={action.busy || !url.trim() || !events.length}>Add webhook</button>
+    </form>
+    {hooks.rows.length > 0 && <div className="table-wrap run-section"><table>
+      <thead><tr><th>Endpoint</th><th className="fit">State</th><th>Last delivery</th><th className="fit"><span className="sr-only">Actions</span></th></tr></thead>
+      <tbody>{hooks.rows.map(hook => { const url = String(hook.url); const failed = Boolean(hook.last_error) || (typeof hook.last_status === "number" && (hook.last_status < 200 || hook.last_status >= 300)); return <tr key={String(hook.id)}>
+        <td className="words">{url}<small>{Array.isArray(hook.events) ? hook.events.map(String).join(", ") : ""}</small></td>
+        <td className="fit"><span className={`badge ${hook.enabled ? "status-completed" : ""}`}>{hook.enabled ? "Active" : "Paused"}</span></td>
+        <td>{hook.last_delivery_at ? <><span className={`badge ${failed ? "status-failed" : "status-completed"}`}>{hook.last_status ? `HTTP ${String(hook.last_status)}` : "Failed"}</span> <When value={hook.last_delivery_at} empty="" />{typeof hook.last_error === "string" && hook.last_error && <small className="run-error">{clip(hook.last_error, 160)}</small>}</> : <span className="muted">Never</span>}</td>
+        <td className="fit"><div className="actions row-actions">
+          <button type="button" aria-label={`Send test to ${url}`} disabled={action.busy} onClick={() => test(hook)}>Test</button>
+          <button type="button" aria-label={`${hook.enabled ? "Pause" : "Resume"} ${url}`} disabled={action.busy} onClick={() => toggle(hook)}>{hook.enabled ? "Pause" : "Resume"}</button>
+          <ConfirmButton label="Delete" confirm="Delete webhook" name={`Delete webhook ${url}`} disabled={action.busy} onConfirm={() => remove(hook)} />
+        </div></td>
+      </tr>; })}</tbody>
+    </table></div>}
+  </section>;
+}
+
+const METRICS = [
+  ["error_rate", "Error rate", "Share of finished runs that failed, from 0 to 1.", true],
+  ["negative_feedback_rate", "Negative feedback rate", "Share of feedback scored below 0.5, from 0 to 1.", true],
+  ["cost", "Cost", "Model spend in US dollars across the project during the window.", false],
+  ["avg_latency_ms", "Average latency", "Average model-call latency in milliseconds across the project.", false],
+] as const;
+const metricOf = (id: unknown) => METRICS.find(([metric]) => metric === id);
+function measure(metric: unknown, value: unknown) {
+  if (typeof value !== "number") return "—";
+  if (metric === "cost") return money(value);
+  if (metric === "avg_latency_ms") return `${Math.round(value).toLocaleString()} ms`;
+  return `${(value * 100).toFixed(1)}%`;
+}
+
+function Alerts({ api }: { api: Api }) {
+  const alerts = useResource(api, "/v1/alerts");
+  const agents = useResource(api, "/v1/agents");
+  const [name, setName] = useState("");
+  const [metric, setMetric] = useState("error_rate");
+  const [agentId, setAgentId] = useState("");
+  const [threshold, setThreshold] = useState("0.2");
+  const [window, setWindow] = useState("60");
+  const [cooldown, setCooldown] = useState("60");
+  const action = useAction();
+  const scoped = metricOf(metric)?.[3] ?? false;
+  const ratio = metric === "error_rate" || metric === "negative_feedback_rate";
+  const agentNames = new Map(agents.rows.map(row => [String(row.id), String(row.name)]));
+
+  function create() {
+    void action.perform(async () => {
+      const body = { name: name.trim(), metric, ...(scoped && agentId ? { agent_id: agentId } : {}), threshold: Number(threshold), window_minutes: Number(window), cooldown_minutes: Number(cooldown), enabled: true };
+      const created = await api.request("/v1/alerts", { method: "POST", body: JSON.stringify(body) }) as Row;
+      setName("");
+      await alerts.refresh();
+      return `Created alert ${String(created.name)}.`;
+    });
+  }
+  function check(rule: Row) {
+    void action.perform(async () => {
+      const result = await api.request(`/v1/alerts/${segment(rule.id)}/check`, { method: "POST" }) as Row;
+      await alerts.refresh();
+      const value = measure(rule.metric, result.value);
+      return result.fired ? `${String(rule.name)} fired: ${value} is over ${measure(rule.metric, rule.threshold)}.`
+        : `${String(rule.name)} is quiet at ${value}${result.value === null ? " (no data in the window)" : ""}.`;
+    });
+  }
+  function toggle(rule: Row) {
+    void action.perform(async () => {
+      await api.request(`/v1/alerts/${segment(rule.id)}`, { method: "PATCH", body: JSON.stringify({ enabled: !rule.enabled }) });
+      await alerts.refresh();
+      return `${rule.enabled ? "Paused" : "Resumed"} ${String(rule.name)}.`;
+    });
+  }
+  function remove(rule: Row) {
+    void action.perform(async () => {
+      await api.request(`/v1/alerts/${segment(rule.id)}`, { method: "DELETE" });
+      await alerts.refresh();
+      return `Deleted alert ${String(rule.name)}.`;
+    });
+  }
+  return <section className="panel padded" aria-label="Alerts">
+    <div className="section-heading"><h2>Alerts</h2><button disabled={alerts.loading} onClick={() => void alerts.refresh()}>Refresh ↻</button></div>
+    <p className="muted">SI checks each rule over a rolling window and sends <code>alert.triggered</code> to webhooks when it crosses the threshold.</p>
+    <ResourceStatus {...alerts} /><ErrorBox error={action.error} /><Notice notice={action.notice} />
+    <form onSubmit={e => { e.preventDefault(); create(); }}>
+      <div className="two-columns">
+        <label>Alert name<input required maxLength={200} value={name} onChange={e => setName(e.target.value)} placeholder="Support agent failing" /></label>
+        <label>Metric<select value={metric} onChange={e => setMetric(e.target.value)}>{METRICS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
+      </div>
+      <p className="muted hint">{metricOf(metric)?.[2]}</p>
+      <div className="two-columns">
+        <label>Agent<select value={scoped ? agentId : ""} disabled={!scoped} onChange={e => setAgentId(e.target.value)}>
+          <option value="">Whole project</option>
+          {scoped && agents.rows.map(row => <option key={String(row.id)} value={String(row.id)}>{String(row.name)}</option>)}
+        </select></label>
+        <label>Threshold <small>{ratio ? "0–1" : metric === "cost" ? "USD" : "ms"}</small><input type="number" required min={0} max={ratio ? 1 : undefined} step="any" value={threshold} onChange={e => setThreshold(e.target.value)} /></label>
+      </div>
+      <div className="two-columns">
+        <label>Window <small>minutes</small><input type="number" required min={5} max={10080} value={window} onChange={e => setWindow(e.target.value)} /></label>
+        <label>Cooldown <small>minutes between notifications</small><input type="number" required min={0} max={10080} value={cooldown} onChange={e => setCooldown(e.target.value)} /></label>
+      </div>
+      <button className="primary" disabled={action.busy || !name.trim()}>Create alert</button>
+    </form>
+    {alerts.rows.length > 0 && <div className="table-wrap run-section"><table>
+      <thead><tr><th>Alert</th><th className="fit">Last value</th><th className="fit">State</th><th className="fit"><span className="sr-only">Actions</span></th></tr></thead>
+      <tbody>{alerts.rows.map(rule => { const label = String(rule.name); return <tr key={String(rule.id)}>
+        <td className="words">{label}<small>{metricOf(rule.metric)?.[1] ?? String(rule.metric)} over {measure(rule.metric, rule.threshold)} · {rule.agent_id ? agentNames.get(String(rule.agent_id)) ?? String(rule.agent_id) : "whole project"} · {String(rule.window_minutes)} min window</small></td>
+        <td className="fit">{measure(rule.metric, rule.last_value)}<small>{rule.last_triggered_at ? <>fired <When value={rule.last_triggered_at} empty="" /></> : rule.last_checked_at ? "not fired" : "not checked"}</small></td>
+        <td className="fit"><span className={`badge ${rule.enabled ? "status-completed" : ""}`}>{rule.enabled ? "Active" : "Paused"}</span></td>
+        <td className="fit"><div className="actions row-actions">
+          <button type="button" aria-label={`Check ${label} now`} disabled={action.busy} onClick={() => check(rule)}>Check now</button>
+          <button type="button" aria-label={`${rule.enabled ? "Pause" : "Resume"} ${label}`} disabled={action.busy} onClick={() => toggle(rule)}>{rule.enabled ? "Pause" : "Resume"}</button>
+          <ConfirmButton label="Delete" confirm="Delete alert" name={`Delete alert ${label}`} disabled={action.busy} onConfirm={() => remove(rule)} />
+        </div></td>
+      </tr>; })}</tbody>
+    </table></div>}
+  </section>;
 }

@@ -91,8 +91,25 @@ export function Traces({ api, runId = "" }: { api: Api; runId?: string }) {
       }
     });
   }
+  function exportOtlp() {
+    void action.perform(async () => {
+      const query = new URLSearchParams({ ...(filter.run ? { run_id: filter.run } : {}), limit: "1000" });
+      const data = await api.request(`/v1/otel/traces?${query}`);
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `si-traces${filter.run ? `-${filter.run.replace(/[^A-Za-z0-9_-]/g, "_")}` : ""}.json`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    });
+  }
   return <div className="stack">{!runId && <Analytics api={api} />}<div className="panel padded">
-    <div className="section-heading"><h2>Execution traces</h2><button disabled={first.loading} onClick={() => { reset(); void first.refresh(); }}>Refresh ↻</button></div>
+    <div className="section-heading"><h2>Execution traces</h2><div className="actions">
+      <button type="button" disabled={action.busy} title="Download the newest 1000 spans as OpenTelemetry OTLP/JSON" onClick={exportOtlp}>Export OTLP ⤓</button>
+      <button disabled={first.loading} onClick={() => { reset(); void first.refresh(); }}>Refresh ↻</button>
+    </div></div>
     <form className="filters" onSubmit={e => { e.preventDefault(); apply({ ...filter, run: draft.trim() }); }}>
       <label>Run ID<input value={draft} onChange={e => setDraft(e.target.value)} placeholder="All runs" /></label>
       <label>Kind<select value={filter.kind} onChange={e => apply({ ...filter, kind: e.target.value })}>{KINDS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
