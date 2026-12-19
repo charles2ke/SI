@@ -61,7 +61,8 @@ Alembic creates the schema and pgvector extension. Startup validates configurati
 (`SI_ENV=production` refuses demo or missing secrets), then migrates and bootstraps
 under a Postgres advisory lock, so replicas that start together take turns. Migration
 `0005` indexes runs, spans and audit entries by project and creation time for the
-newest-first listings and retention. Each upload or URL import is a
+newest-first listings and retention. Migration `0006` adds run feedback, prompt
+labels and saved evaluation datasets. Each upload or URL import is a
 document that owns its chunks, so removing a document removes its passages; chunks
 ingested before migration `0004` have no document and are deleted with their
 collection. Chunks store 64-dimensional vectors; Postgres combines cosine similarity
@@ -101,7 +102,7 @@ check and SSE polling run their database work in the thread pool; other async
 endpoints still query the database directly. The run queue reuses one Redis connection
 pool. `SI_TRACE_CONTENT=false` replaces span content
 (messages, responses, tool data, search queries) with `{"redacted": true}`.
-`si.retention` deletes expired spans, finished runs, short-term memories and audit
+`si.retention` deletes expired spans, finished runs (and their feedback), short-term memories and audit
 entries per project in batches of 5,000, hourly from the worker when a retention
 window is set.
 
@@ -161,9 +162,13 @@ prefixes. Agent definitions that name unknown tools are rejected with 422.
 `limit` (default and maximum 500); pass the last span's id as `before` for older ones.
 Every authenticated API call records a `request` span with its request ID.
 
-Prompts are append-only versions with plain variable substitution. Evals store
+Prompts are append-only versions with plain variable substitution. Labels such as
+`production` point at one version each and can be moved; rendering accepts a version
+number, a label or `latest`. Evals store
 per-case actual output and scores, plus the configuration they ran with (target,
-scorer, threshold, model and case count) and their creation time; list them with
+scorer, threshold, model, case count, and any saved dataset or prompt label) and
+their creation time; saved datasets are copied into the eval when it runs, so later
+dataset edits do not change past results; list them with
 `GET /v1/evals`. Each case passes when its score reaches the threshold; CI gating
 on the overall score lives in the CLI, which sends its `--threshold` so both agree.
 LLM-judge scores are model-dependent, so deterministic scorers are preferred for
