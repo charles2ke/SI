@@ -139,6 +139,40 @@ class PromptVersion(Base, Scoped):
     template: Mapped[str] = mapped_column(Text)
 
 
+class PromptLabel(Base, Scoped):
+    """A movable pointer such as ``production`` to one version of a named prompt."""
+
+    __tablename__ = "prompt_labels"
+    __table_args__ = (UniqueConstraint("project_id", "name", "label"),)
+    name: Mapped[str] = mapped_column(String(200))
+    label: Mapped[str] = mapped_column(String(50))
+    version: Mapped[int] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Feedback(Base, Scoped):
+    """A human or programmatic score for a run, from 0 (bad) to 1 (good)."""
+
+    __tablename__ = "feedback"
+    __table_args__ = (Index("ix_feedback_project_created", "project_id", "created_at"),)
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id"), index=True)
+    key_id: Mapped[str] = mapped_column(String(36))
+    score: Mapped[float] = mapped_column(Float)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Dataset(Base, Scoped):
+    """A reusable list of evaluation cases ({"input", "expected"})."""
+
+    __tablename__ = "datasets"
+    name: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+    items: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class Span(Base, Scoped):
     __tablename__ = "spans"
     __table_args__ = (Index("ix_spans_project_created", "project_id", "created_at"),)

@@ -164,6 +164,7 @@ async def evaluate(
     after_call: Any = None,
     model: str = "mock",
     redis: Any = None,
+    metadata: dict[str, Any] | None = None,
 ) -> Any:
     from si.agents import AgentExecutor
     from si.db import Agent, EvalRun, PromptVersion, Run
@@ -209,6 +210,8 @@ async def evaluate(
             "prompt_name": prompt_name,
             "prompt_version": prompt.version if prompt else None,
             "cases": len(dataset),
+            # Optional provenance, such as the saved dataset or prompt label used.
+            **(metadata or {}),
         },
     )
     session.add(evaluation)

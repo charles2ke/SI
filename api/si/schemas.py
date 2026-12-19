@@ -91,9 +91,42 @@ class EvalItem(Input):
 
 class EvalCreate(Input):
     model: str = Field(default="mock", min_length=1, max_length=200)
-    dataset: list[EvalItem] = Field(min_length=1, max_length=1000)
+    # Exactly one of an inline dataset or a saved dataset_id.
+    dataset: list[EvalItem] | None = Field(default=None, min_length=1, max_length=1000)
+    dataset_id: str | None = Field(default=None, max_length=36)
     scorer: Literal["exact_match", "contains", "regex", "json_schema", "llm_judge"]
     agent_id: str | None = None
     prompt_name: str | None = None
     prompt_version: int | None = Field(default=None, ge=1)
+    prompt_label: str | None = Field(default=None, max_length=50)
     threshold: float = Field(default=1, ge=0, le=1)
+
+
+# Labels start with a letter so they never look like version numbers.
+LABEL_PATTERN = r"^[a-z][a-z0-9_-]{0,49}$"
+
+
+class PromptLabelSet(Input):
+    label: str = Field(pattern=LABEL_PATTERN)
+    version: int = Field(ge=1)
+
+
+class FeedbackCreate(Input):
+    score: float = Field(ge=0, le=1)
+    comment: str | None = Field(default=None, max_length=10000)
+
+
+class DatasetCreate(Input):
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=10000)
+    items: list[EvalItem] = Field(min_length=1, max_length=1000)
+
+
+class DatasetPatch(Input):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=10000)
+    items: list[EvalItem] | None = Field(default=None, min_length=1, max_length=1000)
+
+
+class DatasetAppend(Input):
+    items: list[EvalItem] = Field(min_length=1, max_length=1000)

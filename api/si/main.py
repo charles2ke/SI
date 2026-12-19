@@ -15,6 +15,7 @@ from typing import Annotated, Any
 from alembic.config import Config
 from arq.connections import ArqRedis
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, UploadFile
+from fastapi import Path as PathParam
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -35,10 +36,13 @@ from si.db import (
     Audit,
     Chunk,
     Collection,
+    Dataset,
     Document,
     EvalRun,
+    Feedback,
     Memory,
     Project,
+    PromptLabel,
     PromptVersion,
     Run,
     Span,
@@ -56,10 +60,15 @@ from si.schemas import (
     Approval,
     CollectionCreate,
     CollectionUpdate,
+    DatasetAppend,
+    DatasetCreate,
+    DatasetPatch,
     EvalCreate,
+    FeedbackCreate,
     KeyCreate,
     MemoryCreate,
     PromptCreate,
+    PromptLabelSet,
     Render,
     RunCreate,
     RunResume,
@@ -550,6 +559,8 @@ def delete_agent(agent_id: str, session: DB, key: Key):
     session.execute(delete(Span).where(
         Span.project_id == key.project_id,
         Span.run_id.in_(select(Run.id).where(Run.agent_id == item.id))))
+    session.execute(delete(Feedback).where(
+        Feedback.run_id.in_(select(Run.id).where(Run.agent_id == item.id))))
     session.execute(delete(Run).where(Run.agent_id == item.id))
     session.delete(item)
     audit(session, key, "agent.delete", item.id)
@@ -798,6 +809,106 @@ async def approve(run_id: str, body: Approval, session: DB, key: Key, redis: Red
     return serialize(run)
 
 
+@app.post("/v1/runs/{run_id}/feedback", status_code=201)
+def create_feedback(run_id: str, body: FeedbackCreate, session: DB, key: Key):
+    run = owned(session, Run, run_id, key.project_id)
+    item = Feedback(project_id=key.project_id, run_id=run.id, key_id=key.id,
+                    score=body.score, comment=body.comment)
+    session.add(item)
+    try:
+        session.flush()
+    except IntegrityError as exc:
+        # The run was deleted concurrently.
+        session.rollback()
+        raise HTTPException(404, "Resource not found") from exc
+    audit(session, key, "feedback.create", item.id)
+    session.commit()
+    return serialize(item)
+
+
+@app.get("/v1/runs/{run_id}/feedback")
+def run_feedback(run_id: str, session: DB, key: Key):
+    run = owned(session, Run, run_id, key.project_id)
+    return [serialize(item) for item in session.scalars(
+        select(Feedback).where(Feedback.run_id == run.id)
+        .order_by(Feedback.created_at.desc(), Feedback.id.desc()))]
+
+
+@app.get("/v1/feedback")
+def feedback(session: DB, key: Key, agent_id: str | None = None,
+             limit: Annotated[int, Query(ge=1, le=500)] = 100):
+    statement = (
+        select(Feedback, Run.agent_id, Run.input)
+        .join(Run, Run.id == Feedback.run_id)
+        .where(Feedback.project_id == key.project_id)
+    )
+    if agent_id:
+        statement = statement.where(Run.agent_id == agent_id)
+    rows = session.execute(statement.order_by(
+        Feedback.created_at.desc(), Feedback.id.desc()).limit(limit)).all()
+    return [{**serialize(item), "agent_id": agent, "run_input": run_input[:500]}
+            for item, agent, run_input in rows]
+
+
+@app.delete("/v1/feedback/{feedback_id}", status_code=204)
+def delete_feedback(feedback_id: str, session: DB, key: Key):
+    item = owned(session, Feedback, feedback_id, key.project_id)
+    session.delete(item)
+    audit(session, key, "feedback.delete", item.id)
+    session.commit()
+
+
+@app.get("/v1/analytics")
+def analytics(session: DB, key: Key, days: Annotated[int, Query(ge=1, le=365)] = 30):
+    """Model usage, run outcomes and feedback over the last ``days`` days."""
+    since = now() - timedelta(days=days)
+    in_window = (Span.project_id == key.project_id, Span.created_at >= since,
+                 Span.kind.in_(("gateway", "embedding")))
+    by_model = [
+        {"kind": kind, "model": name, "calls": calls, "tokens": int(tokens or 0),
+         "cost": float(cost or 0), "avg_latency_ms": round(float(latency or 0), 1)}
+        for kind, name, calls, tokens, cost, latency in session.execute(
+            select(Span.kind, Span.name, func.count(), func.sum(Span.tokens), func.sum(Span.cost),
+                   func.avg(Span.latency_ms))
+            .where(*in_window).group_by(Span.kind, Span.name)
+            .order_by(func.count().desc(), Span.name))
+    ]
+    # Group by UTC calendar day on both PostgreSQL and SQLite.
+    created = (func.timezone("UTC", Span.created_at)
+               if session.get_bind().dialect.name == "postgresql" else Span.created_at)
+    day = func.date(created)
+    by_day = [
+        {"date": str(value), "calls": calls, "tokens": int(tokens or 0), "cost": float(cost or 0)}
+        for value, calls, tokens, cost in session.execute(
+            select(day, func.count(), func.sum(Span.tokens), func.sum(Span.cost))
+            .where(*in_window).group_by(day).order_by(day))
+    ]
+    runs_by_status = {str(status): total for status, total in session.execute(
+        select(Run.status, func.count()).where(
+            Run.project_id == key.project_id, Run.created_at >= since).group_by(Run.status))}
+    count, average, positive = session.execute(
+        select(func.count(), func.avg(Feedback.score),
+               func.count().filter(Feedback.score >= 0.5))
+        .where(Feedback.project_id == key.project_id, Feedback.created_at >= since)).one()
+    calls = sum(item["calls"] for item in by_model)
+    return {
+        "days": days,
+        "since": jsonable_encoder(since),
+        "totals": {
+            "calls": calls,
+            "tokens": sum(item["tokens"] for item in by_model),
+            "cost": sum(item["cost"] for item in by_model),
+            "avg_latency_ms": round(sum(item["avg_latency_ms"] * item["calls"]
+                                        for item in by_model) / calls, 1) if calls else 0,
+        },
+        "by_model": by_model,
+        "by_day": by_day,
+        "runs": {"total": sum(runs_by_status.values()), "by_status": runs_by_status},
+        "feedback": {"count": count, "positive": positive,
+                     "average_score": round(float(average), 3) if average is not None else None},
+    }
+
+
 @app.get("/v1/traces")
 def traces(session: DB, key: Key, run_id: str | None = None,
            kind: Annotated[str | None, Query(max_length=50)] = None,
@@ -818,9 +929,39 @@ def traces(session: DB, key: Key, run_id: str | None = None,
         query.order_by(Span.created_at.desc(), Span.id.desc()).limit(limit))]
 
 
+def labelled(session: Session, project_id: str, items: list[Any],
+             name: str | None = None) -> list[dict[str, Any]]:
+    """Serialize prompt versions with the labels that point at each one."""
+    statement = select(PromptLabel).where(PromptLabel.project_id == project_id)
+    if name is not None:
+        statement = statement.where(PromptLabel.name == name)
+    labels: dict[tuple[str, int], list[str]] = {}
+    for label in session.scalars(statement.order_by(PromptLabel.label)):
+        labels.setdefault((label.name, label.version), []).append(label.label)
+    return [{**serialize(item), "labels": labels.get((item.name, item.version), [])}
+            for item in items]
+
+
+def resolve_prompt(session: Session, project_id: str, name: str, ref: str) -> PromptVersion:
+    """Find a prompt by version number, ``latest``, or a label such as ``production``."""
+    statement = select(PromptVersion).where(
+        PromptVersion.project_id == project_id, PromptVersion.name == name)
+    if ref.isdigit():
+        statement = statement.where(PromptVersion.version == int(ref))
+    elif ref != "latest":
+        statement = statement.where(PromptVersion.version == select(PromptLabel.version).where(
+            PromptLabel.project_id == project_id, PromptLabel.name == name,
+            PromptLabel.label == ref).scalar_subquery())
+    item = session.scalar(statement.order_by(PromptVersion.version.desc()).limit(1))
+    if item is None:
+        raise HTTPException(404, "Prompt version not found")
+    return item
+
+
 @app.get("/v1/prompts")
 def prompts(session: DB, key: Key):
-    return list_owned(session, PromptVersion, key.project_id)
+    return labelled(session, key.project_id, list(session.scalars(
+        select(PromptVersion).where(PromptVersion.project_id == key.project_id))))
 
 
 @app.post("/v1/prompts", status_code=201)
@@ -844,18 +985,62 @@ def create_prompt(body: PromptCreate, session: DB, key: Key):
 
 @app.get("/v1/prompts/{name}/versions")
 def prompt_versions(name: str, session: DB, key: Key):
-    return [serialize(item) for item in session.scalars(select(PromptVersion).where(
+    return labelled(session, key.project_id, list(session.scalars(select(PromptVersion).where(
         PromptVersion.project_id == key.project_id, PromptVersion.name == name
-    ).order_by(PromptVersion.version))]
+    ).order_by(PromptVersion.version))), name)
+
+
+@app.get("/v1/prompts/{name}/labels")
+def prompt_labels(name: str, session: DB, key: Key):
+    return [serialize(item) for item in session.scalars(select(PromptLabel).where(
+        PromptLabel.project_id == key.project_id, PromptLabel.name == name
+    ).order_by(PromptLabel.label))]
+
+
+@app.post("/v1/prompts/{name}/labels")
+def set_prompt_label(name: str, body: PromptLabelSet, session: DB, key: Key):
+    if body.label == "latest":
+        raise HTTPException(422, "\"latest\" always means the newest version")
+    # Lock the project to serialize label creation, as for version assignment.
+    session.execute(select(Project).where(Project.id == key.project_id).with_for_update())
+    resolve_prompt(session, key.project_id, name, str(body.version))
+    item = session.scalar(select(PromptLabel).where(
+        PromptLabel.project_id == key.project_id, PromptLabel.name == name,
+        PromptLabel.label == body.label))
+    if item is None:
+        item = PromptLabel(project_id=key.project_id, name=name, label=body.label,
+                           version=body.version)
+        session.add(item)
+    else:
+        item.version = body.version
+        item.updated_at = now()
+    session.flush()
+    audit(session, key, "prompt.label", item.id)
+    try:
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(409, "Concurrent prompt label conflict; retry") from exc
+    return serialize(item)
+
+
+@app.delete("/v1/prompts/{name}/labels/{label}", status_code=204)
+def delete_prompt_label(name: str, label: str, session: DB, key: Key):
+    item = session.scalar(select(PromptLabel).where(
+        PromptLabel.project_id == key.project_id, PromptLabel.name == name,
+        PromptLabel.label == label))
+    if item is None:
+        raise HTTPException(404, "Resource not found")
+    session.delete(item)
+    audit(session, key, "prompt.unlabel", item.id)
+    session.commit()
 
 
 @app.post("/v1/prompts/{name}/{version}/render")
-def render_prompt(name: str, version: int, body: Render, session: DB, key: Key):
-    item = session.scalar(select(PromptVersion).where(
-        PromptVersion.project_id == key.project_id, PromptVersion.name == name,
-        PromptVersion.version == version))
-    if item is None:
-        raise HTTPException(404, "Prompt version not found")
+def render_prompt(name: str, version: Annotated[str, PathParam(max_length=50)], body: Render,
+                  session: DB, key: Key):
+    """Render a version number, ``latest``, or a label such as ``production``."""
+    item = resolve_prompt(session, key.project_id, name, version)
     try:
         for _, field, _, _ in string.Formatter().parse(item.template):
             if field is not None and not field.isidentifier():
@@ -865,7 +1050,7 @@ def render_prompt(name: str, version: int, body: Render, session: DB, key: Key):
         raise HTTPException(422, "Invalid template or missing variable") from exc
     audit(session, key, "prompt.render", item.id)
     session.commit()
-    return {"name": name, "version": version, "rendered": rendered}
+    return {"name": name, "version": item.version, "rendered": rendered}
 
 
 @app.get("/v1/evals")
@@ -885,12 +1070,96 @@ async def create_eval(body: EvalCreate, session: DB, key: Key, redis: RedisDep):
     from si.evals import evaluate
     if bool(body.agent_id) == bool(body.prompt_name):
         raise HTTPException(422, "Specify exactly one agent_id or prompt_name")
+    if (body.dataset is None) == (body.dataset_id is None):
+        raise HTTPException(422, "Specify exactly one dataset or dataset_id")
+    if body.prompt_label and body.prompt_version is not None:
+        raise HTTPException(422, "Specify prompt_version or prompt_label, not both")
+    if body.prompt_label and not body.prompt_name:
+        raise HTTPException(422, "Prompt label requires prompt name")
     if body.agent_id:
         owned(session, Agent, body.agent_id, key.project_id)
+    options = body.model_dump(exclude={"dataset_id", "prompt_label"})
+    metadata: dict[str, Any] = {}
+    if body.dataset_id:
+        saved = owned(session, Dataset, body.dataset_id, key.project_id)
+        options["dataset"] = list(saved.items)
+        metadata.update(dataset_id=saved.id, dataset_name=saved.name)
+    if body.prompt_label and body.prompt_name:
+        options["prompt_version"] = resolve_prompt(
+            session, key.project_id, body.prompt_name, body.prompt_label).version
+        metadata["prompt_label"] = body.prompt_label
+    if metadata:
+        options["metadata"] = metadata
     try:
-        result = await evaluate(session, key.project_id, body.model_dump(), redis=redis)
+        result = await evaluate(session, key.project_id, options, redis=redis)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     audit(session, key, "eval.create")
     session.commit()
     return serialize(result) if isinstance(result, EvalRun) else result
+
+
+def dataset_summary(item: Dataset) -> dict[str, Any]:
+    return {**{name: value for name, value in serialize(item).items() if name != "items"},
+            "item_count": len(item.items or [])}
+
+
+@app.get("/v1/datasets")
+def datasets(session: DB, key: Key):
+    return [dataset_summary(item) for item in session.scalars(
+        select(Dataset).where(Dataset.project_id == key.project_id)
+        .order_by(Dataset.created_at.desc(), Dataset.id.desc()))]
+
+
+@app.post("/v1/datasets", status_code=201)
+def create_dataset(body: DatasetCreate, session: DB, key: Key):
+    item = Dataset(project_id=key.project_id, name=body.name, description=body.description,
+                   items=[case.model_dump() for case in body.items])
+    session.add(item)
+    session.flush()
+    audit(session, key, "dataset.create", item.id)
+    session.commit()
+    return serialize(item)
+
+
+@app.get("/v1/datasets/{dataset_id}")
+def get_dataset(dataset_id: str, session: DB, key: Key):
+    return serialize(owned(session, Dataset, dataset_id, key.project_id))
+
+
+@app.patch("/v1/datasets/{dataset_id}")
+def update_dataset(dataset_id: str, body: DatasetPatch, session: DB, key: Key):
+    item = owned(session, Dataset, dataset_id, key.project_id)
+    values = body.model_dump(exclude_unset=True)
+    if any(value is None for value in values.values()):
+        raise HTTPException(422, "Fields cannot be null")
+    for name, value in values.items():
+        setattr(item, name, value)
+    item.updated_at = now()
+    audit(session, key, "dataset.update", item.id)
+    session.commit()
+    return serialize(item)
+
+
+@app.post("/v1/datasets/{dataset_id}/items")
+def append_dataset_items(dataset_id: str, body: DatasetAppend, session: DB, key: Key):
+    """Add cases, for example a run's input with its reviewed output as expected."""
+    item = session.scalar(select(Dataset).where(
+        Dataset.id == dataset_id, Dataset.project_id == key.project_id).with_for_update())
+    if item is None:
+        raise HTTPException(404, "Resource not found")
+    if len(item.items or []) + len(body.items) > 1000:
+        raise HTTPException(422, "Datasets hold at most 1000 cases")
+    item.items = [*(item.items or []), *(case.model_dump() for case in body.items)]
+    item.updated_at = now()
+    audit(session, key, "dataset.append", item.id)
+    session.commit()
+    return dataset_summary(item)
+
+
+@app.delete("/v1/datasets/{dataset_id}", status_code=204)
+def delete_dataset(dataset_id: str, session: DB, key: Key):
+    item = owned(session, Dataset, dataset_id, key.project_id)
+    session.delete(item)
+    audit(session, key, "dataset.delete", item.id)
+    session.commit()

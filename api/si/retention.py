@@ -14,7 +14,7 @@ from sqlalchemy import ColumnElement, CursorResult, Delete, delete, select
 from sqlalchemy.orm import Session
 
 from si.config import Settings, settings
-from si.db import Audit, Memory, Project, Run, SessionLocal, Span, now
+from si.db import Audit, Feedback, Memory, Project, Run, SessionLocal, Span, now
 
 BATCH = 5000
 logger = logging.getLogger("si")
@@ -40,6 +40,8 @@ def _purge_runs(session: Session, *conditions: ColumnElement[bool]) -> tuple[int
         select(Run.id).where(*conditions).limit(BATCH).with_for_update()
     ).all():
         spans += _delete(session, delete(Span).where(Span.run_id.in_(ids)))
+        # Feedback describes the run, so it is removed with it.
+        _delete(session, delete(Feedback).where(Feedback.run_id.in_(ids)))
         runs += _delete(session, delete(Run).where(Run.id.in_(ids)))
         session.commit()
     return runs, spans
