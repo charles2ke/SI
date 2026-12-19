@@ -9,6 +9,7 @@ const blank: Draft = { name: "", system_prompt: "", model: "", tools: [], extra_
 // Statuses another actor (worker, approver, canceller) may still change.
 const LIVE = ["queued", "running", "cancelling", "waiting_approval"];
 const CANCELLABLE = ["queued", "running", "waiting_approval", "interrupted"];
+const RATEABLE = ["completed", "failed"];
 const strings = (value: unknown) => Array.isArray(value) ? value.map(String) : [];
 const csv = (value: string) => value.split(",").map(item => item.trim()).filter(Boolean);
 const toggle = (values: string[], value: string, on: boolean) => on ? [...new Set([...values, value])] : values.filter(item => item !== value);
@@ -206,7 +207,7 @@ export function Agents({ api, onTraces }: { api: Api; onTraces: (runId: string) 
           <label>Session ID <small>Optional. Runs with the same session ID share conversation memory.</small><input maxLength={200} value={session} onChange={e => setSession(e.target.value)} /></label>
           <button disabled={runAction.busy || !input.trim()}>Start run →</button>
         </form>
-        {run && <RunDetail run={run} busy={runAction.busy} onAct={act} onTraces={onTraces} />}
+        {run && <RunDetail api={api} run={run} busy={runAction.busy} onAct={act} onTraces={onTraces} />}
         <section className="run-section" aria-label="Recent runs">
           <div className="section-heading"><h3>Recent runs</h3><button type="button" disabled={history.loading} onClick={() => void history.refresh()}>Refresh ↻</button></div>
           <ResourceStatus {...history} />
@@ -218,7 +219,7 @@ export function Agents({ api, onTraces }: { api: Api; onTraces: (runId: string) 
   </div>;
 }
 
-function RunDetail({ run, busy, onAct, onTraces }: { run: Row; busy: boolean; onAct: (path: string, body?: unknown) => void; onTraces: (runId: string) => void }) {
+function RunDetail({ api, run, busy, onAct, onTraces }: { api: Api; run: Row; busy: boolean; onAct: (path: string, body?: unknown) => void; onTraces: (runId: string) => void }) {
   const status = String(run.status ?? "");
   const pending = run.pending_tool && typeof run.pending_tool === "object" ? run.pending_tool as Row : null;
   const events = rows(run.events);
@@ -242,7 +243,69 @@ function RunDetail({ run, busy, onAct, onTraces }: { run: Row; busy: boolean; on
       {status === "interrupted" && <button disabled={busy} onClick={() => onAct("resume", { background: true })}>Resume run</button>}
       <button type="button" onClick={() => onTraces(String(run.id))}>View traces ↗</button>
     </div>
+    {RATEABLE.includes(status) && <RunFeedback key={String(run.id)} api={api} run={run} />}
     {events.length > 0 && <><h4>Timeline</h4><ol className="timeline">{events.map((event, i) => <li key={i}><StatusBadge status={event.type} /><time dateTime={String(event.at ?? "")}>{time(event.at)}</time><p>{describe(event)}</p></li>)}</ol></>}
     <details className="raw"><summary>Raw run JSON</summary><Json value={run} /></details>
+  </section>;
+}
+
+/** Rate a finished run, and keep good answers as evaluation cases. */
+function RunFeedback({ api, run }: { api: Api; run: Row }) {
+  const path = `/v1/runs/${segment(run.id)}/feedback`;
+  const feedback = useResource(api, path);
+  const datasets = useResource(api, "/v1/datasets");
+  const [comment, setComment] = useState("");
+  const [datasetId, setDatasetId] = useState("");
+  const action = useAction();
+  const datasetChoice = datasetId || String(datasets.rows[0]?.id ?? "");
+  const output = typeof run.output === "string" ? run.output : "";
+
+  function rate(score: number) {
+    void action.perform(async () => {
+      const body = { score, ...(comment.trim() ? { comment: comment.trim() } : {}) };
+      await api.request(path, { method: "POST", body: JSON.stringify(body) });
+      setComment("");
+      await feedback.refresh();
+      return score >= 0.5 ? "Marked as a good response." : "Marked as a bad response.";
+    });
+  }
+  function remove(id: unknown) {
+    void action.perform(async () => {
+      await api.request(`/v1/feedback/${segment(id)}`, { method: "DELETE" });
+      await feedback.refresh();
+      return "Feedback removed.";
+    });
+  }
+  function keep() {
+    void action.perform(async () => {
+      const item = { input: String(run.input ?? ""), expected: output };
+      const saved = await api.request(`/v1/datasets/${segment(datasetChoice)}/items`, { method: "POST", body: JSON.stringify({ items: [item] }) }) as Row;
+      await datasets.refresh();
+      return `Added to ${String(saved.name)} (${plural(Number(saved.item_count) || 0, "case")}).`;
+    });
+  }
+  return <section className="feedback" aria-label="Run feedback">
+    <h4>Feedback</h4>
+    <ErrorBox error={action.error} /><Notice notice={action.notice} />
+    <label>Comment <small>Optional. Saved with your rating.</small><input maxLength={10000} value={comment} onChange={e => setComment(e.target.value)} placeholder="What was good or wrong?" /></label>
+    <div className="actions">
+      <button type="button" disabled={action.busy} onClick={() => rate(1)}>👍 Good response</button>
+      <button type="button" disabled={action.busy} onClick={() => rate(0)}>👎 Bad response</button>
+    </div>
+    <ResourceStatus {...feedback} />
+    {feedback.rows.length > 0 && <ul className="results">{feedback.rows.map((item, i) => <li key={String(item.id)}>
+      <span className={`badge ${Number(item.score) >= 0.5 ? "status-completed" : "status-failed"}`}>{Number(item.score) >= 0.5 ? "Good" : "Bad"}</span>
+      {typeof item.comment === "string" && item.comment && <span> {item.comment}</span>}
+      <small className="muted"> {time(item.created_at)}</small>
+      <ConfirmButton label="Remove" confirm="Remove feedback" name={`Remove feedback ${i + 1}`} disabled={action.busy} onConfirm={() => remove(item.id)} />
+    </li>)}</ul>}
+    {output && <div className="actions">
+      <label className="inline">Dataset<select value={datasetChoice} disabled={datasets.loading || !datasets.rows.length} onChange={e => setDatasetId(e.target.value)}>
+        {!datasets.rows.length && <option value="">{datasets.loading ? "Loading datasets…" : "No saved datasets"}</option>}
+        {datasets.rows.map(item => <option key={String(item.id)} value={String(item.id)}>{String(item.name)}</option>)}
+      </select></label>
+      <button type="button" disabled={action.busy || !datasetChoice} onClick={keep}>Add to dataset</button>
+      {!datasets.loading && !datasets.rows.length && <small className="muted">Save a dataset in Evals to collect cases from runs.</small>}
+    </div>}
   </section>;
 }

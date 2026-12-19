@@ -1105,3 +1105,180 @@ test("SSE parser preserves partial UTF-8, line boundaries, final events and DONE
   await streamChat(api, {}, new AbortController().signal, chunk => { output += chunk; });
   expect(output).toBe("🌍 okfinal");
 });
+
+test("rate finished runs and collect them into a saved dataset", async ({ page }, testInfo) => {
+  const agent = { id: "agent-1", name: "Support bot", system_prompt: "Help", model: "local-model", tools: [], collection_ids: [], max_steps: 8 };
+  const run = { id: "run-1", agent_id: "agent-1", input: "How do I reset my password?", output: "Open Settings, then choose Reset password.", status: "completed", events: [], created_at: "2025-01-02T10:00:00" };
+  let feedback: Record<string, unknown>[] = [];
+  const posted: Body[] = [];
+  const appended: Body[] = [];
+  const datasets = [{ id: "ds-1", name: "Support answers", description: "", item_count: 4 }];
+  await mock(page, (path, method, body) => {
+    if (path === "/v1/agents") return { data: [agent] };
+    if (path === "/v1/runs") return { data: [run] };
+    if (path === "/v1/runs/run-1") return run;
+    if (path === "/v1/runs/run-1/feedback" && method === "POST") {
+      posted.push(body);
+      const item = { id: `fb-${posted.length}`, run_id: "run-1", score: body?.score, comment: body?.comment ?? null, created_at: "2025-01-02T10:05:00" };
+      feedback = [item, ...feedback];
+      return new Reply(201, item);
+    }
+    if (path === "/v1/runs/run-1/feedback") return feedback;
+    if (path === "/v1/feedback/fb-1" && method === "DELETE") { feedback = feedback.filter(item => item.id !== "fb-1"); return new Reply(204); }
+    if (path === "/v1/datasets") return datasets;
+    if (path === "/v1/datasets/ds-1/items" && method === "POST") {
+      appended.push(body);
+      datasets[0].item_count += 1;
+      return { ...datasets[0] };
+    }
+  });
+  await connect(page); await go(page, "Agents");
+  await page.getByRole("button", { name: /^Support bot/ }).click();
+  await page.getByRole("region", { name: "Recent runs" }).getByRole("button", { name: /reset my password/ }).click();
+  const rating = page.getByRole("region", { name: "Run feedback" });
+  await rating.getByLabel(/^Comment/).fill("Clear and correct");
+  await rating.getByRole("button", { name: "👍 Good response" }).click();
+  await expect(rating.getByRole("status")).toHaveText("Marked as a good response.");
+  await expect(rating.getByRole("listitem")).toContainText("Good Clear and correct");
+  await expect(rating.getByLabel(/^Comment/)).toHaveValue("");
+  await rating.getByRole("button", { name: "👎 Bad response" }).click();
+  await expect(rating.getByRole("listitem")).toHaveCount(2);
+  expect(posted).toEqual([{ score: 1, comment: "Clear and correct" }, { score: 0 }]);
+  await expect(rating.getByRole("combobox", { name: "Dataset" })).toHaveValue("ds-1");
+  await rating.getByRole("button", { name: "Add to dataset" }).click();
+  await expect(rating.getByRole("status")).toHaveText("Added to Support answers (5 cases).");
+  expect(appended).toEqual([{ items: [{ input: run.input, expected: run.output }] }]);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("run-feedback-desktop.png"), fullPage: true });
+  await rating.getByRole("button", { name: "Remove feedback 2" }).click();
+  await rating.getByRole("button", { name: "Remove feedback", exact: true }).click();
+  await expect(rating.getByRole("listitem")).toHaveCount(1);
+  await expect(rating.getByRole("listitem")).toContainText("Bad");
+  await fitsMobile(page);
+});
+
+test("pin prompt versions with labels, move them, and remove them", async ({ page }, testInfo) => {
+  const labels: Record<string, number> = { staging: 2 };
+  const requests: unknown[] = [];
+  const prompts = () => [1, 2].map(version => ({ id: `p${version}`, name: "greeting", version, template: version === 1 ? "Hi {name}" : "Hello {name}", labels: Object.keys(labels).filter(label => labels[label] === version).sort() }));
+  await mock(page, (path, method, body) => {
+    if (path === "/v1/prompts") return { data: prompts() };
+    if (path === "/v1/prompts/greeting/labels" && method === "POST") {
+      requests.push(body);
+      labels[String(body?.label)] = Number(body?.version);
+      return { name: "greeting", label: body?.label, version: body?.version };
+    }
+    const removed = /^\/v1\/prompts\/greeting\/labels\/([^/]+)$/.exec(path);
+    if (removed && method === "DELETE") { requests.push(`delete ${removed[1]}`); delete labels[removed[1]]; return new Reply(204); }
+  });
+  await connect(page); await go(page, "Prompts");
+  await expect(page.getByRole("button", { name: /^greeting/ })).toContainText("v2 latest · 2 versions · staging");
+  await expect(page.getByLabel("Labels on this version")).toHaveText("staging");
+  await expect(page.getByRole("combobox", { name: "Version" }).locator("option")).toHaveText(["v2 (latest) · staging", "v1"]);
+  await page.getByRole("combobox", { name: "Version" }).selectOption("1");
+  const name = page.getByLabel("Label name");
+  await name.fill("Production");
+  await page.getByRole("button", { name: "Point label at v1" }).click();
+  expect(await name.evaluate(input => (input as HTMLInputElement).validity.patternMismatch)).toBe(true);
+  await name.fill("production");
+  await page.getByRole("button", { name: "Point label at v1" }).click();
+  await expect(page.getByRole("status")).toHaveText("Label production now points to v1.");
+  await expect(page.getByLabel("Labels on this version")).toHaveText("production");
+  await expect(page.getByRole("listitem").filter({ hasText: "production" })).toContainText("→ v1");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("prompt-labels-desktop.png"), fullPage: true });
+  await page.getByRole("combobox", { name: "Version" }).selectOption("2");
+  await name.fill("production");
+  await page.getByRole("button", { name: "Point label at v2" }).click();
+  await expect(page.getByLabel("Labels on this version")).toHaveText("productionstaging");
+  await page.getByRole("button", { name: "Remove label staging" }).click();
+  await page.getByRole("button", { name: "Remove staging" }).click();
+  await expect(page.getByRole("status")).toHaveText("Removed label staging.");
+  await expect(page.getByLabel("Labels on this version")).toHaveText("production");
+  expect(requests).toEqual([{ label: "production", version: 1 }, { label: "production", version: 2 }, "delete staging"]);
+  await fitsMobile(page);
+});
+
+test("save evaluation datasets and run them against a prompt label", async ({ page }, testInfo) => {
+  let datasets: Record<string, unknown>[] = [{ id: "ds-1", name: "Regression suite", description: "Known good answers", item_count: 12 }];
+  const created: Body[] = [];
+  const evalBodies: Body[] = [];
+  await mock(page, (path, method, body) => {
+    if (path === "/v1/prompts") return { data: [{ id: "p1", name: "greeting", version: 1, template: "Hi {input}", labels: ["production"] }, { id: "p2", name: "greeting", version: 2, template: "Hello {input}", labels: [] }] };
+    if (path === "/v1/datasets" && method === "POST") {
+      created.push(body);
+      const item = { id: "ds-2", name: body?.name, description: "", items: body?.items, item_count: (body?.items as unknown[]).length };
+      datasets = [item, ...datasets];
+      return new Reply(201, item);
+    }
+    if (path === "/v1/datasets") return datasets;
+    if (path === "/v1/datasets/ds-1" && method === "DELETE") { datasets = datasets.filter(item => item.id !== "ds-1"); return new Reply(204); }
+    if (path === "/v1/evals" && method === "POST") {
+      evalBodies.push(body);
+      return { id: "eval-1", status: "completed", score: 1, results: [{ index: 0, input: "Ada", expected: "Hi Ada", output: "Hi Ada", score: 1, passed: true }], config: { scorer: body?.scorer, prompt_name: "greeting", prompt_version: 1, prompt_label: "production", dataset_id: "ds-1", dataset_name: "Regression suite", cases: 12 }, created_at: "2025-01-02T10:00:00" };
+    }
+  });
+  await connect(page); await go(page, "Evals");
+  await page.getByRole("combobox", { name: "Target type" }).selectOption("prompt");
+  await expect(page.getByRole("combobox", { name: "Version", exact: true }).locator("option")).toHaveText(["Latest", "Label: production", "v2", "v1"]);
+  await page.getByRole("combobox", { name: "Version", exact: true }).selectOption("label:production");
+  await page.getByLabel("Dataset (JSON)").fill('[{"input":"Ada","expected":"Hi Ada"}]');
+  await page.getByLabel("Dataset name").fill("Smoke");
+  await page.getByRole("button", { name: "Save as dataset" }).click();
+  await expect(page.getByRole("status")).toHaveText("Saved dataset Smoke.");
+  expect(created).toEqual([{ name: "Smoke", items: [{ input: "Ada", expected: "Hi Ada" }] }]);
+  const source = page.getByRole("combobox", { name: "Dataset source" });
+  await expect(source).toHaveValue("ds-2");
+  await expect(page.getByLabel("Dataset (JSON)")).toHaveCount(0);
+  await source.selectOption("ds-1");
+  await expect(page.getByText("Known good answers · 12 cases.")).toBeVisible();
+  await page.getByRole("button", { name: "Run evaluation" }).click();
+  const latest = page.getByRole("region", { name: "Latest result" });
+  await expect(latest).toContainText("Exact match · Prompt greeting v1 (production) · Dataset Regression suite · 12 cases");
+  expect(evalBodies).toEqual([{ dataset_id: "ds-1", scorer: "exact_match", threshold: 1, prompt_name: "greeting", prompt_label: "production", model: "local-model" }]);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("eval-datasets-desktop.png"), fullPage: true });
+  await page.getByRole("button", { name: "Delete dataset", exact: true }).click();
+  await page.getByRole("button", { name: "Delete saved dataset" }).click();
+  await expect(page.getByRole("status")).toHaveText("Dataset deleted.");
+  await expect(source).toHaveValue("");
+  await expect(source.locator("option")).toHaveText(["Paste JSON cases", "Saved: Smoke (1 case)"]);
+  await fitsMobile(page);
+});
+
+test("traces summarise usage by model, day, runs and feedback", async ({ page }, testInfo) => {
+  const windows: string[] = [];
+  await mock(page, (path, _method, _body, query) => {
+    if (path === "/v1/analytics") {
+      windows.push(String(query.get("days")));
+      return {
+        days: Number(query.get("days")), since: "2025-01-01T00:00:00+00:00",
+        totals: { calls: 1240, tokens: 385000, cost: 1.2345, avg_latency_ms: 412.4 },
+        by_model: [
+          { kind: "gateway", model: "openai:gpt-6-luna", calls: 1000, tokens: 350000, cost: 1.2, avg_latency_ms: 450 },
+          { kind: "embedding", model: "local-embed", calls: 240, tokens: 35000, cost: 0.0345, avg_latency_ms: 254 },
+        ],
+        by_day: [{ date: "2025-01-01", calls: 400, tokens: 1, cost: 0 }, { date: "2025-01-02", calls: 840, tokens: 1, cost: 0 }],
+        runs: { total: 52, by_status: { completed: 48, failed: 4 } },
+        feedback: { count: 20, positive: 17, average_score: 0.85 },
+      };
+    }
+  });
+  await connect(page); await go(page, "Traces");
+  const analytics = page.getByRole("region", { name: "Usage analytics" });
+  await expect(analytics.getByText("1,240", { exact: true })).toBeVisible();
+  await expect(analytics).toContainText("$1.2345");
+  await expect(analytics).toContainText("412 ms");
+  await expect(analytics).toContainText("85% of 20 ratings");
+  await expect(analytics).toContainText("Runs: 48 completed · 4 failed");
+  await expect(analytics.getByRole("img", { name: /Model calls per day: 2025-01-01 400, 2025-01-02 840/ })).toBeVisible();
+  await expect(analytics.getByRole("row")).toHaveCount(3);
+  await expect(analytics.getByRole("row").nth(1)).toContainText("openai:gpt-6-luna");
+  await analytics.getByRole("combobox", { name: "Window" }).selectOption("7");
+  await expect.poll(() => windows.at(-1)).toBe("7");
+  expect(windows[0]).toBe("30");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("analytics-desktop.png"), fullPage: true });
+  await fitsMobile(page);
+  await page.screenshot({ path: testInfo.outputPath("analytics-mobile.png"), fullPage: true });
+});

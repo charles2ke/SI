@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import type { Api, Row } from "@/lib/api";
-import { ErrorBox, Json, ResourceStatus, StatusBadge, clip, placeholders, plural, rows, score, time, useAction, useResource } from "@/components/common";
+import { ConfirmButton, ErrorBox, Json, Notice, ResourceStatus, StatusBadge, clip, placeholders, plural, rows, score, segment, time, useAction, useResource } from "@/components/common";
 
 const SCORERS = [
   ["exact_match", "Exact match", "Passes when the output equals expected exactly."],
@@ -12,14 +12,18 @@ const SCORERS = [
   ["llm_judge", "LLM judge", "The selected model scores the output against expected from 0 to 1."],
 ] as const;
 const EXAMPLE = '[\n  { "input": "", "expected": "" }\n]';
+const INLINE = "";
+const LABEL = "label:";
+const labelsOf = (row: Row | undefined) => Array.isArray(row?.labels) ? row.labels.map(String) : [];
 const isCase = (row: unknown) => Boolean(row) && typeof row === "object" && !Array.isArray(row) && typeof (row as Row).input === "string" && "expected" in (row as Row);
 
 function describe(item: Row, agentNames: Map<string, string>) {
   const config = (item.config && typeof item.config === "object" ? item.config : {}) as Row;
   const scorer = SCORERS.find(([id]) => id === config.scorer)?.[1];
   const target = config.agent_id ? `Agent ${agentNames.get(String(config.agent_id)) ?? String(config.agent_id)}`
-    : config.prompt_name ? `Prompt ${String(config.prompt_name)}${config.prompt_version ? ` v${String(config.prompt_version)}` : ""}` : "";
-  return [scorer, target, typeof config.cases === "number" ? plural(config.cases, "case") : ""].filter(Boolean).join(" · ") || `Evaluation ${String(item.id)}`;
+    : config.prompt_name ? `Prompt ${String(config.prompt_name)}${config.prompt_version ? ` v${String(config.prompt_version)}` : ""}${config.prompt_label ? ` (${String(config.prompt_label)})` : ""}` : "";
+  const source = config.dataset_name ? `Dataset ${String(config.dataset_name)}` : "";
+  return [scorer, target, source, typeof config.cases === "number" ? plural(config.cases, "case") : ""].filter(Boolean).join(" · ") || `Evaluation ${String(item.id)}`;
 }
 
 function Cases({ results }: { results: Row[] }) {
@@ -43,6 +47,9 @@ export function Evals({ api }: { api: Api }) {
   const agents = useResource(api, "/v1/agents");
   const prompts = useResource(api, "/v1/prompts");
   const models = useResource(api, "/v1/models");
+  const datasets = useResource(api, "/v1/datasets");
+  const [source, setSource] = useState(INLINE);
+  const [datasetName, setDatasetName] = useState("");
   const [target, setTarget] = useState("agent");
   const [agentId, setAgentId] = useState("");
   const [promptName, setPromptName] = useState("");
@@ -59,20 +66,44 @@ export function Evals({ api }: { api: Api }) {
   const promptNames = [...new Set(prompts.rows.map(row => String(row.name)))].sort();
   const promptChoice = promptName || promptNames[0] || "";
   const promptVersions = prompts.rows.filter(row => row.name === promptChoice).sort((a, b) => Number(b.version) - Number(a.version));
-  const promptRow = version ? promptVersions.find(row => String(row.version) === version) : promptVersions[0];
+  const promptLabels = [...new Set(promptVersions.flatMap(labelsOf))].sort();
+  const promptRow = version.startsWith(LABEL) ? promptVersions.find(row => labelsOf(row).includes(version.slice(LABEL.length)))
+    : version ? promptVersions.find(row => String(row.version) === version) : promptVersions[0];
+  const saved = datasets.rows.find(row => String(row.id) === source);
   const otherFields = promptRow ? placeholders(String(promptRow.template)).filter(field => field !== "input") : [];
   const modelIds = models.rows.map(row => String(row.id));
   const modelChoice = model || modelIds[0] || "";
   const needsModel = target === "prompt" || scorer === "llm_judge";
-  const ready = target === "agent" ? Boolean(agentChoice) : Boolean(promptChoice);
+  const ready = (target === "agent" ? Boolean(agentChoice) : Boolean(promptChoice)) && (source === INLINE || Boolean(saved));
+
+  function cases() {
+    const parsed: unknown = JSON.parse(dataset);
+    if (!Array.isArray(parsed) || !parsed.length || !parsed.every(isCase)) throw new Error("Dataset must be a non-empty JSON array of objects, each with a string input and an expected value.");
+    return parsed as Row[];
+  }
+  function saveDataset() {
+    void action.perform(async () => {
+      const created = await api.request("/v1/datasets", { method: "POST", body: JSON.stringify({ name: datasetName.trim(), items: cases() }) }) as Row;
+      await datasets.refresh();
+      setSource(String(created.id)); setDatasetName("");
+      return `Saved dataset ${String(created.name)}.`;
+    });
+  }
+  function deleteDataset(id: string) {
+    void action.perform(async () => {
+      await api.request(`/v1/datasets/${segment(id)}`, { method: "DELETE" });
+      setSource(INLINE);
+      await datasets.refresh();
+      return "Dataset deleted.";
+    });
+  }
 
   function submit() {
     void action.perform(async () => {
-      const parsed: unknown = JSON.parse(dataset);
-      if (!Array.isArray(parsed) || !parsed.length || !parsed.every(isCase)) throw new Error("Dataset must be a non-empty JSON array of objects, each with a string input and an expected value.");
+      const pinned = version.startsWith(LABEL) ? { prompt_label: version.slice(LABEL.length) } : version ? { prompt_version: Number(version) } : {};
       const body = {
-        dataset: parsed, scorer, threshold: Number(threshold),
-        ...(target === "agent" ? { agent_id: agentChoice } : { prompt_name: promptChoice, ...(version ? { prompt_version: Number(version) } : {}) }),
+        ...(source === INLINE ? { dataset: cases() } : { dataset_id: source }), scorer, threshold: Number(threshold),
+        ...(target === "agent" ? { agent_id: agentChoice } : { prompt_name: promptChoice, ...pinned }),
         ...(needsModel && modelChoice ? { model: modelChoice } : {}),
       };
       setResult(await api.request("/v1/evals", { method: "POST", body: JSON.stringify(body) }) as Row);
@@ -84,7 +115,7 @@ export function Evals({ api }: { api: Api }) {
     <div className="panel padded">
       <h2>Run an evaluation</h2>
       <p className="muted">Real inputs. Expected outputs. Measurable quality.</p>
-      <ErrorBox error={action.error} />
+      <ErrorBox error={action.error} /><Notice notice={action.notice} />
       <form onSubmit={e => { e.preventDefault(); submit(); }}>
         <label>Target type<select value={target} onChange={e => setTarget(e.target.value)}><option value="agent">Agent</option><option value="prompt">Prompt</option></select></label>
         {target === "agent" ? <label>Agent<select required value={agentChoice} disabled={agents.loading} onChange={e => setAgentId(e.target.value)}>
@@ -97,6 +128,7 @@ export function Evals({ api }: { api: Api }) {
           </select></label>
           <label>Version<select value={version} onChange={e => setVersion(e.target.value)}>
             <option value="">Latest</option>
+            {promptLabels.map(name => <option key={name} value={`${LABEL}${name}`}>Label: {name}</option>)}
             {promptVersions.map(row => <option key={String(row.version)} value={String(row.version)}>v{String(row.version)}</option>)}
           </select></label>
         </div>}
@@ -111,7 +143,22 @@ export function Evals({ api }: { api: Api }) {
           {!modelIds.length && <option value="">No models available</option>}
           {modelIds.map(item => <option key={item} value={item}>{item}</option>)}
         </select></label>}
-        <label>Dataset (JSON) <small>Array of {"{ \"input\": string, \"expected\": any JSON }"}; up to 1000 cases.</small><textarea className="code-input" rows={8} required value={dataset} onChange={e => setDataset(e.target.value)} spellCheck={false} /></label>
+        <label>Dataset source<select value={source} onChange={e => setSource(e.target.value)}>
+          <option value={INLINE}>Paste JSON cases</option>
+          {datasets.rows.map(row => <option key={String(row.id)} value={String(row.id)}>Saved: {String(row.name)} ({plural(Number(row.item_count) || 0, "case")})</option>)}
+        </select></label>
+        <ErrorBox error={datasets.error} />
+        {source === INLINE ? <>
+          <label>Dataset (JSON) <small>Array of {"{ \"input\": string, \"expected\": any JSON }"}; up to 1000 cases.</small><textarea className="code-input" rows={8} required value={dataset} onChange={e => setDataset(e.target.value)} spellCheck={false} /></label>
+          <div className="actions">
+            <label className="sr-only" htmlFor="dataset-name">Dataset name</label>
+            <input id="dataset-name" maxLength={200} value={datasetName} onChange={e => setDatasetName(e.target.value)} placeholder="Name to save these cases as" />
+            <button type="button" disabled={action.busy || !datasetName.trim()} onClick={saveDataset}>Save as dataset</button>
+          </div>
+        </> : saved && <div className="actions">
+          <span className="muted">{saved.description ? `${String(saved.description)} · ` : ""}{plural(Number(saved.item_count) || 0, "case")}. Runs can add cases from the Agents tab.</span>
+          <ConfirmButton key={source} label="Delete dataset" confirm="Delete saved dataset" disabled={action.busy} onConfirm={() => deleteDataset(source)} />
+        </div>}
         <button className="primary" disabled={action.busy || !ready}>{action.busy ? "Evaluating…" : "Run evaluation →"}</button>
       </form>
     </div>
