@@ -49,6 +49,9 @@ def parser() -> argparse.ArgumentParser:
     audit.add_argument("--resource", dest="resource_id")
     audit.add_argument("--before", metavar="ENTRY_ID", help="Older entries; pass the last id seen")
     audit.add_argument("--limit", type=int, default=100)
+    analytics = commands.add_parser(
+        "analytics", help="Model calls, tokens, cost and latency by model and day")
+    analytics.add_argument("--days", type=int, default=30, help="Window in days (1-365)")
     traces = commands.add_parser("traces", help="List recent trace spans")
     traces.add_argument("--run", dest="run_id")
     traces.add_argument("--kind", help="Span kind, e.g. model, tool, gateway, embedding, request")
@@ -112,6 +115,10 @@ def parser() -> argparse.ArgumentParser:
     listing.add_argument("--limit", type=int, default=50)
     for action in ("get", "approve", "reject", "cancel"):
         runs.add_parser(action).add_argument("run_id")
+    rate = runs.add_parser("feedback", help="Score a run from 0 (bad) to 1 (good)")
+    rate.add_argument("run_id")
+    rate.add_argument("--score", type=float, required=True)
+    rate.add_argument("--comment")
     events = runs.add_parser("events", help="Stream run events as JSON lines")
     events.add_argument("run_id")
     events.add_argument("--after", type=int, help="Only events after this event index")
@@ -119,6 +126,14 @@ def parser() -> argparse.ArgumentParser:
     resume.add_argument("run_id")
     resume.add_argument("--no-wait", action="store_true")
     resume.add_argument("--timeout", type=float, default=120)
+
+    feedback = commands.add_parser("feedback", help="Review run feedback")
+    feedbacks = feedback.add_subparsers(dest="action", required=True)
+    recent = feedbacks.add_parser("list", help="Recent feedback, newest first")
+    recent.add_argument("--agent")
+    recent.add_argument("--run", dest="run_id", help="All feedback for one run")
+    recent.add_argument("--limit", type=int, default=100)
+    feedbacks.add_parser("delete").add_argument("feedback_id")
 
     memories = commands.add_parser("memory", help="Browse and forget conversation memory")
     memory = memories.add_subparsers(dest="action", required=True)
@@ -158,18 +173,43 @@ def parser() -> argparse.ArgumentParser:
     source.add_argument("--file", type=Path)
     render = prompts.add_parser("render")
     render.add_argument("name")
-    render.add_argument("version", type=int)
+    render.add_argument("version", help="Version number, latest, or a label")
     render.add_argument("--var", action="append", default=[], metavar="KEY=VALUE")
+
+    prompts.add_parser("labels").add_argument("name")
+    label = prompts.add_parser("label", help="Point a label such as production at a version")
+    label.add_argument("name")
+    label.add_argument("label")
+    label.add_argument("version", type=int)
+    unlabel = prompts.add_parser("unlabel")
+    unlabel.add_argument("name")
+    unlabel.add_argument("label")
+
+    datasets = commands.add_parser("dataset", help="Saved evaluation datasets")
+    dataset = datasets.add_subparsers(dest="action", required=True)
+    dataset.add_parser("list")
+    dataset.add_parser("get").add_argument("dataset_id")
+    save = dataset.add_parser("create", help="Save a JSON list of {input, expected} cases")
+    save.add_argument("name")
+    save.add_argument("--file", type=Path, required=True)
+    save.add_argument("--description", default="")
+    extend = dataset.add_parser("add", help="Append cases from a JSON file")
+    extend.add_argument("dataset_id")
+    extend.add_argument("--file", type=Path, required=True)
+    dataset.add_parser("delete").add_argument("dataset_id")
 
     evaluations = commands.add_parser("eval").add_subparsers(dest="action", required=True)
     evaluations.add_parser("list")
     evaluations.add_parser("get").add_argument("eval_id")
     evaluate = evaluations.add_parser("run")
-    evaluate.add_argument("dataset", type=Path)
+    evaluate.add_argument("dataset", type=Path, nargs="?", help="JSON cases; or use --dataset-id")
+    evaluate.add_argument("--dataset-id", help="Evaluate a saved dataset")
     target = evaluate.add_mutually_exclusive_group(required=True)
     target.add_argument("--agent")
     target.add_argument("--prompt")
-    evaluate.add_argument("--version", type=int, help="Prompt version; defaults to the latest")
+    pinned = evaluate.add_mutually_exclusive_group()
+    pinned.add_argument("--version", type=int, help="Prompt version; defaults to the latest")
+    pinned.add_argument("--label", help="Prompt label, e.g. production")
     evaluate.add_argument("--model", default="mock", help="Prompt evaluation and LLM-judge model")
     evaluate.add_argument("--scorer", default="exact_match", choices=SCORERS)
     evaluate.add_argument("--threshold", type=float, default=1)
@@ -208,6 +248,13 @@ def agent_fields(args: argparse.Namespace) -> dict[str, Any]:
     return fields
 
 
+def cases(path: Path) -> list[dict[str, Any]]:
+    items: Any = json.loads(path.read_text())
+    if not isinstance(items, list):
+        raise ValueError(f"{path} must contain a JSON list of cases")  # noqa: TRY004
+    return items
+
+
 def report_run(run: dict[str, Any]) -> int:
     """Print the run; exit 2 when it needs a human or did not finish successfully."""
     show(run)
@@ -224,12 +271,16 @@ def report_run(run: dict[str, Any]) -> int:
 def evaluate(client: Client, args: argparse.Namespace) -> int:
     if not 0 <= args.threshold <= 1:
         raise ValueError("Threshold must be between 0 and 1")
-    dataset = json.loads(args.dataset.read_text())
+    dataset = json.loads(args.dataset.read_text()) if args.dataset else None
     target: dict[str, Any] = {"agent_id": args.agent} if args.agent else {
         "prompt_name": args.prompt,
     }
+    if args.dataset_id:
+        target["dataset_id"] = args.dataset_id
     if args.version is not None:
         target["prompt_version"] = args.version
+    if args.label:
+        target["prompt_label"] = args.label
     result = client.evaluate(dataset, args.scorer, model=args.model, threshold=args.threshold,
                              **target)
     show(result)
@@ -246,6 +297,7 @@ def execute(client: Client, args: argparse.Namespace) -> int:
         ("audit", None): lambda: client.audit(
             action=args.action_prefix, key_id=args.key_id, resource_id=args.resource_id,
             before=args.before, limit=args.limit),
+        ("analytics", None): lambda: client.analytics(args.days),
         ("traces", None): lambda: client.traces(args.run_id, args.kind, before=args.before,
                                                 limit=args.limit),
         ("ingest", None): lambda: client.ingest(args.collection, args.file),
@@ -265,6 +317,9 @@ def execute(client: Client, args: argparse.Namespace) -> int:
                                              session_id=args.session, limit=args.limit),
         ("run", "get"): lambda: client.get_run(args.run_id),
         ("run", "cancel"): lambda: client.cancel_run(args.run_id),
+        ("run", "feedback"): lambda: client.add_feedback(args.run_id, args.score, args.comment),
+        ("feedback", "list"): lambda: client.run_feedback(args.run_id) if args.run_id
+        else client.feedback(args.agent, args.limit),
         ("memory", "sessions"): lambda: client.memory_sessions(args.limit),
         ("memory", "list"): lambda: client.memory(args.session_id, limit=args.limit),
         ("memory", "add"): lambda: client.remember(args.session_id, args.content,
@@ -278,6 +333,13 @@ def execute(client: Client, args: argparse.Namespace) -> int:
             args.name, args.template if args.template is not None else args.file.read_text()),
         ("prompt", "render"): lambda: client.render_prompt(args.name, args.version,
                                                            variables(args.var)),
+        ("prompt", "labels"): lambda: client.prompt_labels(args.name),
+        ("prompt", "label"): lambda: client.set_prompt_label(args.name, args.label, args.version),
+        ("dataset", "list"): client.datasets,
+        ("dataset", "get"): lambda: client.get_dataset(args.dataset_id),
+        ("dataset", "create"): lambda: client.create_dataset(
+            args.name, cases(args.file), args.description),
+        ("dataset", "add"): lambda: client.add_dataset_items(args.dataset_id, cases(args.file)),
         ("eval", "list"): client.evals,
         ("eval", "get"): lambda: client.get_eval(args.eval_id),
     }
@@ -296,6 +358,15 @@ def execute(client: Client, args: argparse.Namespace) -> int:
     elif command == ("collection", "delete-document"):
         client.delete_document(args.collection_id, args.document_id)
         print(f"Deleted document {args.document_id}", file=sys.stderr)
+    elif command == ("feedback", "delete"):
+        client.delete_feedback(args.feedback_id)
+        print(f"Deleted feedback {args.feedback_id}", file=sys.stderr)
+    elif command == ("prompt", "unlabel"):
+        client.delete_prompt_label(args.name, args.label)
+        print(f"Removed label {args.label} from {args.name}", file=sys.stderr)
+    elif command == ("dataset", "delete"):
+        client.delete_dataset(args.dataset_id)
+        print(f"Deleted dataset {args.dataset_id}", file=sys.stderr)
     elif command == ("memory", "delete"):
         client.delete_memory(args.memory_id)
         print(f"Deleted memory {args.memory_id}", file=sys.stderr)
@@ -327,8 +398,11 @@ def execute(client: Client, args: argparse.Namespace) -> int:
 def main() -> int:
     root = parser()
     args = root.parse_args()
-    if args.command == "eval" and args.action == "run" and args.agent and args.version is not None:
-        root.error("--version applies only to --prompt evaluations")
+    if args.command == "eval" and args.action == "run":
+        if args.agent and (args.version is not None or args.label):
+            root.error("--version and --label apply only to --prompt evaluations")
+        if (args.dataset is None) == (args.dataset_id is None):
+            root.error("pass exactly one of DATASET or --dataset-id")
     try:
         with Client(args.api_url, args.api_key) as client:
             return execute(client, args)

@@ -401,3 +401,126 @@ def test_cli_agent_create_from_file_and_partial_update(monkeypatch, capsys, tmp_
     code, output = run_cli(monkeypatch, capsys, handler, "agent", "update", "a1")
     assert code == 2 and "Nothing to update" in output.err
     assert len(sent) == 2
+
+
+def test_feedback_labels_datasets_and_analytics_requests():
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content) if request.content else None
+        requests.append((request.method, request.url.path, dict(request.url.params), body))
+        return httpx.Response(204) if request.method == "DELETE" else httpx.Response(200, json={})
+
+    with client(handler) as sdk:
+        sdk.add_feedback("r1", 1, "Good")
+        sdk.add_feedback("r1", 0)
+        sdk.run_feedback("r1")
+        sdk.feedback(agent_id="a1", limit=5)
+        assert sdk.delete_feedback("f1") is None
+        sdk.analytics(7)
+        sdk.set_prompt_label("greet", "production", 2)
+        sdk.prompt_labels("greet")
+        sdk.delete_prompt_label("greet", "production")
+        sdk.render_prompt("greet", "production", {"name": "Ada"})
+        sdk.render_prompt("greet", 3, {})
+        sdk.create_dataset("Smoke", [{"input": "hi"}])
+        sdk.add_dataset_items("d1", [{"input": "yo"}])
+        sdk.update_dataset("d1", name="Renamed")
+        sdk.datasets()
+        sdk.get_dataset("d1")
+        sdk.delete_dataset("d1")
+        sdk.evaluate(dataset_id="d1", prompt_name="greet", prompt_label="production")
+    assert requests == [
+        ("POST", "/v1/runs/r1/feedback", {}, {"score": 1, "comment": "Good"}),
+        ("POST", "/v1/runs/r1/feedback", {}, {"score": 0}),
+        ("GET", "/v1/runs/r1/feedback", {}, None),
+        ("GET", "/v1/feedback", {"limit": "5", "agent_id": "a1"}, None),
+        ("DELETE", "/v1/feedback/f1", {}, None),
+        ("GET", "/v1/analytics", {"days": "7"}, None),
+        ("POST", "/v1/prompts/greet/labels", {}, {"label": "production", "version": 2}),
+        ("GET", "/v1/prompts/greet/labels", {}, None),
+        ("DELETE", "/v1/prompts/greet/labels/production", {}, None),
+        ("POST", "/v1/prompts/greet/production/render", {}, {"variables": {"name": "Ada"}}),
+        ("POST", "/v1/prompts/greet/3/render", {}, {"variables": {}}),
+        ("POST", "/v1/datasets", {}, {"name": "Smoke", "description": "", "items": [{"input": "hi"}]}),
+        ("POST", "/v1/datasets/d1/items", {}, {"items": [{"input": "yo"}]}),
+        ("PATCH", "/v1/datasets/d1", {}, {"name": "Renamed"}),
+        ("GET", "/v1/datasets", {}, None),
+        ("GET", "/v1/datasets/d1", {}, None),
+        ("DELETE", "/v1/datasets/d1", {}, None),
+        ("POST", "/v1/evals", {}, {"scorer": "exact_match", "dataset_id": "d1",
+                                   "prompt_name": "greet", "prompt_label": "production"}),
+    ]
+
+
+def test_cli_feedback_label_dataset_and_analytics_commands(monkeypatch, capsys, tmp_path):
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content) if request.content else None
+        requests.append((request.method, request.url.path, dict(request.url.params), body))
+        return httpx.Response(204) if request.method == "DELETE" else httpx.Response(200, json={})
+
+    cases = tmp_path / "cases.json"
+    cases.write_text('[{"input": "hi", "expected": "hi"}]')
+    for argv in (["run", "feedback", "r1", "--score", "0.5", "--comment", "Meh"],
+                 ["feedback", "list", "--agent", "a1"], ["feedback", "list", "--run", "r1"],
+                 ["analytics", "--days", "3"], ["prompt", "label", "greet", "staging", "2"],
+                 ["prompt", "labels", "greet"], ["prompt", "render", "greet", "latest"],
+                 ["dataset", "create", "Smoke", "--file", str(cases)],
+                 ["dataset", "add", "d1", "--file", str(cases)], ["dataset", "list"]):
+        code, output = run_cli(monkeypatch, capsys, handler, *argv)
+        assert code == 0 and json.loads(output.out) == {}
+    for argv, message in [(["feedback", "delete", "f1"], "Deleted feedback f1"),
+                          (["prompt", "unlabel", "greet", "staging"], "Removed label staging"),
+                          (["dataset", "delete", "d1"], "Deleted dataset d1")]:
+        code, output = run_cli(monkeypatch, capsys, handler, *argv)
+        assert (code, output.out) == (0, "") and message in output.err
+    assert requests == [
+        ("POST", "/v1/runs/r1/feedback", {}, {"score": 0.5, "comment": "Meh"}),
+        ("GET", "/v1/feedback", {"limit": "100", "agent_id": "a1"}, None),
+        ("GET", "/v1/runs/r1/feedback", {}, None),
+        ("GET", "/v1/analytics", {"days": "3"}, None),
+        ("POST", "/v1/prompts/greet/labels", {}, {"label": "staging", "version": 2}),
+        ("GET", "/v1/prompts/greet/labels", {}, None),
+        ("POST", "/v1/prompts/greet/latest/render", {}, {"variables": {}}),
+        ("POST", "/v1/datasets", {}, {"name": "Smoke", "description": "",
+                                      "items": [{"input": "hi", "expected": "hi"}]}),
+        ("POST", "/v1/datasets/d1/items", {}, {"items": [{"input": "hi", "expected": "hi"}]}),
+        ("GET", "/v1/datasets", {}, None),
+        ("DELETE", "/v1/feedback/f1", {}, None),
+        ("DELETE", "/v1/prompts/greet/labels/staging", {}, None),
+        ("DELETE", "/v1/datasets/d1", {}, None),
+    ]
+    not_a_list = tmp_path / "object.json"
+    not_a_list.write_text('{"input": "hi"}')
+    code, output = run_cli(monkeypatch, capsys, handler, "dataset", "create", "X", "--file",
+                           str(not_a_list))
+    assert code == 2 and "JSON list" in output.err
+
+
+def test_cli_eval_saved_dataset_and_label(monkeypatch, tmp_path):
+    from si_sdk.cli import main
+    calls = []
+
+    def evaluate(_self, dataset, _scorer, **target):
+        calls.append((dataset, target))
+        return {"score": 1}
+    monkeypatch.setenv("SI_API_KEY", "test-key")
+    monkeypatch.setattr(Client, "evaluate", evaluate)
+    monkeypatch.setattr("sys.argv", ["si", "eval", "run", "--dataset-id", "d1", "--prompt", "p",
+                                    "--label", "production"])
+    assert main() == 0
+    assert calls == [(None, {"model": "mock", "threshold": 1, "prompt_name": "p",
+                             "dataset_id": "d1", "prompt_label": "production"})]
+    dataset = tmp_path / "eval.json"
+    dataset.write_text("[]")
+    for argv in (["eval", "run", "--prompt", "p"],
+                 ["eval", "run", str(dataset), "--dataset-id", "d1", "--prompt", "p"],
+                 ["eval", "run", "--dataset-id", "d1", "--agent", "a", "--label", "x"],
+                 ["eval", "run", "--dataset-id", "d1", "--prompt", "p", "--label", "x",
+                  "--version", "1"]):
+        monkeypatch.setattr("sys.argv", ["si", *argv])
+        with pytest.raises(SystemExit) as exited:
+            main()
+        assert exited.value.code == 2

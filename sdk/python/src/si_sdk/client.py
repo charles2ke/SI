@@ -316,24 +316,90 @@ class Client:
     def create_prompt(self, name: str, template: str) -> Any:
         return self.request("POST", "/v1/prompts", json={"name": name, "template": template})
 
-    def render_prompt(self, name: str, version: int, variables: dict[str, Any]) -> Any:
+    def render_prompt(self, name: str, version: int | str, variables: dict[str, Any]) -> Any:
+        """``version`` is a number, ``"latest"`` or a label such as ``"production"``."""
         return self.request(
-            "POST", f"/v1/prompts/{_segment(name)}/{int(version)}/render",
+            "POST", f"/v1/prompts/{_segment(name)}/{_segment(str(version))}/render",
             json={"variables": variables},
         )
 
+    def prompt_labels(self, name: str) -> list[dict[str, Any]]:
+        return self.request("GET", f"/v1/prompts/{_segment(name)}/labels")
+
+    def set_prompt_label(self, name: str, label: str, version: int) -> dict[str, Any]:
+        """Point a label such as ``production`` at a version, moving it if already set."""
+        return self.request(
+            "POST", f"/v1/prompts/{_segment(name)}/labels",
+            json={"label": label, "version": version},
+        )
+
+    def delete_prompt_label(self, name: str, label: str) -> None:
+        self.request("DELETE", f"/v1/prompts/{_segment(name)}/labels/{_segment(label)}")
+
     def evaluate(
-        self, dataset: list[dict[str, Any]], scorer: str = "exact_match", **target: Any,
+        self, dataset: list[dict[str, Any]] | None = None, scorer: str = "exact_match",
+        **target: Any,
     ) -> dict[str, Any]:
-        return self.request("POST", "/v1/evals", json={
-            "dataset": dataset, "scorer": scorer, **target,
-        })
+        """Pass an inline ``dataset`` or a saved one with ``dataset_id=...``."""
+        body: dict[str, Any] = {"scorer": scorer, **target}
+        if dataset is not None:
+            body["dataset"] = dataset
+        return self.request("POST", "/v1/evals", json=body)
 
     def evals(self) -> Any:
         return self.request("GET", "/v1/evals")
 
     def get_eval(self, eval_id: str) -> dict[str, Any]:
         return self.request("GET", f"/v1/evals/{_segment(eval_id)}")
+
+    def datasets(self) -> list[dict[str, Any]]:
+        return self.request("GET", "/v1/datasets")
+
+    def get_dataset(self, dataset_id: str) -> dict[str, Any]:
+        return self.request("GET", f"/v1/datasets/{_segment(dataset_id)}")
+
+    def create_dataset(
+        self, name: str, items: list[dict[str, Any]], description: str = "",
+    ) -> dict[str, Any]:
+        return self.request("POST", "/v1/datasets", json={
+            "name": name, "description": description, "items": items,
+        })
+
+    def update_dataset(self, dataset_id: str, **changes: Any) -> dict[str, Any]:
+        return self.request("PATCH", f"/v1/datasets/{_segment(dataset_id)}", json=changes)
+
+    def add_dataset_items(self, dataset_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        return self.request(
+            "POST", f"/v1/datasets/{_segment(dataset_id)}/items", json={"items": items},
+        )
+
+    def delete_dataset(self, dataset_id: str) -> None:
+        self.request("DELETE", f"/v1/datasets/{_segment(dataset_id)}")
+
+    def add_feedback(
+        self, run_id: str, score: float, comment: str | None = None,
+    ) -> dict[str, Any]:
+        """Score a run from 0 (bad) to 1 (good), optionally with a comment."""
+        body: dict[str, Any] = {"score": score}
+        if comment:
+            body["comment"] = comment
+        return self.request("POST", f"/v1/runs/{_segment(run_id)}/feedback", json=body)
+
+    def run_feedback(self, run_id: str) -> list[dict[str, Any]]:
+        return self.request("GET", f"/v1/runs/{_segment(run_id)}/feedback")
+
+    def feedback(self, agent_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"limit": limit}
+        if agent_id:
+            params["agent_id"] = agent_id
+        return self.request("GET", "/v1/feedback", params=params)
+
+    def delete_feedback(self, feedback_id: str) -> None:
+        self.request("DELETE", f"/v1/feedback/{_segment(feedback_id)}")
+
+    def analytics(self, days: int = 30) -> dict[str, Any]:
+        """Model calls, tokens, cost and latency by model and day, plus run and feedback totals."""
+        return self.request("GET", "/v1/analytics", params={"days": days})
 
     def api_keys(self) -> Any:
         return self.request("GET", "/v1/api-keys")
