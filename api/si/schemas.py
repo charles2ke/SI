@@ -104,6 +104,8 @@ class EvalCreate(Input):
     prompt_version: int | None = Field(default=None, ge=1)
     prompt_label: str | None = Field(default=None, pattern=LABEL_PATTERN)
     threshold: float = Field(default=1, ge=0, le=1)
+    # A saved dataset's earlier snapshot; defaults to its current cases.
+    dataset_version: int | None = Field(default=None, ge=1)
 
 
 class PromptLabelSet(Input):
@@ -130,3 +132,103 @@ class DatasetPatch(Input):
 
 class DatasetAppend(Input):
     items: list[EvalItem] = Field(min_length=1, max_length=1000)
+
+
+class AnnotationQueueCreate(Input):
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=10000)
+
+
+class AnnotationEnqueue(Input):
+    run_ids: list[str] = Field(min_length=1, max_length=500)
+
+
+class AnnotationSubmit(Input):
+    # Omit score (or set skip) to skip a run without scoring it.
+    score: float | None = Field(default=None, ge=0, le=1)
+    comment: str | None = Field(default=None, max_length=10000)
+    skip: bool = False
+
+
+Scorer = Literal["exact_match", "contains", "regex", "json_schema", "llm_judge"]
+
+
+class OnlineEvalCreate(Input):
+    agent_id: str = Field(max_length=36)
+    name: str = Field(min_length=1, max_length=200)
+    scorer: Scorer
+    # Expected value for deterministic scorers; grading criteria for llm_judge.
+    expected: Any = None
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+    sample_rate: float = Field(default=1, ge=0, le=1)
+    enabled: bool = True
+
+
+class OnlineEvalPatch(Input):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    expected: Any = None
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+    sample_rate: float | None = Field(default=None, ge=0, le=1)
+    enabled: bool | None = None
+
+
+class ExperimentVariant(Input):
+    name: str = Field(pattern=r"^[A-Za-z0-9_-]{1,50}$")
+    # A version number, ``latest``, or a label such as ``production``.
+    ref: str = Field(min_length=1, max_length=50)
+    weight: float = Field(default=1, gt=0, le=1000)
+
+
+class ExperimentCreate(Input):
+    name: str = Field(min_length=1, max_length=200)
+    prompt_name: str = Field(min_length=1, max_length=200)
+    variants: list[ExperimentVariant] = Field(min_length=2, max_length=10)
+
+
+class ExperimentPatch(Input):
+    status: Literal["running", "stopped"]
+
+
+class ExperimentRender(Input):
+    # A stable id such as a user or session id; the same subject always gets the same variant.
+    subject: str = Field(min_length=1, max_length=200)
+    variables: dict[str, str | int | float | bool] = Field(default_factory=dict)
+
+
+class ExposureOutcome(Input):
+    score: float = Field(ge=0, le=1)
+
+
+WebhookEvent = Literal["run.completed", "run.failed", "eval.completed", "alert.triggered", "*"]
+
+
+class WebhookCreate(Input):
+    url: str = Field(min_length=1, max_length=2000)
+    events: list[WebhookEvent] = Field(min_length=1, max_length=10)
+
+
+class WebhookPatch(Input):
+    url: str | None = Field(default=None, min_length=1, max_length=2000)
+    events: list[WebhookEvent] | None = Field(default=None, min_length=1, max_length=10)
+    enabled: bool | None = None
+
+
+AlertMetric = Literal["error_rate", "negative_feedback_rate", "cost", "avg_latency_ms"]
+
+
+class AlertCreate(Input):
+    name: str = Field(min_length=1, max_length=200)
+    metric: AlertMetric
+    agent_id: str | None = Field(default=None, max_length=36)
+    threshold: float = Field(ge=0)
+    window_minutes: int = Field(default=60, ge=5, le=10080)
+    cooldown_minutes: int = Field(default=60, ge=0, le=10080)
+    enabled: bool = True
+
+
+class AlertPatch(Input):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    threshold: float | None = Field(default=None, ge=0)
+    window_minutes: int | None = Field(default=None, ge=5, le=10080)
+    cooldown_minutes: int | None = Field(default=None, ge=0, le=10080)
+    enabled: bool | None = None

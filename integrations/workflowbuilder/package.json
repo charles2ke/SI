@@ -1,0 +1,49 @@
+{
+  "name": "@si/workflowbuilder",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "SI nodes (palette items + Temporal executors) for the open-source Workflow Builder.",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./palette": "./src/palette.ts",
+    "./executors": "./src/executors.ts",
+    "./client": "./src/client.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts"
+  },
+  "peerDependencies": {
+    "@workflowbuilder/sdk": "3.0.0",
+    "@workflowbuilder/temporal": "0.3.1"
+  },
+  "peerDependenciesMeta": {
+    "@workflowbuilder/sdk": {
+      "optional": true
+    },
+    "@workflowbuilder/temporal": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@temporalio/activity": "1.23.0",
+    "@temporalio/client": "1.23.0",
+    "@temporalio/plugin": "1.23.0",
+    "@temporalio/worker": "1.23.0",
+    "@temporalio/workflow": "1.23.0",
+    "@types/node": "^22.20.8",
+    "@types/react": "^19.3.4",
+    "@workflowbuilder/sdk": "3.0.0",
+    "@workflowbuilder/temporal": "0.3.1",
+    "@xyflow/react": "12.10.0",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "typescript": "^6.0.3",
+    "zustand": "^5.1.0"
+  }
+}

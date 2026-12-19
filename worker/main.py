@@ -29,6 +29,35 @@ async def purge_expired(ctx):
     return await asyncio.to_thread(purge)
 
 
+async def process_run(ctx, run_id: str):
+    """Online evaluation and run webhooks for a run that reached a final state."""
+    from si.events import process_run as follow_up
+
+    with SessionLocal() as session:
+        await follow_up(session, run_id)
+
+
+async def deliver_event(ctx, project_id: str, event: str, data: dict):
+    from si.events import dispatch
+
+    with SessionLocal() as session:
+        return await dispatch(session, project_id, event, data)
+
+
+async def check_alerts(ctx):
+    from si.events import check_alerts as check
+
+    with SessionLocal() as session:
+        return await check(session)
+
+
+async def push_otlp(ctx):
+    from si.otel import push
+
+    with SessionLocal() as session:
+        return await push(session, get_redis())
+
+
 async def startup(ctx):
     settings.validate()
     with SessionLocal() as session:
@@ -54,10 +83,15 @@ async def shutdown(ctx):
 
 
 class WorkerSettings:
-    functions = [execute_agent]
-    # Hourly; arq's unique cron jobs run once even with several workers.
-    cron_jobs = ([cron(purge_expired, minute=7)]
-                 if settings.retention_days or settings.audit_retention_days else [])
+    functions = [execute_agent, process_run, deliver_event]
+    # arq's unique cron jobs run once even with several workers.
+    cron_jobs = [
+        # Hourly.
+        *([cron(purge_expired, minute=7)]
+          if settings.retention_days or settings.audit_retention_days else []),
+        cron(check_alerts, minute=set(range(0, 60, 5))),
+        *([cron(push_otlp, second=30)] if settings.otlp_endpoint else []),
+    ]
     redis_settings = RedisSettings.from_dsn(settings.redis_url)
     on_startup = startup
     on_shutdown = shutdown

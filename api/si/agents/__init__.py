@@ -440,6 +440,12 @@ class AgentExecutor:
             return self._settle(run_id, exc)
 
 
+async def run_finished(session: Any, run: Any) -> None:
+    from si.events import run_finished as queue_followup
+
+    await queue_followup(session, run)
+
+
 async def execute_run(
     session: Any, run_id: str, gateway: Any = None, redis: Any = None,
 ) -> Any:
@@ -452,7 +458,9 @@ async def execute_run(
     if run is None:
         raise ValueError("Run not found")
     gateway = gateway or ProjectGateway(session, run.project_id, redis)
-    return await AgentExecutor(session, gateway, guardrails=Guardrails()).run(run_id)
+    result = await AgentExecutor(session, gateway, guardrails=Guardrails()).run(run_id)
+    await run_finished(session, result)
+    return result
 
 
 async def approve_run(
@@ -467,4 +475,6 @@ async def approve_run(
     if run is None:
         raise ValueError("Run not found")
     gateway = gateway or ProjectGateway(session, run.project_id, redis)
-    return await AgentExecutor(session, gateway, guardrails=Guardrails()).approve(run_id, approved)
+    result = await AgentExecutor(session, gateway, guardrails=Guardrails()).approve(run_id, approved)
+    await run_finished(session, result)
+    return result

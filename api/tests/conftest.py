@@ -34,6 +34,9 @@ class FakeRedis:
     async def set(self, key, value, **kwargs):
         self.values[key] = value
 
+    async def getdel(self, key):
+        return self.values.pop(key, None)
+
     async def eval(self, script, count, *args):
         if count == 1:
             if self.http_rate >= args[1]:

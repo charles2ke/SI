@@ -34,6 +34,7 @@ async def safe_fetch(
     headers: dict[str, str] | None = None,
     method: str = "GET",
     json: object = None,
+    content: bytes | None = None,
     response_headers: dict[str, str] | None = None,
 ) -> tuple[bytes, str]:
     """Resolve every redirect, reject non-public addresses, and connect to that IP.
@@ -81,7 +82,8 @@ async def safe_fetch(
                     method,
                     pinned,
                     headers=request_headers,
-                    json=json if method != "GET" else None,
+                    json=json if method != "GET" and content is None else None,
+                    content=content if method != "GET" else None,
                     extensions={"sni_hostname": hostname},
                 )
                 async with client.stream(
