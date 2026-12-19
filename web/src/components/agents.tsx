@@ -254,8 +254,11 @@ function RunFeedback({ api, run }: { api: Api; run: Row }) {
   const path = `/v1/runs/${segment(run.id)}/feedback`;
   const feedback = useResource(api, path);
   const datasets = useResource(api, "/v1/datasets");
+  const queues = useResource(api, "/v1/annotation-queues");
   const [comment, setComment] = useState("");
   const [datasetId, setDatasetId] = useState("");
+  const [queueId, setQueueId] = useState("");
+  const queueChoice = queueId || String(queues.rows[0]?.id ?? "");
   const action = useAction();
   const datasetChoice = datasetId || String(datasets.rows[0]?.id ?? "");
   const output = typeof run.output === "string" ? run.output : "";
@@ -284,6 +287,14 @@ function RunFeedback({ api, run }: { api: Api; run: Row }) {
       return `Added to ${String(saved.name)} (${plural(Number(saved.item_count) || 0, "case")}).`;
     });
   }
+  function enqueue() {
+    void action.perform(async () => {
+      const result = await api.request(`/v1/annotation-queues/${segment(queueChoice)}/items`, { method: "POST", body: JSON.stringify({ run_ids: [run.id] }) }) as Row;
+      const queue = queues.rows.find(item => String(item.id) === queueChoice);
+      await queues.refresh();
+      return Number(result.added) ? `Queued for review in ${String(queue?.name ?? "the queue")}.` : `Already in ${String(queue?.name ?? "the queue")}.`;
+    });
+  }
   return <section className="feedback" aria-label="Run feedback">
     <h4>Feedback</h4>
     <ErrorBox error={action.error} /><Notice notice={action.notice} />
@@ -295,6 +306,7 @@ function RunFeedback({ api, run }: { api: Api; run: Row }) {
     <ResourceStatus {...feedback} />
     {feedback.rows.length > 0 && <ul className="results">{feedback.rows.map((item, i) => <li key={String(item.id)}>
       <span className={`badge ${Number(item.score) >= 0.5 ? "status-completed" : "status-failed"}`}>{Number(item.score) >= 0.5 ? "Good" : "Bad"}</span>
+      {typeof item.source === "string" && item.source !== "user" && <span className="badge">{item.source === "annotation" ? "Annotation" : item.source.startsWith("online:") ? "Online eval" : item.source}</span>}
       {typeof item.comment === "string" && item.comment && <span> {item.comment}</span>}
       <small className="muted"> {time(item.created_at)}</small>
       <ConfirmButton label="Remove" confirm="Remove feedback" name={`Remove feedback ${i + 1}`} disabled={action.busy} onConfirm={() => remove(item.id)} />
@@ -307,5 +319,13 @@ function RunFeedback({ api, run }: { api: Api; run: Row }) {
       <button type="button" disabled={action.busy || !datasetChoice} onClick={keep}>Add to dataset</button>
       {!datasets.loading && !datasets.rows.length && <small className="muted">Save a dataset in Evals to collect cases from runs.</small>}
     </div>}
+    <div className="actions">
+      <label className="inline">Annotation queue<select value={queueChoice} disabled={queues.loading || !queues.rows.length} onChange={e => setQueueId(e.target.value)}>
+        {!queues.rows.length && <option value="">{queues.loading ? "Loading queues…" : "No annotation queues"}</option>}
+        {queues.rows.map(item => <option key={String(item.id)} value={String(item.id)}>{String(item.name)}</option>)}
+      </select></label>
+      <button type="button" disabled={action.busy || !queueChoice} onClick={enqueue}>Add to queue</button>
+      {!queues.loading && !queues.rows.length && <small className="muted">Create a queue in Annotations to have people review runs.</small>}
+    </div>
   </section>;
 }

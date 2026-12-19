@@ -1,5 +1,22 @@
-import type { NodeDataProperties, NodeSchema, PaletteItem, PaletteItemOrGroup, UISchema } from '@workflowbuilder/sdk';
-import { errorPolicyProperty, getScope, globalControls, sharedProperties } from '@workflowbuilder/sdk';
+import type {
+  NodeDataProperties,
+  NodeOutputSchema,
+  NodeSchema,
+  PaletteItem,
+  IconData,
+  IconNamesOf,
+  PaletteItemOrGroup,
+  UISchema,
+} from '@workflowbuilder/sdk';
+import { defineIcons, errorPolicyProperty, getScope, globalControls, sharedProperties } from '@workflowbuilder/sdk';
+import arrowsSplit from '@iconify-icons/ph/arrows-split';
+import chatCircleText from '@iconify-icons/ph/chat-circle-text';
+import exam from '@iconify-icons/ph/exam';
+import fileText from '@iconify-icons/ph/file-text';
+import magnifyingGlass from '@iconify-icons/ph/magnifying-glass';
+import robot from '@iconify-icons/ph/robot';
+import thumbsUp from '@iconify-icons/ph/thumbs-up';
+import tray from '@iconify-icons/ph/tray';
 
 import type {
   SiAgentConfig,
@@ -11,6 +28,33 @@ import type {
   SiPromptConfig,
   SiSearchConfig,
 } from './nodes.ts';
+
+// SDK 4 renders only built-in or registered icon names. Pass these to `<WorkflowBuilder.Root icons>`
+// (merged with your own) or call `registerIcons(siIcons)` in a plugin initializer.
+type SiIconName =
+  | 'ChatCircleText'
+  | 'FileText'
+  | 'ArrowsSplit'
+  | 'Robot'
+  | 'MagnifyingGlass'
+  | 'Exam'
+  | 'ThumbsUp'
+  | 'Tray';
+
+export const siIcons: Readonly<Record<SiIconName, IconData>> = defineIcons({
+  ChatCircleText: chatCircleText,
+  FileText: fileText,
+  ArrowsSplit: arrowsSplit,
+  Robot: robot,
+  MagnifyingGlass: magnifyingGlass,
+  Exam: exam,
+  ThumbsUp: thumbsUp,
+  Tray: tray,
+});
+
+declare module '@workflowbuilder/sdk' {
+  interface PluginIconNames extends IconNamesOf<typeof siIcons> {}
+}
 
 // Every SI field is a string (see nodes.ts) and uses the variable-aware controls, so a value can
 // be typed literally or reference an upstream output: `{{nodes.<id>.<field>}}`, `{{trigger.x}}`.
@@ -31,6 +75,31 @@ function header(scope: (path: HeaderPath) => string): UISchema[] {
       ],
     },
   ];
+}
+
+type OutputProperty = {
+  type: 'string' | 'number' | 'boolean' | 'object' | 'array';
+  label: string;
+  description?: string;
+};
+
+// What each node returns as `output`, so downstream variable pickers can offer `{{nodes.<id>.<field>}}`.
+// SI nodes have one success handle; `success` covers it (an error route gets the error, not these).
+function outputs(properties: Record<string, OutputProperty>): NodeOutputSchema {
+  return {
+    type: 'default',
+    bySourceHandleType: {
+      success: {
+        type: 'object',
+        properties: Object.fromEntries(
+          Object.entries(properties).map(([name, { type, label, description }]) => [
+            name,
+            { type, title: label, ...(description ? { description } : {}) },
+          ]),
+        ),
+      },
+    },
+  };
 }
 
 // ---------------------------------------------------------------- si-chat
@@ -76,15 +145,12 @@ export const siChat: PaletteItem<typeof chatSchema> = {
       { type: 'Text', scope: chatScope('properties.maxTokens'), label: 'Max tokens (optional)' },
     ],
   },
-  outputSchema: {
-    type: 'default',
-    properties: {
-      content: { type: 'string', label: 'Content', description: 'The assistant reply text' },
-      model: { type: 'string', label: 'Model' },
-      finishReason: { type: 'string', label: 'Finish reason' },
-      usage: { type: 'object', label: 'Usage', description: 'prompt_tokens, completion_tokens, total_tokens' },
-    },
-  },
+  outputSchema: outputs({
+    content: { type: 'string', label: 'Content', description: 'The assistant reply text' },
+    model: { type: 'string', label: 'Model' },
+    finishReason: { type: 'string', label: 'Finish reason' },
+    usage: { type: 'object', label: 'Usage', description: 'prompt_tokens, completion_tokens, total_tokens' },
+  }),
 };
 
 // ---------------------------------------------------------------- si-prompt
@@ -118,14 +184,11 @@ export const siPrompt: PaletteItem<typeof promptSchema> = {
       { type: 'VariableTextArea', scope: promptScope('properties.variables'), label: 'Variables (JSON object)', placeholder: '{"customer": "{{trigger.name}}"}', minRows: 4 },
     ],
   },
-  outputSchema: {
-    type: 'default',
-    properties: {
-      rendered: { type: 'string', label: 'Rendered prompt' },
-      name: { type: 'string', label: 'Prompt name' },
-      version: { type: 'number', label: 'Version' },
-    },
-  },
+  outputSchema: outputs({
+    rendered: { type: 'string', label: 'Rendered prompt' },
+    name: { type: 'string', label: 'Prompt name' },
+    version: { type: 'number', label: 'Version' },
+  }),
 };
 
 // ---------------------------------------------------------------- si-experiment
@@ -159,16 +222,13 @@ export const siExperiment: PaletteItem<typeof experimentSchema> = {
       { type: 'VariableTextArea', scope: experimentScope('properties.variables'), label: 'Variables (JSON object)', minRows: 4 },
     ],
   },
-  outputSchema: {
-    type: 'default',
-    properties: {
-      rendered: { type: 'string', label: 'Rendered prompt' },
-      variant: { type: 'string', label: 'Variant' },
-      exposureId: { type: 'string', label: 'Exposure id' },
-      ref: { type: 'string', label: 'Prompt ref' },
-      version: { type: 'number', label: 'Prompt version' },
-    },
-  },
+  outputSchema: outputs({
+    rendered: { type: 'string', label: 'Rendered prompt' },
+    variant: { type: 'string', label: 'Variant' },
+    exposureId: { type: 'string', label: 'Exposure id' },
+    ref: { type: 'string', label: 'Prompt ref' },
+    version: { type: 'number', label: 'Prompt version' },
+  }),
 };
 
 // ---------------------------------------------------------------- si-agent
@@ -202,15 +262,12 @@ export const siAgent: PaletteItem<typeof agentSchema> = {
       { type: 'VariableText', scope: agentScope('properties.sessionId'), label: 'Session id (optional, for memory)' },
     ],
   },
-  outputSchema: {
-    type: 'default',
-    properties: {
-      output: { type: 'string', label: 'Output', description: 'The agent run final answer' },
-      runId: { type: 'string', label: 'Run id', description: 'Use with SI Feedback / SI Annotate' },
-      status: { type: 'string', label: 'Status' },
-      steps: { type: 'number', label: 'Steps' },
-    },
-  },
+  outputSchema: outputs({
+    output: { type: 'string', label: 'Output', description: 'The agent run final answer' },
+    runId: { type: 'string', label: 'Run id', description: 'Use with SI Feedback / SI Annotate' },
+    status: { type: 'string', label: 'Status' },
+    steps: { type: 'number', label: 'Steps' },
+  }),
 };
 
 // ---------------------------------------------------------------- si-search
@@ -244,14 +301,11 @@ export const siSearch: PaletteItem<typeof searchSchema> = {
       { type: 'Text', scope: searchScope('properties.limit'), label: 'Results (1-50)' },
     ],
   },
-  outputSchema: {
-    type: 'default',
-    properties: {
-      results: { type: 'array', label: 'Results', description: 'Chunks with id, text, score' },
-      context: { type: 'string', label: 'Context', description: 'Result texts joined, ready for a prompt' },
-      count: { type: 'number', label: 'Count' },
-    },
-  },
+  outputSchema: outputs({
+    results: { type: 'array', label: 'Results', description: 'Chunks with id, text, score' },
+    context: { type: 'string', label: 'Context', description: 'Result texts joined, ready for a prompt' },
+    count: { type: 'number', label: 'Count' },
+  }),
 };
 
 // ---------------------------------------------------------------- si-eval
@@ -325,16 +379,13 @@ export const siEval: PaletteItem<typeof evalSchema> = {
       { type: 'Text', scope: evalScope('properties.threshold'), label: 'Pass threshold (0-1)' },
     ],
   },
-  outputSchema: {
-    type: 'default',
-    properties: {
-      passed: { type: 'boolean', label: 'Passed', description: 'score >= threshold; branch on it with a Decision node' },
-      score: { type: 'number', label: 'Score' },
-      threshold: { type: 'number', label: 'Threshold' },
-      evalId: { type: 'string', label: 'Eval id' },
-      status: { type: 'string', label: 'Status' },
-    },
-  },
+  outputSchema: outputs({
+    passed: { type: 'boolean', label: 'Passed', description: 'score >= threshold; branch on it with a Decision node' },
+    score: { type: 'number', label: 'Score' },
+    threshold: { type: 'number', label: 'Threshold' },
+    evalId: { type: 'string', label: 'Eval id' },
+    status: { type: 'string', label: 'Status' },
+  }),
 };
 
 // ---------------------------------------------------------------- si-feedback
@@ -368,14 +419,11 @@ export const siFeedback: PaletteItem<typeof feedbackSchema> = {
       { type: 'VariableTextArea', scope: feedbackScope('properties.comment'), label: 'Comment (optional)', minRows: 2 },
     ],
   },
-  outputSchema: {
-    type: 'default',
-    properties: {
-      feedbackId: { type: 'string', label: 'Feedback id' },
-      runId: { type: 'string', label: 'Run id' },
-      score: { type: 'number', label: 'Score' },
-    },
-  },
+  outputSchema: outputs({
+    feedbackId: { type: 'string', label: 'Feedback id' },
+    runId: { type: 'string', label: 'Run id' },
+    score: { type: 'number', label: 'Score' },
+  }),
 };
 
 // ---------------------------------------------------------------- si-annotate
@@ -407,14 +455,11 @@ export const siAnnotate: PaletteItem<typeof annotateSchema> = {
       { type: 'VariableText', scope: annotateScope('properties.runIds'), label: 'Run id(s)', placeholder: '{{nodes.<agent-node-id>.runId}}' },
     ],
   },
-  outputSchema: {
-    type: 'default',
-    properties: {
-      added: { type: 'number', label: 'Added' },
-      skipped: { type: 'number', label: 'Skipped' },
-      queueId: { type: 'string', label: 'Queue id' },
-    },
-  },
+  outputSchema: outputs({
+    added: { type: 'number', label: 'Added' },
+    skipped: { type: 'number', label: 'Skipped' },
+    queueId: { type: 'string', label: 'Queue id' },
+  }),
 };
 
 // ---------------------------------------------------------------- exports
