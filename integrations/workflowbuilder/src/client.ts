@@ -61,7 +61,9 @@ export class SiClient {
   constructor({ baseUrl, apiKey, timeoutMs = 30_000 }: SiClientOptions) {
     if (!baseUrl) throw new Error('SI baseUrl is required (set SI_API_URL)');
     if (!apiKey) throw new Error('SI apiKey is required (set SI_API_KEY)');
-    this.baseUrl = baseUrl.replace(/\/+$/, '');
+    let end = baseUrl.length;
+    while (end > 0 && baseUrl[end - 1] === '/') end -= 1;
+    this.baseUrl = baseUrl.slice(0, end);
     this.#apiKey = apiKey;
     this.timeoutMs = timeoutMs;
   }
