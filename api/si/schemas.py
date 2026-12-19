@@ -89,6 +89,10 @@ class EvalItem(Input):
     expected: Any
 
 
+# Labels start with a letter so they never look like version numbers.
+LABEL_PATTERN = r"^[a-z][a-z0-9_-]{0,49}$"
+
+
 class EvalCreate(Input):
     model: str = Field(default="mock", min_length=1, max_length=200)
     # Exactly one of an inline dataset or a saved dataset_id.
@@ -98,12 +102,8 @@ class EvalCreate(Input):
     agent_id: str | None = None
     prompt_name: str | None = None
     prompt_version: int | None = Field(default=None, ge=1)
-    prompt_label: str | None = Field(default=None, max_length=50)
+    prompt_label: str | None = Field(default=None, pattern=LABEL_PATTERN)
     threshold: float = Field(default=1, ge=0, le=1)
-
-
-# Labels start with a letter so they never look like version numbers.
-LABEL_PATTERN = r"^[a-z][a-z0-9_-]{0,49}$"
 
 
 class PromptLabelSet(Input):

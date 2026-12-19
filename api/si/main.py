@@ -946,7 +946,8 @@ def resolve_prompt(session: Session, project_id: str, name: str, ref: str) -> Pr
     """Find a prompt by version number, ``latest``, or a label such as ``production``."""
     statement = select(PromptVersion).where(
         PromptVersion.project_id == project_id, PromptVersion.name == name)
-    if ref.isdigit():
+    # ASCII digits only ("²".isdigit() is true), and small enough for an integer column.
+    if re.fullmatch(r"[0-9]{1,9}", ref):
         statement = statement.where(PromptVersion.version == int(ref))
     elif ref != "latest":
         statement = statement.where(PromptVersion.version == select(PromptLabel.version).where(

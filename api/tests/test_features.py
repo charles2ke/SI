@@ -51,6 +51,11 @@ def test_prompt_labels_pin_versions_for_rendering(client):
     latest = client.post("/v1/prompts/greet/latest/render", json={"variables": {"name": "Ada"}}).json()
     assert latest["version"] == 2
     assert client.post("/v1/prompts/greet/staging/render", json={"variables": {}}).status_code == 404
+    for ref in ("\u00b2", "9" * 40):  # Unicode digit; beyond an integer column
+        assert client.post(f"/v1/prompts/greet/{ref}/render", json={"variables": {}}).status_code == 404
+    bad_label = {"dataset": [{"input": "x", "expected": "x"}], "scorer": "exact_match",
+                 "prompt_name": "greet", "prompt_label": "\u00b2"}
+    assert client.post("/v1/evals", json=bad_label).status_code == 422
     assert client.post("/v1/prompts/greet/production/render", json={"variables": {"name": "A"}},
                        headers=OTHER).status_code == 404
     # Moving a label repoints it rather than adding a second row.
