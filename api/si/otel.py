@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import httpx2
-from sqlalchemy import Boolean, Index, Integer, false, select, update
+from sqlalchemy import Integer, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -31,12 +31,6 @@ MAX_BATCHES = 20
 MAX_ATTRIBUTE = 8_000
 # OTLP SpanKind: INTERNAL for SI work, CLIENT for calls to model providers.
 KINDS = {"gateway": 3, "embedding": 3}
-
-# Kept with the exporter rather than the shared Span model. The server default
-# also covers processes that write spans without importing this module.
-Span.otlp_exported = mapped_column(Boolean, nullable=False, default=False, server_default=false())
-Index("ix_spans_otlp_pending", Span.otlp_exported, Span.created_at, Span.id)
-
 
 class ExportLock(Base):
     __tablename__ = "otlp_export_lock"
@@ -139,13 +133,15 @@ def _lock_exporter(session: Session) -> bool:
         # waits for its HTTP response. Let the next scheduled push retry instead.
         connection.exec_driver_sql("PRAGMA busy_timeout=0")
         try:
-            result = session.execute(update(ExportLock).where(ExportLock.id == 1).values(id=1))
+            result = session.execute(
+                update(ExportLock).where(ExportLock.id == 1).values(id=1).returning(ExportLock.id)
+            )
         except OperationalError as error:
             code = getattr(error.orig, "sqlite_errorcode", None)
             if code is not None and code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 return False
             raise
-        if result.rowcount != 1:
+        if result.scalar_one_or_none() is None:
             raise RuntimeError("OTLP export lock is missing; run database migrations")
         return True
     finally:

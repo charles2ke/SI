@@ -306,7 +306,10 @@ class AlertRule(Base, Scoped):
 
 class Span(Base, Scoped):
     __tablename__ = "spans"
-    __table_args__ = (Index("ix_spans_project_created", "project_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_spans_project_created", "project_id", "created_at"),
+        Index("ix_spans_otlp_pending", "otlp_exported", "created_at", "id"),
+    )
     run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     kind: Mapped[str] = mapped_column(String(50))
     name: Mapped[str] = mapped_column(String(200))
@@ -316,6 +319,9 @@ class Span(Base, Scoped):
     tokens: Mapped[int] = mapped_column(Integer, default=0)
     cost: Mapped[float] = mapped_column(Float, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    otlp_exported: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
 
 
 class EvalRun(Base, Scoped):

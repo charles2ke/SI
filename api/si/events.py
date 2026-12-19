@@ -211,8 +211,8 @@ async def online_evaluate(session: Session, run: Run, redis: Any = None,
                 OnlineEvalClaim.rule_id == rule.id, OnlineEvalClaim.run_id == run.id,
                 OnlineEvalClaim.completed.is_(False),
                 OnlineEvalClaim.claimed_at < now() - ONLINE_LEASE,
-            ).values(token=token, claimed_at=now()))
-            if not reclaimed.rowcount:
+            ).values(token=token, claimed_at=now()).returning(OnlineEvalClaim.token))
+            if reclaimed.scalar_one_or_none() is None:
                 continue
         # Gateway calls may commit their own spans, so reserve the pair durably first.
         session.commit()
@@ -228,8 +228,8 @@ async def online_evaluate(session: Session, run: Run, redis: Any = None,
             completed = session.execute(update(OnlineEvalClaim).where(
                 OnlineEvalClaim.rule_id == rule.id, OnlineEvalClaim.run_id == run.id,
                 OnlineEvalClaim.token == token, OnlineEvalClaim.completed.is_(False),
-            ).values(completed=True))
-            if not completed.rowcount:
+            ).values(completed=True).returning(OnlineEvalClaim.token))
+            if completed.scalar_one_or_none() is None:
                 session.rollback()
                 continue
             session.add(Feedback(project_id=run.project_id, run_id=run.id, key_id=ONLINE_KEY,
@@ -295,26 +295,27 @@ def evaluate_alert(session: Session, rule: AlertRule, *,
         # SQLite ignores FOR UPDATE; acquire its write lock before reading the rule.
         session.execute(update(AlertRule).where(AlertRule.id == rule.id)
                         .values(last_checked_at=AlertRule.last_checked_at))
-    rule = session.scalar(select(AlertRule).where(AlertRule.id == rule.id)
-                          .with_for_update().execution_options(populate_existing=True))
-    if rule is None or (enabled_only and not rule.enabled):
+    locked_rule = session.scalar(select(AlertRule).where(AlertRule.id == rule.id)
+                                 .with_for_update().execution_options(populate_existing=True))
+    if locked_rule is None or (enabled_only and not locked_rule.enabled):
         session.commit()
         return None
-    value = measure(session, rule)
+    value = measure(session, locked_rule)
     current = now()
-    rule.last_value, rule.last_checked_at = value, current
-    breached = value is not None and value > rule.threshold
-    cooling = rule.last_triggered_at is not None and (
-        current - as_utc(rule.last_triggered_at) < timedelta(minutes=rule.cooldown_minutes))
+    locked_rule.last_value, locked_rule.last_checked_at = value, current
+    breached = value is not None and value > locked_rule.threshold
+    cooling = locked_rule.last_triggered_at is not None and (
+        current - as_utc(locked_rule.last_triggered_at)
+        < timedelta(minutes=locked_rule.cooldown_minutes))
     fire = breached and not cooling
     if fire:
-        rule.last_triggered_at = current
+        locked_rule.last_triggered_at = current
     session.commit()
     if not fire:
         return None
-    return {"alert_id": rule.id, "name": rule.name, "metric": rule.metric,
-            "agent_id": rule.agent_id, "value": value, "threshold": rule.threshold,
-            "window_minutes": rule.window_minutes}
+    return {"alert_id": locked_rule.id, "name": locked_rule.name, "metric": locked_rule.metric,
+            "agent_id": locked_rule.agent_id, "value": value, "threshold": locked_rule.threshold,
+            "window_minutes": locked_rule.window_minutes}
 
 
 async def check_alerts(session: Session) -> int:
