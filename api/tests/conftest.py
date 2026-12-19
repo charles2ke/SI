@@ -73,8 +73,9 @@ def database():
     Base.metadata.create_all(engine)
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory() as session:
-        session.add_all([Project(id="test-one", name="One"), Project(id="test-two", name="Two"),
-                         ExportLock(id=1)])
+        session.add_all([Project(id="test-one", name="One"), Project(id="test-two", name="Two")])
+        if session.get(ExportLock, 1) is None:
+            session.add(ExportLock(id=1))
         session.flush()
         session.add_all([
             APIKey(id="admin-key", project_id="test-one", name="admin", key_hash=hash_key("admin"), role="admin"),
