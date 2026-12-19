@@ -73,12 +73,12 @@ def subscribed(session: Session, project_id: str, event: str) -> list[Webhook]:
     return [hook for hook in hooks if event in hook.events or "*" in hook.events]
 
 
-SAFE_ERRORS = frozenset({
+SAFE_ERRORS = {message: message for message in (
     "Only credential-free HTTP(S) URLs are allowed", "Host is not allowlisted",
     "Host cannot be resolved", "Non-public network destinations are forbidden",
     "Too many redirects", "Redirect has no location",
     "Redirects forbidden for authenticated requests", "Response exceeds byte limit", "No response",
-})
+)}
 
 
 async def deliver(session: Session, hook: Webhook, event: str, data: dict[str, Any]) -> bool:
@@ -105,7 +105,7 @@ async def deliver(session: Session, hook: Webhook, event: str, data: dict[str, A
             status = 200  # Accepted; only the acknowledgement body was too large to read.
         else:
             # Only SI's own fixed URL-policy messages are stored and shown, never other text.
-            error = str(exc) if str(exc) in SAFE_ERRORS else f"Delivery failed: {type(exc).__name__}"
+            error = SAFE_ERRORS.get(str(exc), "Delivery failed: the receiver URL was rejected")
     except Exception as exc:  # noqa: BLE001 - network failures are recorded, not raised
         error = f"Delivery failed: {type(exc).__name__}"
     hook.last_status, hook.last_error, hook.last_delivery_at = status, error, now()
