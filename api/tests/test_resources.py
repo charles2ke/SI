@@ -313,6 +313,10 @@ def test_evals_record_config_and_list_newest_first(client, database):
     assert client.get(f"/v1/evals/{first['id']}", headers=OTHER).status_code == 404
 
 
+NEW_TABLES = ("dataset_versions", "annotation_queues", "annotation_items", "online_eval_rules",
+              "experiments", "experiment_exposures", "webhooks", "alert_rules")
+
+
 def test_eval_metadata_migration_round_trip(tmp_path, monkeypatch):
     from alembic.config import Config
 
@@ -337,6 +341,8 @@ def test_eval_metadata_migration_round_trip(tmp_path, monkeypatch):
     command.upgrade(config, "head")
     assert "claim_id" in {column["name"] for column in inspect(engine).get_columns("runs")}
     assert "ix_spans_project_created" in {index["name"] for index in inspect(engine).get_indexes("spans")}
+    assert {"feedback", "prompt_labels", "datasets"} <= set(inspect(engine).get_table_names())
+    assert set(NEW_TABLES) <= set(inspect(engine).get_table_names())
     with engine.connect() as connection:
         # Existing keys have no recorded creation time and never expire.
         assert connection.execute(text(
@@ -354,6 +360,8 @@ def test_eval_metadata_migration_round_trip(tmp_path, monkeypatch):
         "id", "project_id", "name", "key_hash", "role", "revoked"}
     assert "ix_spans_project_created" not in {index["name"] for index in inspect(engine).get_indexes("spans")}
     assert "documents" not in inspect(engine).get_table_names()
+    assert not {"feedback", "prompt_labels", "datasets"} & set(inspect(engine).get_table_names())
+    assert not set(NEW_TABLES) & set(inspect(engine).get_table_names())
     assert "document_id" not in {column["name"] for column in inspect(engine).get_columns("chunks")}
     with engine.connect() as connection:
         assert connection.execute(text("SELECT text FROM chunks")).scalar_one() == "legacy"

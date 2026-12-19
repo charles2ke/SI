@@ -15,8 +15,9 @@ async function mock(page: Page, handler?: Handler) {
   await page.route("http://localhost:8000/**", async route => {
     const req = route.request();
     if (req.method() === "OPTIONS") { await route.fulfill({ status: 204 }); return; }
-    expect(req.headers().authorization).toBe(["Bearer", "si-local-development"].join(" "));
     const url = new URL(req.url());
+    // SSO discovery runs before anyone has a key.
+    if (url.pathname !== "/v1/auth/sso") expect(req.headers().authorization).toBe(["Bearer", "si-local-development"].join(" "));
     const data = req.headers()["content-type"]?.includes("application/json") ? req.postDataJSON() : null;
     const result = await handler?.(url.pathname, req.method(), data, url.searchParams);
     if (result instanceof Reply) { await route.fulfill({ status: result.status, headers: result.headers, ...(result.body === undefined ? {} : { json: result.body }) }); return; }
@@ -1104,4 +1105,702 @@ test("SSE parser preserves partial UTF-8, line boundaries, final events and DONE
   api.response = async () => new Response('data: {"choices":[{"delta":{"content":"final"}}]}');
   await streamChat(api, {}, new AbortController().signal, chunk => { output += chunk; });
   expect(output).toBe("🌍 okfinal");
+});
+
+test("rate finished runs and collect them into a saved dataset", async ({ page }, testInfo) => {
+  const agent = { id: "agent-1", name: "Support bot", system_prompt: "Help", model: "local-model", tools: [], collection_ids: [], max_steps: 8 };
+  const run = { id: "run-1", agent_id: "agent-1", input: "How do I reset my password?", output: "Open Settings, then choose Reset password.", status: "completed", events: [], created_at: "2025-01-02T10:00:00" };
+  let feedback: Record<string, unknown>[] = [];
+  const posted: Body[] = [];
+  const appended: Body[] = [];
+  const datasets = [{ id: "ds-1", name: "Support answers", description: "", item_count: 4 }];
+  await mock(page, (path, method, body) => {
+    if (path === "/v1/agents") return { data: [agent] };
+    if (path === "/v1/runs") return { data: [run] };
+    if (path === "/v1/runs/run-1") return run;
+    if (path === "/v1/runs/run-1/feedback" && method === "POST") {
+      posted.push(body);
+      const item = { id: `fb-${posted.length}`, run_id: "run-1", score: body?.score, comment: body?.comment ?? null, created_at: "2025-01-02T10:05:00" };
+      feedback = [item, ...feedback];
+      return new Reply(201, item);
+    }
+    if (path === "/v1/runs/run-1/feedback") return feedback;
+    if (path === "/v1/feedback/fb-1" && method === "DELETE") { feedback = feedback.filter(item => item.id !== "fb-1"); return new Reply(204); }
+    if (path === "/v1/datasets") return datasets;
+    if (path === "/v1/datasets/ds-1/items" && method === "POST") {
+      appended.push(body);
+      datasets[0].item_count += 1;
+      return { ...datasets[0] };
+    }
+  });
+  await connect(page); await go(page, "Agents");
+  await page.getByRole("button", { name: /^Support bot/ }).click();
+  await page.getByRole("region", { name: "Recent runs" }).getByRole("button", { name: /reset my password/ }).click();
+  const rating = page.getByRole("region", { name: "Run feedback" });
+  await rating.getByLabel(/^Comment/).fill("Clear and correct");
+  await rating.getByRole("button", { name: "👍 Good response" }).click();
+  await expect(rating.getByRole("status")).toHaveText("Marked as a good response.");
+  await expect(rating.getByRole("listitem")).toContainText("Good Clear and correct");
+  await expect(rating.getByLabel(/^Comment/)).toHaveValue("");
+  await rating.getByRole("button", { name: "👎 Bad response" }).click();
+  await expect(rating.getByRole("listitem")).toHaveCount(2);
+  expect(posted).toEqual([{ score: 1, comment: "Clear and correct" }, { score: 0 }]);
+  await expect(rating.getByRole("combobox", { name: "Dataset" })).toHaveValue("ds-1");
+  await rating.getByRole("button", { name: "Add to dataset" }).click();
+  await expect(rating.getByRole("status")).toHaveText("Added to Support answers (5 cases).");
+  expect(appended).toEqual([{ items: [{ input: run.input, expected: run.output }] }]);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("run-feedback-desktop.png"), fullPage: true });
+  await rating.getByRole("button", { name: "Remove feedback 2" }).click();
+  await rating.getByRole("button", { name: "Remove feedback", exact: true }).click();
+  await expect(rating.getByRole("listitem")).toHaveCount(1);
+  await expect(rating.getByRole("listitem")).toContainText("Bad");
+  await fitsMobile(page);
+});
+
+test("pin prompt versions with labels, move them, and remove them", async ({ page }, testInfo) => {
+  const labels: Record<string, number> = { staging: 2 };
+  const requests: unknown[] = [];
+  const prompts = () => [1, 2].map(version => ({ id: `p${version}`, name: "greeting", version, template: version === 1 ? "Hi {name}" : "Hello {name}", labels: Object.keys(labels).filter(label => labels[label] === version).sort() }));
+  await mock(page, (path, method, body) => {
+    if (path === "/v1/prompts") return { data: prompts() };
+    if (path === "/v1/prompts/greeting/labels" && method === "POST") {
+      requests.push(body);
+      labels[String(body?.label)] = Number(body?.version);
+      return { name: "greeting", label: body?.label, version: body?.version };
+    }
+    const removed = /^\/v1\/prompts\/greeting\/labels\/([^/]+)$/.exec(path);
+    if (removed && method === "DELETE") { requests.push(`delete ${removed[1]}`); delete labels[removed[1]]; return new Reply(204); }
+  });
+  await connect(page); await go(page, "Prompts");
+  await expect(page.getByRole("button", { name: /^greeting/ })).toContainText("v2 latest · 2 versions · staging");
+  await expect(page.getByLabel("Labels on this version")).toHaveText("staging");
+  await expect(page.getByRole("combobox", { name: "Version" }).locator("option")).toHaveText(["v2 (latest) · staging", "v1"]);
+  await page.getByRole("combobox", { name: "Version" }).selectOption("1");
+  const name = page.getByLabel("Label name");
+  await name.fill("Production");
+  await page.getByRole("button", { name: "Point label at v1" }).click();
+  expect(await name.evaluate(input => (input as HTMLInputElement).validity.patternMismatch)).toBe(true);
+  await name.fill("production");
+  await page.getByRole("button", { name: "Point label at v1" }).click();
+  await expect(page.getByRole("status")).toHaveText("Label production now points to v1.");
+  await expect(page.getByLabel("Labels on this version")).toHaveText("production");
+  await expect(page.getByRole("listitem").filter({ hasText: "production" })).toContainText("→ v1");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("prompt-labels-desktop.png"), fullPage: true });
+  await page.getByRole("combobox", { name: "Version" }).selectOption("2");
+  await name.fill("production");
+  await page.getByRole("button", { name: "Point label at v2" }).click();
+  await expect(page.getByLabel("Labels on this version")).toHaveText("productionstaging");
+  await page.getByRole("button", { name: "Remove label staging" }).click();
+  await page.getByRole("button", { name: "Remove staging" }).click();
+  await expect(page.getByRole("status")).toHaveText("Removed label staging.");
+  await expect(page.getByLabel("Labels on this version")).toHaveText("production");
+  expect(requests).toEqual([{ label: "production", version: 1 }, { label: "production", version: 2 }, "delete staging"]);
+  await fitsMobile(page);
+});
+
+test("save evaluation datasets and run them against a prompt label", async ({ page }, testInfo) => {
+  let datasets: Record<string, unknown>[] = [{ id: "ds-1", name: "Regression suite", description: "Known good answers", item_count: 12 }];
+  const created: Body[] = [];
+  const evalBodies: Body[] = [];
+  await mock(page, (path, method, body) => {
+    if (path === "/v1/prompts") return { data: [{ id: "p1", name: "greeting", version: 1, template: "Hi {input}", labels: ["production"] }, { id: "p2", name: "greeting", version: 2, template: "Hello {input}", labels: [] }] };
+    if (path === "/v1/datasets" && method === "POST") {
+      created.push(body);
+      const item = { id: "ds-2", name: body?.name, description: "", items: body?.items, item_count: (body?.items as unknown[]).length };
+      datasets = [item, ...datasets];
+      return new Reply(201, item);
+    }
+    if (path === "/v1/datasets") return datasets;
+    if (path === "/v1/datasets/ds-1" && method === "DELETE") { datasets = datasets.filter(item => item.id !== "ds-1"); return new Reply(204); }
+    if (path === "/v1/evals" && method === "POST") {
+      evalBodies.push(body);
+      return { id: "eval-1", status: "completed", score: 1, results: [{ index: 0, input: "Ada", expected: "Hi Ada", output: "Hi Ada", score: 1, passed: true }], config: { scorer: body?.scorer, prompt_name: "greeting", prompt_version: 1, prompt_label: "production", dataset_id: "ds-1", dataset_name: "Regression suite", cases: 12 }, created_at: "2025-01-02T10:00:00" };
+    }
+  });
+  await connect(page); await go(page, "Evals");
+  await page.getByRole("combobox", { name: "Target type" }).selectOption("prompt");
+  await expect(page.getByRole("combobox", { name: "Version", exact: true }).locator("option")).toHaveText(["Latest", "Label: production", "v2", "v1"]);
+  await page.getByRole("combobox", { name: "Version", exact: true }).selectOption("label:production");
+  await page.getByLabel("Dataset (JSON)").fill('[{"input":"Ada","expected":"Hi Ada"}]');
+  await page.getByLabel("Dataset name").fill("Smoke");
+  await page.getByRole("button", { name: "Save as dataset" }).click();
+  await expect(page.getByRole("status")).toHaveText("Saved dataset Smoke.");
+  expect(created).toEqual([{ name: "Smoke", items: [{ input: "Ada", expected: "Hi Ada" }] }]);
+  const source = page.getByRole("combobox", { name: "Dataset source" });
+  await expect(source).toHaveValue("ds-2");
+  await expect(page.getByLabel("Dataset (JSON)")).toHaveCount(0);
+  await source.selectOption("ds-1");
+  await expect(page.getByText("Known good answers · 12 cases.")).toBeVisible();
+  await page.getByRole("button", { name: "Run evaluation" }).click();
+  const latest = page.getByRole("region", { name: "Latest result" });
+  await expect(latest).toContainText("Exact match · Prompt greeting v1 (production) · Dataset Regression suite · 12 cases");
+  expect(evalBodies).toEqual([{ dataset_id: "ds-1", scorer: "exact_match", threshold: 1, prompt_name: "greeting", prompt_label: "production", model: "local-model" }]);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("eval-datasets-desktop.png"), fullPage: true });
+  await page.getByRole("button", { name: "Delete dataset", exact: true }).click();
+  await page.getByRole("button", { name: "Delete saved dataset" }).click();
+  await expect(page.getByRole("status")).toHaveText("Dataset deleted.");
+  await expect(source).toHaveValue("");
+  await expect(source.locator("option")).toHaveText(["Paste JSON cases", "Saved: Smoke (1 case)"]);
+  await fitsMobile(page);
+});
+
+test("traces summarise usage by model, day, runs and feedback", async ({ page }, testInfo) => {
+  const windows: string[] = [];
+  await mock(page, (path, _method, _body, query) => {
+    if (path === "/v1/analytics") {
+      windows.push(String(query.get("days")));
+      return {
+        days: Number(query.get("days")), since: "2025-01-01T00:00:00+00:00",
+        totals: { calls: 1240, tokens: 385000, cost: 1.2345, avg_latency_ms: 412.4 },
+        by_model: [
+          { kind: "gateway", model: "openai:gpt-6-luna", calls: 1000, tokens: 350000, cost: 1.2, avg_latency_ms: 450 },
+          { kind: "embedding", model: "local-embed", calls: 240, tokens: 35000, cost: 0.0345, avg_latency_ms: 254 },
+        ],
+        by_day: [{ date: "2025-01-01", calls: 400, tokens: 1, cost: 0 }, { date: "2025-01-02", calls: 840, tokens: 1, cost: 0 }],
+        runs: { total: 52, by_status: { completed: 48, failed: 4 } },
+        feedback: { count: 20, positive: 17, average_score: 0.85 },
+      };
+    }
+  });
+  await connect(page); await go(page, "Traces");
+  const analytics = page.getByRole("region", { name: "Usage analytics" });
+  await expect(analytics.getByText("1,240", { exact: true })).toBeVisible();
+  await expect(analytics).toContainText("$1.2345");
+  await expect(analytics).toContainText("412 ms");
+  await expect(analytics).toContainText("85% of 20 ratings");
+  await expect(analytics).toContainText("Runs: 48 completed · 4 failed");
+  await expect(analytics.getByRole("img", { name: /Model calls per day: 2025-01-01 400, 2025-01-02 840/ })).toBeVisible();
+  await expect(analytics.getByRole("row")).toHaveCount(3);
+  await expect(analytics.getByRole("row").nth(1)).toContainText("openai:gpt-6-luna");
+  await analytics.getByRole("combobox", { name: "Window" }).selectOption("7");
+  await expect.poll(() => windows.at(-1)).toBe("7");
+  expect(windows[0]).toBe("30");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("analytics-desktop.png"), fullPage: true });
+  await fitsMobile(page);
+  await page.screenshot({ path: testInfo.outputPath("analytics-mobile.png"), fullPage: true });
+});
+
+test("annotation queues collect runs and record each review as feedback", async ({ page }, testInfo) => {
+  type Item = { id: string; queue_id: string; run_id: string; status: string; score: number | null; comment: string | null; completed_at: string | null; created_at: string; run: Record<string, unknown> };
+  const runs: Record<string, Record<string, unknown>> = {
+    "run-1": { id: "run-1", agent_id: "agent-1", status: "completed", input: "How do I reset my password?", output: "Open Settings → Security, then choose Reset password. We email a link that works for 30 minutes.", error: null, created_at: "2025-01-02T10:00:00" },
+    "run-2": { id: "run-2", agent_id: "agent-1", status: "failed", input: "Cancel my subscription and refund this month.", output: null, error: "Tool billing_lookup timed out after 30s", created_at: "2025-01-02T10:04:00" },
+    "run-3": { id: "run-3", agent_id: "agent-1", status: "completed", input: "Do you ship to Canada?", output: "Yes. Orders to Canada arrive in 5–7 business days.", error: null, created_at: "2025-01-02T10:09:00" },
+  };
+  let queues = [{ id: "queue-1", name: "Weekly quality sample", description: "Random 5% of support runs.", created_at: "2025-01-01T09:00:00" }];
+  let items: Item[] = [{ id: "item-0", queue_id: "queue-1", run_id: "run-1", status: "done", score: 1, comment: null, completed_at: "2025-01-01T09:30:00", created_at: "2025-01-01T09:00:00", run: runs["run-1"] }];
+  const enqueued: Body[] = [];
+  const reviews: { item: string; body: Body }[] = [];
+  const counts = (queue: string) => Object.fromEntries(["pending", "done", "skipped"].map(status => [status, items.filter(item => item.queue_id === queue && item.status === status).length]));
+  await mock(page, (path, method, body, query) => {
+    if (path === "/v1/annotation-queues" && method === "POST") {
+      const queue = { id: "queue-2", name: String(body?.name), description: String(body?.description), created_at: "2025-01-02T11:00:00" };
+      queues = [queue, ...queues];
+      return new Reply(201, { ...queue, counts: counts(queue.id) });
+    }
+    if (path === "/v1/annotation-queues") return queues.map(queue => ({ ...queue, counts: counts(queue.id) }));
+    const match = path.match(/^\/v1\/annotation-queues\/(queue-\d)(?:\/(items|next))?(?:\/(item-\d))?$/);
+    if (!match) return;
+    const [, queue, part, itemId] = match;
+    if (!part && method === "DELETE") { queues = queues.filter(row => row.id !== queue); items = items.filter(item => item.queue_id !== queue); return new Reply(204); }
+    if (part === "next") { const pending = items.filter(item => item.queue_id === queue && item.status === "pending"); return { item: pending[0] ?? null, pending: pending.length }; }
+    if (part === "items" && itemId && method === "POST") {
+      reviews.push({ item: itemId, body });
+      items = items.map(item => item.id === itemId ? { ...item, status: body?.skip ? "skipped" : "done", score: body?.skip ? null : body?.score as number, comment: (body?.comment as string) ?? null, completed_at: "2025-01-02T11:10:00" } : item);
+      return items.find(item => item.id === itemId);
+    }
+    if (part === "items" && method === "POST") {
+      enqueued.push(body);
+      const ids = body?.run_ids as string[];
+      const missing = ids.find(id => !runs[id]);
+      if (missing) return new Reply(404, { detail: `Run not found: ${missing}` });
+      const fresh = ids.filter(id => !items.some(item => item.queue_id === queue && item.run_id === id));
+      items = [...items, ...fresh.map((id, i) => ({ id: `item-${items.length + i + 1}`, queue_id: queue, run_id: id, status: "pending", score: null, comment: null, completed_at: null, created_at: "2025-01-02T11:01:00", run: runs[id] }))];
+      return new Reply(201, { added: fresh.length, skipped: ids.length - fresh.length });
+    }
+    if (part === "items") return items.filter(item => item.queue_id === queue && (!query.get("status") || item.status === query.get("status")));
+  });
+  await connect(page); await go(page, "Annotations");
+  await expect(page.getByRole("button", { name: /^Weekly quality sample/ })).toContainText("0 pending · 1 reviewed · 0 skipped");
+  await page.getByLabel("Queue name").fill("Billing escalations");
+  await page.getByLabel(/^Description/).fill("Did the agent resolve the billing question or hand off correctly?");
+  await page.getByRole("button", { name: "Create queue" }).click();
+  await expect(page.getByRole("form", { name: "New queue" }).getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Created queue Billing escalations.");
+  const review = page.getByRole("region", { name: "Review", exact: true });
+  await expect(review.getByRole("heading", { name: "Billing escalations" })).toBeVisible();
+  await expect(review).toContainText("Nothing left to review.");
+
+  const queued = page.getByRole("region", { name: "Queue items" });
+  await expect(queued.getByLabel(/^Run IDs/)).toHaveJSProperty("tagName", "TEXTAREA");
+  await queued.getByLabel(/^Run IDs/).fill("run-404");
+  await queued.getByRole("button", { name: "Add to queue" }).click();
+  await expect(queued.getByRole("alert")).toHaveText("API 404: Run not found: run-404");
+  await queued.getByLabel(/^Run IDs/).fill("run-1, run-2 run-3\nrun-1");
+  await queued.getByRole("button", { name: "Add to queue" }).click();
+  await expect(queued.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Added 3 runs.");
+  await queued.getByLabel(/^Run IDs/).fill("run-2");
+  await queued.getByRole("button", { name: "Add to queue" }).click();
+  await expect(queued.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Added 0 runs; 1 already queued.");
+  expect(enqueued).toEqual([{ run_ids: ["run-404"] }, { run_ids: ["run-1", "run-2", "run-3"] }, { run_ids: ["run-2"] }]);
+  await expect(page.getByRole("button", { name: /^Billing escalations/ })).toContainText("3 pending · 0 reviewed · 0 skipped");
+
+  const current = review.getByRole("region", { name: "Run under review" });
+  await expect(current).toContainText("How do I reset my password?");
+  await expect(current).toContainText("3 runs pending");
+  await current.getByLabel(/^Comment/).fill("Accurate and links the right page.");
+  await current.getByRole("button", { name: "👍 Good (1)" }).click();
+  await expect(current).toContainText("Tool billing_lookup timed out after 30s");
+  await expect(current.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Scored 1.00.");
+  await expect(current.getByLabel(/^Comment/)).toHaveValue("");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("annotations.png"), fullPage: true });
+  await current.getByLabel("Custom score").fill("0.25");
+  await current.getByRole("button", { name: "Submit score" }).click();
+  await expect(current).toContainText("Do you ship to Canada?");
+  await current.getByRole("button", { name: "Skip" }).click();
+  await expect(review).toContainText("Nothing left to review.");
+  await expect(review.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Skipped.");
+  expect(reviews).toEqual([
+    { item: "item-2", body: { score: 1, comment: "Accurate and links the right page." } },
+    { item: "item-3", body: { score: 0.25 } },
+    { item: "item-4", body: { skip: true } },
+  ]);
+  await expect(page.getByRole("button", { name: /^Billing escalations/ })).toContainText("0 pending · 2 reviewed · 1 skipped");
+  const rows = queued.getByRole("row");
+  await expect(rows).toHaveCount(4);
+  await expect(rows.nth(1)).toContainText(/reset my password\?\s*run-1\s*reviewed\s*1\.00\s*Accurate/);
+  await queued.getByRole("combobox", { name: "Show" }).selectOption("skipped");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(1)).toContainText(/Canada\?\s*run-3\s*skipped\s*—/);
+  await fitsMobile(page);
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  await review.getByRole("button", { name: "Delete queue" }).click();
+  await review.getByRole("button", { name: "Delete queue and its items" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Deleted queue" })).toHaveText("Deleted queue Billing escalations.");
+  await expect(page.getByRole("button", { name: /^Billing escalations/ })).toHaveCount(0);
+  await expect(review.getByRole("heading", { name: "Weekly quality sample" })).toBeVisible();
+});
+
+test("annotation review conflicts refresh the queue without retrying the stale review", async ({ page }) => {
+  const items = ["run-1", "run-2"].map((id, index) => ({
+    id: `item-${index + 1}`, run_id: id, status: "pending",
+    run: { id, status: "completed", input: `Input ${id}`, output: "Output" },
+  }));
+  let next = 0;
+  let nextReads = 0;
+  let submissions = 0;
+  await mock(page, (path, method, body) => {
+    if (path === "/v1/annotation-queues") return [{ id: "queue-1", name: "Review queue", counts: { pending: 2 - next, done: next, skipped: 0 } }];
+    if (path === "/v1/annotation-queues/queue-1/next") { nextReads++; return { item: items[next] ?? null, pending: 2 - next }; }
+    if (path === "/v1/annotation-queues/queue-1/items" && method === "GET") return items.map((item, index) => ({ ...item, status: index < next ? "done" : "pending" }));
+    if (method === "POST" && path.startsWith("/v1/annotation-queues/queue-1/items/")) {
+      submissions++;
+      if (submissions === 1) return new Reply(500, { detail: "Temporary failure" });
+      expect(path).toBe(`/v1/annotation-queues/queue-1/items/item-${next + 1}`);
+      expect(body).toEqual(next === 0 ? { score: 1, comment: "Draft" } : { skip: true });
+      next++;
+      return new Reply(409, { detail: "Item was already reviewed" });
+    }
+  });
+  await connect(page); await go(page, "Annotations");
+  const review = page.getByRole("region", { name: "Review", exact: true });
+  const current = review.getByRole("region", { name: "Run under review" });
+  await expect(current).toContainText("Input run-1");
+  await current.getByLabel(/^Comment/).fill("Draft");
+  await current.getByRole("button", { name: "👍 Good (1)" }).click();
+  await expect(review.getByRole("alert")).toContainText("API 500: Temporary failure");
+  expect(nextReads).toBe(1);
+  await expect(current.getByLabel(/^Comment/)).toHaveValue("Draft");
+  await current.getByRole("button", { name: "👍 Good (1)" }).click();
+  await expect(current).toContainText("Input run-2");
+  await expect(current.getByLabel(/^Comment/)).toHaveValue("");
+  await expect(review.getByRole("alert")).toContainText("API 409: Item was already reviewed");
+  await expect(page.getByRole("button", { name: /^Review queue/ })).toContainText("1 pending · 1 reviewed");
+  await current.getByRole("button", { name: "Skip" }).click();
+  await expect(review).toContainText("Nothing left to review.");
+  await expect(review.getByRole("alert")).toContainText("API 409: Item was already reviewed");
+  await expect(page.getByRole("button", { name: /^Review queue/ })).toContainText("0 pending · 2 reviewed");
+  expect(submissions).toBe(3);
+  expect(nextReads).toBe(3);
+});
+
+test("finished runs can be sent to an annotation queue from Agents", async ({ page }) => {
+  const agent = { id: "agent-1", name: "Support bot", system_prompt: "Help", model: "local-model", tools: [], collection_ids: [], max_steps: 8 };
+  const run = { id: "run-1", agent_id: "agent-1", input: "How do I reset my password?", output: "Open Settings, then choose Reset password.", status: "completed", events: [], created_at: "2025-01-02T10:00:00" };
+  const posted: { path: string; body: Body }[] = [];
+  await mock(page, (path, method, body) => {
+    if (path === "/v1/agents") return { data: [agent] };
+    if (path === "/v1/runs") return { data: [run] };
+    if (path === "/v1/runs/run-1") return run;
+    if (path === "/v1/runs/run-1/feedback") return [{ id: "fb-1", run_id: "run-1", score: 1, comment: "Clear", source: "annotation", created_at: "2025-01-02T10:05:00" }];
+    if (path === "/v1/annotation-queues") return [{ id: "queue-1", name: "Weekly quality sample", counts: { pending: 2, done: 7, skipped: 0 } }, { id: "queue-2", name: "Billing escalations", counts: { pending: 0, done: 0, skipped: 0 } }];
+    if (path.endsWith("/items") && method === "POST") { posted.push({ path, body }); return new Reply(201, { added: posted.length === 1 ? 1 : 0, skipped: posted.length === 1 ? 0 : 1 }); }
+  });
+  await connect(page); await go(page, "Agents");
+  await page.getByRole("button", { name: /^Support bot/ }).click();
+  await page.getByRole("region", { name: "Recent runs" }).getByRole("button", { name: /reset my password/ }).click();
+  const rating = page.getByRole("region", { name: "Run feedback" });
+  await expect(rating.getByRole("listitem")).toContainText(/Good\s*Annotation\s*Clear/);
+  await rating.getByRole("combobox", { name: "Annotation queue" }).selectOption("queue-2");
+  await rating.getByRole("button", { name: "Add to queue" }).click();
+  await expect(rating.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Queued for review in Billing escalations.");
+  await rating.getByRole("button", { name: "Add to queue" }).click();
+  await expect(rating.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Already in Billing escalations.");
+  expect(posted).toEqual([{ path: "/v1/annotation-queues/queue-2/items", body: { run_ids: ["run-1"] } }, { path: "/v1/annotation-queues/queue-2/items", body: { run_ids: ["run-1"] } }]);
+});
+
+test("online evaluation rules score live runs and can be paused", async ({ page }, testInfo) => {
+  let rules: Record<string, unknown>[] = [
+    { id: "oe-1", agent_id: "agent-1", name: "Mentions the settings page", scorer: "contains", expected: "Settings", model: null, sample_rate: 0.5, enabled: true, created_at: "2025-01-01T09:00:00", scored: 42, average_score: 0.8571 },
+  ];
+  const created: Body[] = [];
+  const patched: Body[] = [];
+  const queries: string[] = [];
+  await mock(page, (path, method, body, query) => {
+    if (path === "/v1/agents") return { data: [{ id: "agent-1", name: "Support bot" }, { id: "agent-2", name: "Researcher" }] };
+    if (path === "/v1/online-evals" && method === "POST") {
+      created.push(body);
+      const rule = { id: "oe-2", ...body, created_at: "2025-01-02T11:00:00", scored: 0, average_score: null };
+      rules = [...rules, rule];
+      return new Reply(201, rule);
+    }
+    if (path === "/v1/online-evals") { queries.push(query.toString()); return rules.filter(rule => !query.get("agent_id") || rule.agent_id === query.get("agent_id")); }
+    if (path === "/v1/online-evals/oe-1" && method === "PATCH") { patched.push(body); rules = rules.map(rule => rule.id === "oe-1" ? { ...rule, ...body } : rule); return rules[0]; }
+    if (path === "/v1/online-evals/oe-2" && method === "DELETE") { rules = rules.filter(rule => rule.id !== "oe-2"); return new Reply(204); }
+    if (path === "/v1/online-evals/oe-1/results") return [
+      { id: "fb-9", run_id: "run-17", score: 1, comment: null, source: "online:oe-1", created_at: "2025-01-02T10:40:00" },
+      { id: "fb-8", run_id: "run-16", score: 0, comment: "Output did not contain “Settings”.", source: "online:oe-1", created_at: "2025-01-02T10:31:00" },
+    ];
+  });
+  await connect(page); await go(page, "Evals");
+  const online = page.getByRole("region", { name: "Online evaluation" });
+  const rows = online.getByRole("row");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(1)).toContainText(/Mentions the settings page\s*oe-1\s*Support bot\s*Contains\s*50%\s*42\s*0\.86\s*Active/);
+  await online.getByRole("combobox", { name: "Agent to monitor" }).selectOption("agent-2");
+  await online.getByLabel("Rule name").fill("Polite and on topic");
+  await online.getByRole("combobox", { name: "Scoring method" }).selectOption("llm_judge");
+  await expect(online.getByLabel(/^Grading criteria/)).not.toHaveAttribute("required", "");
+  await online.getByLabel(/^Grading criteria/).fill("Answers the question politely without inventing policy.");
+  await expect(online.getByRole("combobox", { name: "Judge model" })).toHaveValue("local-model");
+  await online.getByLabel(/^Sample rate/).fill("0.25");
+  await online.getByRole("button", { name: "Create rule" }).click();
+  await expect(online.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Created rule Polite and on topic.");
+  expect(created).toEqual([{ agent_id: "agent-2", name: "Polite and on topic", scorer: "llm_judge", expected: "Answers the question politely without inventing policy.", model: "local-model", sample_rate: 0.25, enabled: true }]);
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(2)).toContainText(/Polite and on topic\s*oe-2\s*Researcher\s*LLM judge\s*25%\s*0\s*—\s*Active/);
+
+  await online.getByRole("button", { name: "Pause Mentions the settings page" }).click();
+  await expect(online.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Paused Mentions the settings page.");
+  await expect(rows.nth(1)).toContainText("Paused");
+  expect(patched).toEqual([{ enabled: false }]);
+  await online.getByRole("button", { name: "Show results for Mentions the settings page" }).click();
+  const results = online.getByRole("region", { name: "Results for Mentions the settings page" });
+  await expect(results.getByRole("listitem")).toHaveCount(2);
+  await expect(results.getByRole("listitem").nth(1)).toContainText("0.00run-16 Output did not contain “Settings”.");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("online-evals.png"), fullPage: true });
+  await fitsMobile(page);
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  await online.getByRole("combobox", { name: "Filter rules by agent" }).selectOption("agent-2");
+  await expect(rows).toHaveCount(2);
+  await online.getByRole("button", { name: "Delete rule Polite and on topic" }).click();
+  await online.getByRole("button", { name: "Delete rule", exact: true }).click();
+  await expect(online.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Deleted rule Polite and on topic.");
+  await expect(online).toContainText("No online evaluation rules for this agent yet.");
+  expect(queries.at(-1)).toBe("agent_id=agent-2");
+  expect(queries.filter(query => query === "agent_id=agent-2")).toHaveLength(2);
+});
+
+test("evaluations can pin an older dataset version, and datasets can be restored", async ({ page }, testInfo) => {
+  let dataset: Record<string, unknown> = { id: "ds-1", name: "Support answers", description: "Known good answers", item_count: 5, version: 3 };
+  let versions = [
+    { dataset_id: "ds-1", version: 3, item_count: 5, created_at: "2025-01-03T09:00:00" },
+    { dataset_id: "ds-1", version: 2, item_count: 4, created_at: "2025-01-02T09:00:00" },
+    { dataset_id: "ds-1", version: 1, item_count: 2, created_at: "2025-01-01T09:00:00" },
+  ];
+  const evalBodies: Body[] = [];
+  const restored: string[] = [];
+  await mock(page, (path, method, body) => {
+    if (path === "/v1/agents") return { data: [{ id: "agent-1", name: "Support bot" }] };
+    if (path === "/v1/datasets") return [dataset];
+    if (path === "/v1/datasets/ds-1/versions") return versions;
+    if (path.startsWith("/v1/datasets/ds-1/versions/") && path.endsWith("/restore") && method === "POST") {
+      restored.push(path);
+      versions = [{ dataset_id: "ds-1", version: 4, item_count: 2, created_at: "2025-01-04T09:00:00" }, ...versions];
+      dataset = { ...dataset, item_count: 2, version: 4 };
+      return dataset;
+    }
+    if (path === "/v1/evals" && method === "POST") {
+      evalBodies.push(body);
+      const results = [true, true, true, false].map((passed, index) => ({ index, input: `Question ${index + 1}`, expected: `Answer ${index + 1}`, output: passed ? `Answer ${index + 1}` : "I don't know.", score: passed ? 1 : 0, passed }));
+      return { id: "eval-1", status: "completed", score: 0.75, results, config: { scorer: "exact_match", agent_id: "agent-1", dataset_id: "ds-1", dataset_name: "Support answers", dataset_version: 2, cases: 4 }, created_at: "2025-01-04T10:00:00" };
+    }
+  });
+  await connect(page); await go(page, "Evals");
+  await page.getByRole("combobox", { name: "Dataset source" }).selectOption("ds-1");
+  await expect(page.getByText("Known good answers · 5 cases · version 3.")).toBeVisible();
+  const history = page.getByRole("region", { name: "Dataset versions" });
+  const picker = history.getByRole("combobox", { name: /^Dataset version/ });
+  await expect(picker.locator("option")).toHaveText(["Current (v3)", /^v2 · 4 cases · /, /^v1 · 2 cases · /]);
+  await picker.selectOption("2");
+  await page.getByRole("button", { name: "Run evaluation" }).click();
+  await expect(page.getByRole("region", { name: "Latest result" })).toContainText("Exact match · Agent Support bot · Dataset Support answers v2 · 4 cases");
+  expect(evalBodies).toEqual([{ dataset_id: "ds-1", dataset_version: 2, scorer: "exact_match", threshold: 1, agent_id: "agent-1" }]);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("dataset-versions.png"), fullPage: true });
+
+  await history.getByRole("button", { name: "Restore version 1" }).click();
+  await expect(page.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Restored Support answers to version 1 as a new version.");
+  expect(restored).toEqual(["/v1/datasets/ds-1/versions/1/restore"]);
+  await expect(picker).toHaveValue("");
+  await expect(picker.locator("option")).toHaveText(["Current (v4)", /^v3 · 5 cases/, /^v2 · 4 cases/, /^v1 · 2 cases/]);
+  await expect(page.getByText("Known good answers · 2 cases · version 4.")).toBeVisible();
+  await page.getByRole("button", { name: "Run evaluation" }).click();
+  await expect.poll(() => evalBodies.length).toBe(2);
+  expect(evalBodies[1]).toEqual({ dataset_id: "ds-1", scorer: "exact_match", threshold: 1, agent_id: "agent-1" });
+  await fitsMobile(page);
+});
+
+test("prompt experiments split traffic between versions and compare outcomes", async ({ page }, testInfo) => {
+  let experiments: Record<string, unknown>[] = [{
+    id: "exp-1", name: "Warmer greeting", prompt_name: "greeting", status: "running", created_at: "2025-01-02T09:00:00",
+    variants: [{ name: "control", ref: "production", weight: 1 }, { name: "warm", ref: "2", weight: 1 }],
+  }];
+  const created: Body[] = [];
+  const patched: Body[] = [];
+  const deleted: string[] = [];
+  await mock(page, (path, method, body) => {
+    if (path === "/v1/prompts") return { data: [{ id: "p1", name: "greeting", version: 1, template: "Hi {input}", labels: ["production"] }, { id: "p2", name: "greeting", version: 2, template: "Hello there, {input}! Lovely to see you.", labels: [] }] };
+    if (path === "/v1/experiments" && method === "POST") {
+      created.push(body);
+      const item = { id: "exp-2", ...body, status: "running", created_at: "2025-01-03T09:00:00" };
+      experiments = [item, ...experiments];
+      return new Reply(201, item);
+    }
+    if (path === "/v1/experiments") return experiments;
+    if (path === "/v1/experiments/exp-1" && method === "PATCH") { patched.push(body); experiments = experiments.map(item => item.id === "exp-1" ? { ...item, ...body } : item); return experiments.find(item => item.id === "exp-1"); }
+    if (path === "/v1/experiments/exp-1" && method === "DELETE") { deleted.push(path); experiments = experiments.filter(item => item.id !== "exp-1"); return new Reply(204); }
+    if (path === "/v1/experiments/exp-1/results") return {
+      experiment: experiments.find(item => item.id === "exp-1"),
+      variants: [{ name: "control", ref: "production", weight: 1, exposures: 120, scored: 96, average_score: 0.7125 }, { name: "warm", ref: "2", weight: 1, exposures: 118, scored: 90, average_score: 0.8333 }],
+    };
+  });
+  await connect(page); await go(page, "Prompts");
+  const panel = page.getByRole("region", { name: "Experiments" });
+  const rows = panel.getByRole("row");
+  await expect(rows.nth(1)).toContainText(/Warmer greeting\s*exp-1\s*greeting\s*control → production · warm → v2\s*running/);
+  await panel.getByRole("button", { name: "Show results for Warmer greeting" }).click();
+  const results = panel.getByRole("region", { name: "Results for Warmer greeting" });
+  await expect(results.getByRole("row")).toHaveCount(3);
+  await expect(results.getByRole("row").nth(1)).toContainText(/control\s*production\s*1\s*120\s*96\s*0\.71/);
+  await expect(results.getByRole("row").nth(2)).toContainText(/warm Leading\s*v2\s*1\s*118\s*90\s*0\.83/);
+
+  await panel.getByLabel("Experiment name").fill("Short vs long");
+  await expect(panel.getByRole("combobox", { name: "Prompt to test" })).toHaveValue("greeting");
+  await expect(panel).toContainText("available: v2, v1, production");
+  const variant = (n: number) => panel.getByRole("group", { name: `Variant ${n}`, exact: true });
+  await expect(variant(1).getByLabel("Reference")).toHaveValue("latest");
+  await variant(2).getByLabel("Reference").fill("v1");
+  await panel.getByRole("button", { name: "+ Add variant" }).click();
+  await variant(3).getByLabel("Name").fill("candidate");
+  await variant(3).getByLabel("Reference").fill("production");
+  await variant(3).getByLabel("Weight").fill("2");
+  await expect(panel).toContainText("Variant names must be unique.");
+  await expect(panel.getByRole("button", { name: "Create experiment" })).toBeDisabled();
+  await variant(3).getByLabel("Name").fill("concise");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("experiments.png"), fullPage: true });
+  await panel.getByRole("button", { name: "Create experiment" }).click();
+  await expect(panel.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Started experiment Short vs long.");
+  expect(created).toEqual([{ name: "Short vs long", prompt_name: "greeting", variants: [{ name: "control", ref: "latest", weight: 1 }, { name: "candidate", ref: "1", weight: 1 }, { name: "concise", ref: "production", weight: 2 }] }]);
+  await expect(variant(3)).toHaveCount(0);
+  await expect(rows.filter({ hasText: "Short vs long" })).toContainText("control → latest · candidate → v1 · concise → production");
+
+  await panel.getByRole("button", { name: "Stop Warmer greeting" }).click();
+  await expect(panel.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Stopped Warmer greeting.");
+  await expect(rows.filter({ hasText: "Warmer greeting" }).first()).toContainText("stopped");
+  await panel.getByRole("button", { name: "Start Warmer greeting" }).click();
+  await expect(panel.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Started Warmer greeting.");
+  expect(patched).toEqual([{ status: "stopped" }, { status: "running" }]);
+  await fitsMobile(page);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await panel.getByRole("button", { name: "Delete experiment Warmer greeting" }).click();
+  await panel.getByRole("button", { name: "Delete experiment", exact: true }).click();
+  await expect(panel.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Deleted experiment Warmer greeting.");
+  expect(deleted).toEqual(["/v1/experiments/exp-1"]);
+  await expect(rows.filter({ hasText: "Warmer greeting" })).toHaveCount(0);
+});
+
+test("admins manage signed webhooks, and anyone can manage alerts", async ({ page }, testInfo) => {
+  let hooks: Record<string, unknown>[] = [{ id: "wh-1", url: "https://hooks.example.com/si", events: ["run.failed", "alert.triggered"], enabled: true, last_status: 200, last_error: null, last_delivery_at: "2025-01-02T10:00:00", created_at: "2025-01-01T09:00:00" }];
+  let alerts: Record<string, unknown>[] = [{ id: "al-1", name: "Support bot failing", metric: "error_rate", agent_id: "agent-1", threshold: 0.2, window_minutes: 60, cooldown_minutes: 60, enabled: true, last_value: 0.05, last_checked_at: "2025-01-02T10:00:00", last_triggered_at: null, created_at: "2025-01-01T09:00:00" }];
+  const calls: { path: string; method: string; body: Body }[] = [];
+  await mock(page, (path, method, body) => {
+    if (method !== "GET") calls.push({ path, method, body });
+    if (path === "/v1/me") return { id: "key-admin", name: "Local admin", role: "admin", project_id: "project-1", project_name: "Default project" };
+    if (path === "/v1/usage") return USAGE;
+    if (path === "/v1/agents") return { data: [{ id: "agent-1", name: "Support bot" }] };
+    if (path === "/v1/webhooks" && method === "POST") {
+      const hook = { id: "wh-2", url: body?.url, events: body?.events, enabled: true, last_status: null, last_error: null, last_delivery_at: null, created_at: "2025-01-03T09:00:00" };
+      hooks = [hook, ...hooks];
+      return new Reply(201, { ...hook, secret: "whsec_example_only_shown_once" });
+    }
+    if (path === "/v1/webhooks") return hooks;
+    if (path === "/v1/webhooks/wh-2/test") {
+      hooks = hooks.map(hook => hook.id === "wh-2" ? { ...hook, last_status: 500, last_error: "Internal Server Error", last_delivery_at: "2025-01-03T09:01:00" } : hook);
+      return { delivered: false, status: 500, error: "Internal Server Error" };
+    }
+    if (path === "/v1/webhooks/wh-1/test") return { delivered: true, status: 200, error: null };
+    if (path === "/v1/webhooks/wh-1" && method === "PATCH") { hooks = hooks.map(hook => hook.id === "wh-1" ? { ...hook, ...body } : hook); return hooks.find(hook => hook.id === "wh-1"); }
+    if (path === "/v1/webhooks/wh-2" && method === "DELETE") { hooks = hooks.filter(hook => hook.id !== "wh-2"); return new Reply(204); }
+    if (path === "/v1/alerts" && method === "POST") {
+      const alert = { id: "al-2", agent_id: null, ...body, last_value: null, last_checked_at: null, last_triggered_at: null, created_at: "2025-01-03T09:00:00" };
+      alerts = [...alerts, alert];
+      return new Reply(201, alert);
+    }
+    if (path === "/v1/alerts") return alerts;
+    if (path === "/v1/alerts/al-1/check") {
+      alerts = alerts.map(alert => alert.id === "al-1" ? { ...alert, last_value: 0.35, last_checked_at: "2025-01-03T09:05:00", last_triggered_at: "2025-01-03T09:05:00" } : alert);
+      return { value: 0.35, fired: true, alert: alerts[0] };
+    }
+    if (path === "/v1/alerts/al-1" && method === "PATCH") { alerts = alerts.map(alert => alert.id === "al-1" ? { ...alert, ...body } : alert); return alerts[0]; }
+    if (path === "/v1/alerts/al-2" && method === "DELETE") { alerts = alerts.filter(alert => alert.id !== "al-2"); return new Reply(204); }
+  });
+  await connect(page); await go(page, "Settings");
+  const webhooks = page.getByRole("region", { name: "Webhooks" });
+  const hookRows = webhooks.getByRole("row");
+  await expect(hookRows.nth(1)).toContainText(/https:\/\/hooks\.example\.com\/si\s*run\.failed, alert\.triggered\s*Active\s*HTTP 200/);
+  await webhooks.getByLabel("Endpoint URL").fill("https://ops.example.com/si-events");
+  await webhooks.getByRole("checkbox", { name: /^Run failed/ }).uncheck();
+  await webhooks.getByRole("checkbox", { name: /^Evaluation completed/ }).check();
+  await webhooks.getByRole("checkbox", { name: /^Alert triggered/ }).check();
+  await webhooks.getByRole("button", { name: "Add webhook" }).click();
+  const secret = webhooks.getByRole("region", { name: "New webhook secret" });
+  await expect(secret.getByLabel("Copy this signing secret now. SI will not show it again.")).toHaveValue("whsec_example_only_shown_once");
+  await expect(hookRows).toHaveCount(3);
+  await expect(hookRows.nth(1)).toContainText(/ops\.example\.com\/si-events\s*eval\.completed, alert\.triggered\s*Active\s*Never/);
+  await webhooks.getByRole("button", { name: "Send test to https://ops.example.com/si-events" }).click();
+  await expect(webhooks.getByRole("alert")).toHaveText("Test delivery to https://ops.example.com/si-events failed with HTTP 500: Internal Server Error");
+  await expect(hookRows.nth(1)).toContainText(/HTTP 500.*Internal Server Error/);
+  await webhooks.getByRole("button", { name: "Send test to https://hooks.example.com/si" }).click();
+  await expect(webhooks.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Test delivered to https://hooks.example.com/si (HTTP 200).");
+  await webhooks.getByRole("button", { name: "Pause https://hooks.example.com/si" }).click();
+  await expect(hookRows.nth(2)).toContainText("Paused");
+
+  const alertPanel = page.getByRole("region", { name: "Alerts" });
+  const alertRows = alertPanel.getByRole("row");
+  await expect(alertRows.nth(1)).toContainText(/Support bot failing\s*Error rate over 20\.0% · Support bot · 60 min window\s*5\.0%\s*not fired\s*Active/);
+  await alertPanel.getByRole("button", { name: "Check Support bot failing now" }).click();
+  await expect(alertPanel.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Support bot failing fired: 35.0% is over 20.0%.");
+  await expect(alertRows.nth(1)).toContainText(/35\.0%\s*fired/);
+  await alertPanel.getByLabel("Alert name").fill("Daily model spend");
+  await alertPanel.getByRole("combobox", { name: "Metric" }).selectOption("cost");
+  await expect(alertPanel.getByRole("combobox", { name: "Agent" })).toBeDisabled();
+  await alertPanel.getByLabel(/^Threshold/).fill("25");
+  await alertPanel.getByLabel(/^Window/).fill("1440");
+  await alertPanel.getByRole("button", { name: "Create alert" }).click();
+  await expect(alertPanel.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Created alert Daily model spend.");
+  await expect(alertRows.nth(2)).toContainText(/Daily model spend\s*Cost over \$25\.00 · whole project · 1440 min window\s*—\s*not checked/);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("webhooks-alerts.png"), fullPage: true });
+  await fitsMobile(page);
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  await alertPanel.getByRole("button", { name: "Pause Support bot failing" }).click();
+  await expect(alertRows.nth(1)).toContainText("Paused");
+  await alertPanel.getByRole("button", { name: "Delete alert Daily model spend" }).click();
+  await alertPanel.getByRole("button", { name: "Delete alert", exact: true }).click();
+  await expect(alertRows).toHaveCount(2);
+  await secret.getByRole("button", { name: "I’ve stored it" }).click();
+  await expect(secret).toHaveCount(0);
+  await webhooks.getByRole("button", { name: "Delete webhook https://ops.example.com/si-events" }).click();
+  await webhooks.getByRole("button", { name: "Delete webhook", exact: true }).click();
+  await expect(hookRows).toHaveCount(2);
+  await expect(webhooks).not.toContainText("whsec_");
+  expect(calls).toEqual([
+    { path: "/v1/webhooks", method: "POST", body: { url: "https://ops.example.com/si-events", events: ["eval.completed", "alert.triggered"] } },
+    { path: "/v1/webhooks/wh-2/test", method: "POST", body: null },
+    { path: "/v1/webhooks/wh-1/test", method: "POST", body: null },
+    { path: "/v1/webhooks/wh-1", method: "PATCH", body: { enabled: false } },
+    { path: "/v1/alerts/al-1/check", method: "POST", body: null },
+    { path: "/v1/alerts", method: "POST", body: { name: "Daily model spend", metric: "cost", threshold: 25, window_minutes: 1440, cooldown_minutes: 60, enabled: true } },
+    { path: "/v1/alerts/al-1", method: "PATCH", body: { enabled: false } },
+    { path: "/v1/alerts/al-2", method: "DELETE", body: null },
+    { path: "/v1/webhooks/wh-2", method: "DELETE", body: null },
+  ]);
+});
+
+test("single sign-on link appears only when the API enables it", async ({ page }, testInfo) => {
+  await mock(page, path => {
+    if (path === "/v1/auth/sso") return { enabled: true, login_url: "http://localhost:8000/v1/auth/sso/login" };
+  });
+  await page.goto("/");
+  const link = page.getByRole("link", { name: "Sign in with SSO" });
+  await expect(link).toHaveAttribute("href", "http://localhost:8000/v1/auth/sso/login");
+  await page.screenshot({ path: testInfo.outputPath("sso.png"), fullPage: true });
+  await fitsMobile(page);
+});
+
+test("single sign-on stays hidden when disabled or unreachable", async ({ page }) => {
+  await mock(page, path => { if (path === "/v1/auth/sso") return { enabled: false, login_url: null }; });
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Use local dev key" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Sign in with SSO" })).toHaveCount(0);
+  await expect(page.getByRole("alert").filter({ hasText: "Single sign-on" })).toHaveCount(0);
+});
+
+test("a key returned by single sign-on is kept in memory and removed from the URL", async ({ page }) => {
+  await mock(page, path => {
+    if (path === "/v1/auth/sso") return { enabled: true, login_url: "http://localhost:8000/v1/auth/sso/login" };
+  });
+  await page.goto("/#si_key=si-local-development");
+  await expect(page.getByRole("button", { name: "Disconnect" })).toBeVisible();
+  await expect(page.getByLabel("API key", { exact: true })).toHaveValue("si-local-development");
+  // Loading models proves the key authenticates requests; mock() rejects any other Authorization header.
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("local-model");
+  expect(await page.evaluate(() => window.location.hash)).toBe("#playground");
+  expect(page.url()).not.toContain("si_key");
+  expect(await page.evaluate(() => ({ local: Object.keys(localStorage), session: Object.keys(sessionStorage) }))).toEqual({ local: [], session: [] });
+  await go(page, "Settings");
+  expect(await page.evaluate(() => window.location.hash)).toBe("#settings");
+  await page.goBack();
+  expect(page.url()).not.toContain("si_key");
+  await expect(page.getByRole("heading", { name: "Playground", level: 1 })).toBeVisible();
+});
+
+test("a single sign-on error is shown and removed from the URL", async ({ page }) => {
+  await mock(page);
+  await page.goto("/#si_error=Your%20account%20is%20not%20in%20an%20allowed%20group.");
+  await expect(page.getByRole("alert").filter({ hasText: "Single sign-on" })).toHaveText("Single sign-on failed: Your account is not in an allowed group.");
+  expect(page.url()).not.toContain("si_error");
+  await expect(page.getByRole("button", { name: "Connect", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Use local dev key" }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "Single sign-on" })).toHaveCount(0);
+});
+
+test("traces export as OpenTelemetry OTLP JSON", async ({ page }, testInfo) => {
+  const otlp = { resourceSpans: [{ resource: { attributes: [{ key: "service.name", value: { stringValue: "si" } }] }, scopeSpans: [{ scope: { name: "si" }, spans: [{ traceId: "5b8efff798038103d269b633813fc60c", spanId: "eee19b7ec3c1b174", name: "chat local-model", kind: 3, startTimeUnixNano: "1735812000000000000", endTimeUnixNano: "1735812000420000000", attributes: [{ key: "si.run_id", value: { stringValue: "run-1" } }] }] }] }] };
+  const queries: string[] = [];
+  await mock(page, (path, _method, _body, query) => {
+    if (path === "/v1/otel/traces") { queries.push(query.toString()); return otlp; }
+    if (path === "/v1/traces") return [{ id: "span-1", kind: "model", name: "chat local-model", run_id: "run-1", latency_ms: 420, tokens: 96, cost: 0.0004, created_at: "2025-01-02T10:00:00", inputs: {}, outputs: {} }];
+  });
+  await connect(page); await go(page, "Traces");
+  await page.getByLabel("Run ID").fill("run-1");
+  await page.getByRole("button", { name: "Apply filter" }).click();
+  await page.screenshot({ path: testInfo.outputPath("otlp-export.png"), fullPage: true });
+  const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: /^Export OTLP/ }).click()]);
+  expect(download.suggestedFilename()).toBe("si-traces-run-1.json");
+  const file = testInfo.outputPath("si-traces-run-1.json");
+  await download.saveAs(file);
+  const { readFile } = await import("node:fs/promises");
+  expect(JSON.parse(await readFile(file, "utf8"))).toEqual(otlp);
+  expect(queries).toEqual(["run_id=run-1&limit=1000"]);
 });

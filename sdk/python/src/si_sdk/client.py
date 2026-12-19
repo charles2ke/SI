@@ -307,6 +307,12 @@ class Client:
         params = {key: value for key, value in filters.items() if value is not None and value != ""}
         return self.request("GET", "/v1/traces", params=params or None)
 
+    def otlp_traces(self, run_id: str | None = None, limit: int | None = None) -> dict[str, Any]:
+        """Recent spans as an OTLP/HTTP JSON ``ExportTraceServiceRequest`` (up to 1000)."""
+        filters = {"run_id": run_id, "limit": limit}
+        params = {key: value for key, value in filters.items() if value is not None and value != ""}
+        return self.request("GET", "/v1/otel/traces", params=params or None)
+
     def prompts(self) -> Any:
         return self.request("GET", "/v1/prompts")
 
@@ -316,24 +322,109 @@ class Client:
     def create_prompt(self, name: str, template: str) -> Any:
         return self.request("POST", "/v1/prompts", json={"name": name, "template": template})
 
-    def render_prompt(self, name: str, version: int, variables: dict[str, Any]) -> Any:
+    def render_prompt(self, name: str, version: int | str, variables: dict[str, Any]) -> Any:
+        """``version`` is a number, ``"latest"`` or a label such as ``"production"``."""
         return self.request(
-            "POST", f"/v1/prompts/{_segment(name)}/{int(version)}/render",
+            "POST", f"/v1/prompts/{_segment(name)}/{_segment(str(version))}/render",
             json={"variables": variables},
         )
 
+    def prompt_labels(self, name: str) -> list[dict[str, Any]]:
+        return self.request("GET", f"/v1/prompts/{_segment(name)}/labels")
+
+    def set_prompt_label(self, name: str, label: str, version: int) -> dict[str, Any]:
+        """Point a label such as ``production`` at a version, moving it if already set."""
+        return self.request(
+            "POST", f"/v1/prompts/{_segment(name)}/labels",
+            json={"label": label, "version": version},
+        )
+
+    def delete_prompt_label(self, name: str, label: str) -> None:
+        self.request("DELETE", f"/v1/prompts/{_segment(name)}/labels/{_segment(label)}")
+
     def evaluate(
-        self, dataset: list[dict[str, Any]], scorer: str = "exact_match", **target: Any,
+        self, dataset: list[dict[str, Any]] | None = None, scorer: str = "exact_match",
+        **target: Any,
     ) -> dict[str, Any]:
-        return self.request("POST", "/v1/evals", json={
-            "dataset": dataset, "scorer": scorer, **target,
-        })
+        """Pass an inline ``dataset`` or a saved one with ``dataset_id=...``.
+
+        Pin a saved dataset's snapshot with ``dataset_version=...``; the current one is default.
+        """
+        body: dict[str, Any] = {"scorer": scorer, **target}
+        if dataset is not None:
+            body["dataset"] = dataset
+        return self.request("POST", "/v1/evals", json=body)
 
     def evals(self) -> Any:
         return self.request("GET", "/v1/evals")
 
     def get_eval(self, eval_id: str) -> dict[str, Any]:
         return self.request("GET", f"/v1/evals/{_segment(eval_id)}")
+
+    def datasets(self) -> list[dict[str, Any]]:
+        return self.request("GET", "/v1/datasets")
+
+    def get_dataset(self, dataset_id: str) -> dict[str, Any]:
+        return self.request("GET", f"/v1/datasets/{_segment(dataset_id)}")
+
+    def create_dataset(
+        self, name: str, items: list[dict[str, Any]], description: str = "",
+    ) -> dict[str, Any]:
+        return self.request("POST", "/v1/datasets", json={
+            "name": name, "description": description, "items": items,
+        })
+
+    def update_dataset(self, dataset_id: str, **changes: Any) -> dict[str, Any]:
+        return self.request("PATCH", f"/v1/datasets/{_segment(dataset_id)}", json=changes)
+
+    def add_dataset_items(self, dataset_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        return self.request(
+            "POST", f"/v1/datasets/{_segment(dataset_id)}/items", json={"items": items},
+        )
+
+    def delete_dataset(self, dataset_id: str) -> None:
+        self.request("DELETE", f"/v1/datasets/{_segment(dataset_id)}")
+
+    def dataset_versions(self, dataset_id: str) -> list[dict[str, Any]]:
+        """Snapshots of a dataset, newest first; evaluate one with ``dataset_version=...``."""
+        return self.request("GET", f"/v1/datasets/{_segment(dataset_id)}/versions")
+
+    def get_dataset_version(self, dataset_id: str, version: int) -> dict[str, Any]:
+        return self.request(
+            "GET", f"/v1/datasets/{_segment(dataset_id)}/versions/{_segment(str(version))}",
+        )
+
+    def restore_dataset_version(self, dataset_id: str, version: int) -> dict[str, Any]:
+        """Make an earlier snapshot current again, saved as a new version."""
+        return self.request(
+            "POST",
+            f"/v1/datasets/{_segment(dataset_id)}/versions/{_segment(str(version))}/restore",
+        )
+
+    def add_feedback(
+        self, run_id: str, score: float, comment: str | None = None,
+    ) -> dict[str, Any]:
+        """Score a run from 0 (bad) to 1 (good), optionally with a comment."""
+        body: dict[str, Any] = {"score": score}
+        if comment:
+            body["comment"] = comment
+        return self.request("POST", f"/v1/runs/{_segment(run_id)}/feedback", json=body)
+
+    def run_feedback(self, run_id: str) -> list[dict[str, Any]]:
+        return self.request("GET", f"/v1/runs/{_segment(run_id)}/feedback")
+
+    def feedback(self, agent_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"limit": limit}
+        if agent_id:
+            params["agent_id"] = agent_id
+        return self.request("GET", "/v1/feedback", params=params)
+
+    def delete_feedback(self, feedback_id: str) -> None:
+        self.request("DELETE", f"/v1/feedback/{_segment(feedback_id)}")
+
+    def analytics(self, days: int = 30) -> dict[str, Any]:
+        """Model calls, tokens, cost and latency by model and day, plus run and feedback totals."""
+        return self.request("GET", "/v1/analytics", params={"days": days})
 
     def api_keys(self) -> Any:
         return self.request("GET", "/v1/api-keys")
@@ -349,3 +440,167 @@ class Client:
 
     def revoke_api_key(self, key_id: str) -> None:
         self.request("DELETE", f"/v1/api-keys/{_segment(key_id)}")
+
+    def annotation_queues(self) -> list[dict[str, Any]]:
+        """Review queues with their pending, done and skipped counts."""
+        return self.request("GET", "/v1/annotation-queues")
+
+    def get_annotation_queue(self, queue_id: str) -> dict[str, Any]:
+        return self.request("GET", f"/v1/annotation-queues/{_segment(queue_id)}")
+
+    def create_annotation_queue(self, name: str, description: str = "") -> dict[str, Any]:
+        return self.request(
+            "POST", "/v1/annotation-queues", json={"name": name, "description": description},
+        )
+
+    def delete_annotation_queue(self, queue_id: str) -> None:
+        self.request("DELETE", f"/v1/annotation-queues/{_segment(queue_id)}")
+
+    def enqueue_annotations(self, queue_id: str, run_ids: list[str]) -> dict[str, Any]:
+        """Queue runs for review; runs already in the queue are skipped."""
+        return self.request(
+            "POST", f"/v1/annotation-queues/{_segment(queue_id)}/items",
+            json={"run_ids": run_ids},
+        )
+
+    def annotation_items(
+        self, queue_id: str, *, status: str | None = None, limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Queued runs, oldest first; ``status`` is pending, done or skipped."""
+        params: dict[str, Any] = {"limit": limit}
+        if status:
+            params["status"] = status
+        return self.request(
+            "GET", f"/v1/annotation-queues/{_segment(queue_id)}/items", params=params,
+        )
+
+    def next_annotation(self, queue_id: str) -> dict[str, Any]:
+        """The oldest pending item (``item`` is None when the queue is done) and pending count."""
+        return self.request("GET", f"/v1/annotation-queues/{_segment(queue_id)}/next")
+
+    def submit_annotation(
+        self, queue_id: str, item_id: str, score: float | None = None,
+        comment: str | None = None, *, skip: bool = False,
+    ) -> dict[str, Any]:
+        """Score a queued run from 0 to 1 (also saved as run feedback), or skip it."""
+        body: dict[str, Any] = {"skip": skip}
+        if score is not None:
+            body["score"] = score
+        if comment:
+            body["comment"] = comment
+        return self.request(
+            "POST", f"/v1/annotation-queues/{_segment(queue_id)}/items/{_segment(item_id)}",
+            json=body,
+        )
+
+    def online_evals(self, agent_id: str | None = None) -> list[dict[str, Any]]:
+        """Online evaluation rules with how many runs each scored and their average score."""
+        params = {"agent_id": agent_id} if agent_id else None
+        return self.request("GET", "/v1/online-evals", params=params)
+
+    def create_online_eval(
+        self, agent_id: str, name: str, scorer: str, expected: Any = None, **options: Any,
+    ) -> dict[str, Any]:
+        """Score a sample of the agent's completed runs; options: model, sample_rate, enabled."""
+        return self.request("POST", "/v1/online-evals", json={
+            "agent_id": agent_id, "name": name, "scorer": scorer, "expected": expected,
+            **options,
+        })
+
+    def update_online_eval(self, rule_id: str, **changes: Any) -> dict[str, Any]:
+        return self.request("PATCH", f"/v1/online-evals/{_segment(rule_id)}", json=changes)
+
+    def delete_online_eval(self, rule_id: str) -> None:
+        self.request("DELETE", f"/v1/online-evals/{_segment(rule_id)}")
+
+    def online_eval_results(self, rule_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        """The rule's scores, saved as run feedback, newest first."""
+        return self.request(
+            "GET", f"/v1/online-evals/{_segment(rule_id)}/results", params={"limit": limit},
+        )
+
+    def experiments(self) -> list[dict[str, Any]]:
+        return self.request("GET", "/v1/experiments")
+
+    def get_experiment(self, experiment_id: str) -> dict[str, Any]:
+        return self.request("GET", f"/v1/experiments/{_segment(experiment_id)}")
+
+    def create_experiment(
+        self, name: str, prompt_name: str, variants: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """A/B test prompt versions; each variant has a ``name``, ``ref`` and optional ``weight``."""
+        return self.request("POST", "/v1/experiments", json={
+            "name": name, "prompt_name": prompt_name, "variants": variants,
+        })
+
+    def update_experiment(self, experiment_id: str, status: str) -> dict[str, Any]:
+        """Set ``status`` to ``"running"`` or ``"stopped"``."""
+        return self.request(
+            "PATCH", f"/v1/experiments/{_segment(experiment_id)}", json={"status": status},
+        )
+
+    def delete_experiment(self, experiment_id: str) -> None:
+        self.request("DELETE", f"/v1/experiments/{_segment(experiment_id)}")
+
+    def render_experiment(
+        self, experiment_id: str, subject: str, variables: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Render the subject's variant; the same subject always gets the same variant."""
+        return self.request(
+            "POST", f"/v1/experiments/{_segment(experiment_id)}/render",
+            json={"subject": subject, "variables": variables or {}},
+        )
+
+    def record_experiment_outcome(
+        self, experiment_id: str, exposure_id: str, score: float,
+    ) -> dict[str, Any]:
+        """Score an exposure from 0 (bad) to 1 (good)."""
+        return self.request(
+            "POST",
+            f"/v1/experiments/{_segment(experiment_id)}/exposures/{_segment(exposure_id)}/outcome",
+            json={"score": score},
+        )
+
+    def experiment_results(self, experiment_id: str) -> dict[str, Any]:
+        """Exposures, scored outcomes and average score per variant."""
+        return self.request("GET", f"/v1/experiments/{_segment(experiment_id)}/results")
+
+    def webhooks(self) -> list[dict[str, Any]]:
+        """Admin only. Signing secrets are not included."""
+        return self.request("GET", "/v1/webhooks")
+
+    def create_webhook(self, url: str, events: list[str]) -> dict[str, Any]:
+        """Admin only. The returned signing ``secret`` is shown once; store it securely."""
+        return self.request("POST", "/v1/webhooks", json={"url": url, "events": events})
+
+    def update_webhook(self, webhook_id: str, **changes: Any) -> dict[str, Any]:
+        """Admin only. Change ``url``, ``events`` or ``enabled``."""
+        return self.request("PATCH", f"/v1/webhooks/{_segment(webhook_id)}", json=changes)
+
+    def delete_webhook(self, webhook_id: str) -> None:
+        self.request("DELETE", f"/v1/webhooks/{_segment(webhook_id)}")
+
+    def test_webhook(self, webhook_id: str) -> dict[str, Any]:
+        """Deliver a ``webhook.test`` event now; ``delivered`` reports the receiver's answer."""
+        return self.request("POST", f"/v1/webhooks/{_segment(webhook_id)}/test")
+
+    def alerts(self) -> list[dict[str, Any]]:
+        return self.request("GET", "/v1/alerts")
+
+    def create_alert(
+        self, name: str, metric: str, threshold: float, **options: Any,
+    ) -> dict[str, Any]:
+        """Options: agent_id, window_minutes, cooldown_minutes, enabled."""
+        return self.request("POST", "/v1/alerts", json={
+            "name": name, "metric": metric, "threshold": threshold, **options,
+        })
+
+    def update_alert(self, alert_id: str, **changes: Any) -> dict[str, Any]:
+        return self.request("PATCH", f"/v1/alerts/{_segment(alert_id)}", json=changes)
+
+    def delete_alert(self, alert_id: str) -> None:
+        self.request("DELETE", f"/v1/alerts/{_segment(alert_id)}")
+
+    def check_alert(self, alert_id: str) -> dict[str, Any]:
+        """Evaluate the rule now; a breach outside the cooldown fires ``alert.triggered``."""
+        return self.request("POST", f"/v1/alerts/{_segment(alert_id)}/check")

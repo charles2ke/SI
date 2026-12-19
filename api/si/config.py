@@ -59,6 +59,30 @@ class Settings:
     # Empty allows every configured provider; the gateway enforces the list.
     allowed_providers: tuple[str, ...] = field(default_factory=lambda: tuple(
         name.strip().lower() for name in _env("SI_ALLOWED_PROVIDERS").split(",") if name.strip()))
+    # Push spans to an OpenTelemetry collector (OTLP/HTTP JSON); empty disables pushing.
+    otlp_endpoint: str = field(default_factory=lambda: _env("SI_OTLP_ENDPOINT"))
+    otlp_headers: str = field(default_factory=lambda: _env("SI_OTLP_HEADERS"))
+    # Single sign-on with any OpenID Connect provider; empty issuer disables it.
+    oidc_issuer: str = field(default_factory=lambda: _env("SI_OIDC_ISSUER").rstrip("/"))
+    oidc_client_id: str = field(default_factory=lambda: _env("SI_OIDC_CLIENT_ID"))
+    oidc_client_secret: str = field(default_factory=lambda: _env("SI_OIDC_CLIENT_SECRET"))
+    oidc_redirect_uri: str = field(default_factory=lambda: _env("SI_OIDC_REDIRECT_URI"))
+    oidc_allowed_domains: tuple[str, ...] = field(default_factory=lambda: tuple(
+        domain.strip().lower() for domain in _env("SI_OIDC_ALLOWED_DOMAINS").split(",")
+        if domain.strip()))
+    oidc_admin_emails: tuple[str, ...] = field(default_factory=lambda: tuple(
+        email.strip().lower() for email in _env("SI_OIDC_ADMIN_EMAILS").split(",")
+        if email.strip()))
+    oidc_role: str = field(default_factory=lambda: _env("SI_OIDC_ROLE", "viewer").strip().lower())
+    oidc_project: str = field(default_factory=lambda: _env("SI_OIDC_PROJECT", "default"))
+    oidc_session_hours: int = field(default_factory=lambda: int(_env(
+        "SI_OIDC_SESSION_HOURS", "12")))
+    console_url: str = field(default_factory=lambda: _env(
+        "SI_CONSOLE_URL", "http://localhost:3000").rstrip("/"))
+
+    @property
+    def oidc_enabled(self) -> bool:
+        return bool(self.oidc_issuer)
 
     @property
     def production(self) -> bool:
@@ -73,12 +97,27 @@ class Settings:
             for name, value in (("SI_MAX_REQUEST_BYTES", self.max_request_bytes),
                                 ("SI_RETENTION_DAYS", self.retention_days),
                                 ("SI_DB_POOL_SIZE", self.db_pool_size),
-                                ("SI_AUDIT_RETENTION_DAYS", self.audit_retention_days))
+                                ("SI_AUDIT_RETENTION_DAYS", self.audit_retention_days),
+                                ("SI_OIDC_SESSION_HOURS", self.oidc_session_hours))
             if value < 0
         ]
         if unknown := sorted(set(self.allowed_providers) - set(PROVIDERS)):
             found.append(f"SI_ALLOWED_PROVIDERS names unknown providers: {', '.join(unknown)}; "
                          f"use {', '.join(PROVIDERS)}")
+        if self.oidc_enabled:
+            missing = [name for name, value in (
+                ("SI_OIDC_CLIENT_ID", self.oidc_client_id),
+                ("SI_OIDC_CLIENT_SECRET", self.oidc_client_secret),
+                ("SI_OIDC_REDIRECT_URI", self.oidc_redirect_uri)) if not value]
+            if missing:
+                found.append(f"SI_OIDC_ISSUER requires {', '.join(missing)}")
+            if self.oidc_role not in ("admin", "developer", "viewer"):
+                found.append("SI_OIDC_ROLE must be admin, developer or viewer")
+            if not self.oidc_issuer.startswith("https://") and self.production:
+                found.append("SI_OIDC_ISSUER must use https in production")
+            if not (self.oidc_allowed_domains or self.oidc_admin_emails):
+                found.append("SI_OIDC_ISSUER requires SI_OIDC_ALLOWED_DOMAINS or "
+                             "SI_OIDC_ADMIN_EMAILS so not every account can sign in")
         if not self.production:
             return found
         if self.bootstrap_key == DEMO_KEY or len(self.bootstrap_key) < MIN_SECRET_LENGTH:

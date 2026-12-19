@@ -139,9 +139,177 @@ class PromptVersion(Base, Scoped):
     template: Mapped[str] = mapped_column(Text)
 
 
+class PromptLabel(Base, Scoped):
+    """A movable pointer such as ``production`` to one version of a named prompt."""
+
+    __tablename__ = "prompt_labels"
+    __table_args__ = (UniqueConstraint("project_id", "name", "label"),)
+    name: Mapped[str] = mapped_column(String(200))
+    label: Mapped[str] = mapped_column(String(50))
+    version: Mapped[int] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Feedback(Base, Scoped):
+    """A human or programmatic score for a run, from 0 (bad) to 1 (good)."""
+
+    __tablename__ = "feedback"
+    __table_args__ = (Index("ix_feedback_project_created", "project_id", "created_at"),)
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id"), index=True)
+    key_id: Mapped[str] = mapped_column(String(36))
+    score: Mapped[float] = mapped_column(Float)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # "user", "annotation" or "online:<rule id>" for automatic online evaluation.
+    source: Mapped[str] = mapped_column(String(80), default="user", server_default="user")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Dataset(Base, Scoped):
+    """A reusable list of evaluation cases ({"input", "expected"})."""
+
+    __tablename__ = "datasets"
+    name: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+    items: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class DatasetVersion(Base, Scoped):
+    """An immutable snapshot of a dataset's cases, taken whenever they change."""
+
+    __tablename__ = "dataset_versions"
+    __table_args__ = (UniqueConstraint("dataset_id", "version"),)
+    dataset_id: Mapped[str] = mapped_column(ForeignKey("datasets.id"), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    items: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class AnnotationQueue(Base, Scoped):
+    """A list of runs waiting for human review."""
+
+    __tablename__ = "annotation_queues"
+    name: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class AnnotationItem(Base, Scoped):
+    __tablename__ = "annotation_items"
+    __table_args__ = (
+        UniqueConstraint("queue_id", "run_id"),
+        Index("ix_annotation_items_queue_status", "queue_id", "status"),
+    )
+    queue_id: Mapped[str] = mapped_column(ForeignKey("annotation_queues.id"))
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id"), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewer_key_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class OnlineEvalRule(Base, Scoped):
+    """Scores a sample of an agent's live runs as they complete."""
+
+    __tablename__ = "online_eval_rules"
+    agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    scorer: Mapped[str] = mapped_column(String(30))
+    expected: Mapped[Any] = mapped_column(JSON, nullable=True)
+    model: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    sample_rate: Mapped[float] = mapped_column(Float, default=1.0)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class OnlineEvalClaim(Base):
+    """A rule/run pair claimed before its online evaluation is performed."""
+
+    __tablename__ = "online_eval_claims"
+    rule_id: Mapped[str] = mapped_column(
+        ForeignKey("online_eval_rules.id", ondelete="CASCADE"), primary_key=True
+    )
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    token: Mapped[str] = mapped_column(String(36))
+    claimed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    completed: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class Experiment(Base, Scoped):
+    """A prompt A/B test: weighted variants, each a version or label of one prompt."""
+
+    __tablename__ = "experiments"
+    name: Mapped[str] = mapped_column(String(200))
+    prompt_name: Mapped[str] = mapped_column(String(200))
+    variants: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(20), default="running")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class ExperimentExposure(Base, Scoped):
+    __tablename__ = "experiment_exposures"
+    __table_args__ = (
+        Index("ix_experiment_exposures_experiment", "experiment_id", "variant"),
+        UniqueConstraint("experiment_id", "subject", "variant", "version",
+                         name="uq_experiment_exposures_identity"),
+    )
+    experiment_id: Mapped[str] = mapped_column(ForeignKey("experiments.id"))
+    variant: Mapped[str] = mapped_column(String(50))
+    version: Mapped[int] = mapped_column(Integer)
+    subject: Mapped[str] = mapped_column(String(200))
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Webhook(Base, Scoped):
+    """An HTTPS endpoint that receives signed event notifications."""
+
+    __tablename__ = "webhooks"
+    url: Mapped[str] = mapped_column(String(2000))
+    events: Mapped[list[str]] = mapped_column(JSON, default=list)
+    secret: Mapped[str] = mapped_column(String(100))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    last_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_delivery_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class AlertRule(Base, Scoped):
+    """Fires an ``alert.triggered`` webhook when a metric crosses a threshold."""
+
+    __tablename__ = "alert_rules"
+    name: Mapped[str] = mapped_column(String(200))
+    metric: Mapped[str] = mapped_column(String(40))
+    agent_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    threshold: Mapped[float] = mapped_column(Float)
+    window_minutes: Mapped[int] = mapped_column(Integer, default=60)
+    cooldown_minutes: Mapped[int] = mapped_column(Integer, default=60)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    last_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_triggered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class Span(Base, Scoped):
     __tablename__ = "spans"
-    __table_args__ = (Index("ix_spans_project_created", "project_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_spans_project_created", "project_id", "created_at"),
+        Index("ix_spans_otlp_pending", "otlp_exported", "created_at", "id"),
+    )
     run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     kind: Mapped[str] = mapped_column(String(50))
     name: Mapped[str] = mapped_column(String(200))
@@ -151,6 +319,9 @@ class Span(Base, Scoped):
     tokens: Mapped[int] = mapped_column(Integer, default=0)
     cost: Mapped[float] = mapped_column(Float, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    otlp_exported: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
 
 
 class EvalRun(Base, Scoped):

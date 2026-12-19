@@ -16,6 +16,8 @@ RUN_STATUSES = [
     "queued", "running", "waiting_approval", "cancelling",
     "completed", "failed", "interrupted", "cancelled",
 ]
+WEBHOOK_EVENTS = ["run.completed", "run.failed", "eval.completed", "alert.triggered", "*"]
+ALERT_METRICS = ["error_rate", "negative_feedback_rate", "cost", "avg_latency_ms"]
 
 
 def agent_options(command: argparse.ArgumentParser) -> None:
@@ -31,6 +33,18 @@ def agent_options(command: argparse.ArgumentParser) -> None:
     collections.add_argument("--no-collections", action="store_const", const=[],
                              dest="collection_ids")
     command.add_argument("--max-steps", type=int)
+
+
+def enabled_option(command: argparse.ArgumentParser) -> None:
+    toggle = command.add_mutually_exclusive_group()
+    toggle.add_argument("--enable", action="store_const", const=True, dest="enabled")
+    toggle.add_argument("--disable", action="store_const", const=False, dest="enabled")
+
+
+def expected_option(command: argparse.ArgumentParser) -> None:
+    expected = command.add_mutually_exclusive_group()
+    expected.add_argument("--expected", help="Expected text, or llm_judge grading criteria")
+    expected.add_argument("--expected-json", help="Expected value as JSON, e.g. a JSON schema")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -49,11 +63,19 @@ def parser() -> argparse.ArgumentParser:
     audit.add_argument("--resource", dest="resource_id")
     audit.add_argument("--before", metavar="ENTRY_ID", help="Older entries; pass the last id seen")
     audit.add_argument("--limit", type=int, default=100)
+    analytics = commands.add_parser(
+        "analytics", help="Model calls, tokens, cost and latency by model and day")
+    analytics.add_argument("--days", type=int, default=30, help="Window in days (1-365)")
     traces = commands.add_parser("traces", help="List recent trace spans")
     traces.add_argument("--run", dest="run_id")
     traces.add_argument("--kind", help="Span kind, e.g. model, tool, gateway, embedding, request")
     traces.add_argument("--before", metavar="SPAN_ID", help="Older spans; pass the last id seen")
     traces.add_argument("--limit", type=int, help="At most this many spans (1-500)")
+    otlp = traces.add_subparsers(dest="action").add_parser(
+        "otlp", help="Export recent spans as OTLP/HTTP JSON")
+    otlp.add_argument("--run-id", dest="otlp_run_id", metavar="RUN_ID")
+    otlp.add_argument("--limit", dest="otlp_limit", type=int, metavar="LIMIT", help="At most this many spans (1-1000)")
+    otlp.add_argument("--output", type=Path, help="Write to this file instead of stdout")
     chat = commands.add_parser("chat")
     chat.add_argument("input")
     chat.add_argument("--model", default="mock")
@@ -112,6 +134,10 @@ def parser() -> argparse.ArgumentParser:
     listing.add_argument("--limit", type=int, default=50)
     for action in ("get", "approve", "reject", "cancel"):
         runs.add_parser(action).add_argument("run_id")
+    rate = runs.add_parser("feedback", help="Score a run from 0 (bad) to 1 (good)")
+    rate.add_argument("run_id")
+    rate.add_argument("--score", type=float, required=True)
+    rate.add_argument("--comment")
     events = runs.add_parser("events", help="Stream run events as JSON lines")
     events.add_argument("run_id")
     events.add_argument("--after", type=int, help="Only events after this event index")
@@ -119,6 +145,14 @@ def parser() -> argparse.ArgumentParser:
     resume.add_argument("run_id")
     resume.add_argument("--no-wait", action="store_true")
     resume.add_argument("--timeout", type=float, default=120)
+
+    feedback = commands.add_parser("feedback", help="Review run feedback")
+    feedbacks = feedback.add_subparsers(dest="action", required=True)
+    recent = feedbacks.add_parser("list", help="Recent feedback, newest first")
+    recent.add_argument("--agent")
+    recent.add_argument("--run", dest="run_id", help="All feedback for one run")
+    recent.add_argument("--limit", type=int, default=100)
+    feedbacks.add_parser("delete").add_argument("feedback_id")
 
     memories = commands.add_parser("memory", help="Browse and forget conversation memory")
     memory = memories.add_subparsers(dest="action", required=True)
@@ -158,18 +192,154 @@ def parser() -> argparse.ArgumentParser:
     source.add_argument("--file", type=Path)
     render = prompts.add_parser("render")
     render.add_argument("name")
-    render.add_argument("version", type=int)
+    render.add_argument("version", help="Version number, latest, or a label")
     render.add_argument("--var", action="append", default=[], metavar="KEY=VALUE")
+
+    prompts.add_parser("labels").add_argument("name")
+    label = prompts.add_parser("label", help="Point a label such as production at a version")
+    label.add_argument("name")
+    label.add_argument("label")
+    label.add_argument("version", type=int)
+    unlabel = prompts.add_parser("unlabel")
+    unlabel.add_argument("name")
+    unlabel.add_argument("label")
+
+    datasets = commands.add_parser("dataset", help="Saved evaluation datasets")
+    dataset = datasets.add_subparsers(dest="action", required=True)
+    dataset.add_parser("list")
+    dataset.add_parser("get").add_argument("dataset_id")
+    save = dataset.add_parser("create", help="Save a JSON list of {input, expected} cases")
+    save.add_argument("name")
+    save.add_argument("--file", type=Path, required=True)
+    save.add_argument("--description", default="")
+    extend = dataset.add_parser("add", help="Append cases from a JSON file")
+    extend.add_argument("dataset_id")
+    extend.add_argument("--file", type=Path, required=True)
+    dataset.add_parser("delete").add_argument("dataset_id")
+    dataset.add_parser("versions", help="A dataset's snapshots, newest first").add_argument(
+        "dataset_id")
+    for action, text in (("version", "Show one snapshot"),
+                         ("restore", "Make a snapshot current again, as a new version")):
+        snapshot = dataset.add_parser(action, help=text)
+        snapshot.add_argument("dataset_id")
+        snapshot.add_argument("version", type=int)
+
+    queues = commands.add_parser("annotation", help="Annotation queues for reviewing runs")
+    queue = queues.add_subparsers(dest="action", required=True)
+    queue.add_parser("list")
+    queue.add_parser("get").add_argument("queue_id")
+    open_queue = queue.add_parser("create")
+    open_queue.add_argument("name")
+    open_queue.add_argument("--description", default="")
+    queue.add_parser("delete", help="Delete a queue and its items").add_argument("queue_id")
+    enqueue = queue.add_parser("add", help="Queue runs for review")
+    enqueue.add_argument("queue_id")
+    enqueue.add_argument("run_ids", nargs="+", metavar="RUN_ID")
+    items = queue.add_parser("items", help="Queued runs, oldest first")
+    items.add_argument("queue_id")
+    items.add_argument("--status", choices=["pending", "done", "skipped"])
+    items.add_argument("--limit", type=int, default=100)
+    queue.add_parser("next", help="The oldest pending item").add_argument("queue_id")
+    review = queue.add_parser("submit", help="Score a queued run from 0 to 1, or skip it")
+    review.add_argument("queue_id")
+    review.add_argument("item_id")
+    verdict = review.add_mutually_exclusive_group(required=True)
+    verdict.add_argument("--score", type=float)
+    verdict.add_argument("--skip", action="store_true")
+    review.add_argument("--comment")
+
+    online = commands.add_parser("online-eval", help="Score a sample of live runs")
+    online_evals = online.add_subparsers(dest="action", required=True)
+    online_evals.add_parser("list").add_argument("--agent")
+    rule = online_evals.add_parser("create")
+    rule.add_argument("agent_id")
+    rule.add_argument("name")
+    rule.add_argument("--scorer", required=True, choices=SCORERS)
+    expected_option(rule)
+    rule.add_argument("--model", help="LLM-judge model")
+    rule.add_argument("--sample-rate", type=float, help="Fraction of runs to score (0-1)")
+    rule.add_argument("--disabled", action="store_true")
+    change = online_evals.add_parser("update", help="Change only the given fields")
+    change.add_argument("rule_id")
+    change.add_argument("--name")
+    expected_option(change)
+    change.add_argument("--model")
+    change.add_argument("--sample-rate", type=float)
+    enabled_option(change)
+    online_evals.add_parser("delete").add_argument("rule_id")
+    scores = online_evals.add_parser("results", help="The rule's scores, newest first")
+    scores.add_argument("rule_id")
+    scores.add_argument("--limit", type=int, default=100)
+
+    experiments = commands.add_parser("experiment", help="A/B test prompt versions")
+    experiment = experiments.add_subparsers(dest="action", required=True)
+    experiment.add_parser("list")
+    for action in ("get", "start", "stop", "delete", "results"):
+        experiment.add_parser(action).add_argument("experiment_id")
+    trial = experiment.add_parser("create")
+    trial.add_argument("name")
+    trial.add_argument("--prompt", required=True)
+    trial.add_argument("--variant", action="append", required=True, metavar="NAME=REF[:WEIGHT]",
+                       help="Repeat for each variant; REF is a version, latest, or a label")
+    assign = experiment.add_parser("render", help="Render the subject's variant")
+    assign.add_argument("experiment_id")
+    assign.add_argument("subject", help="A stable id such as a user or session id")
+    assign.add_argument("--var", action="append", default=[], metavar="KEY=VALUE")
+    outcome = experiment.add_parser("outcome", help="Score an exposure from 0 to 1")
+    outcome.add_argument("experiment_id")
+    outcome.add_argument("exposure_id")
+    outcome.add_argument("--score", type=float, required=True)
+
+    hooks = commands.add_parser("webhook", help="Signed event deliveries (admin keys)")
+    hook = hooks.add_subparsers(dest="action", required=True)
+    hook.add_parser("list")
+    subscribe = hook.add_parser("create", help="Its signing secret is printed only once")
+    subscribe.add_argument("url")
+    subscribe.add_argument("--event", action="append", required=True, choices=WEBHOOK_EVENTS,
+                           dest="events", help="Repeat for each event")
+    retarget = hook.add_parser("update", help="Change only the given fields")
+    retarget.add_argument("webhook_id")
+    retarget.add_argument("--url")
+    retarget.add_argument("--event", action="append", choices=WEBHOOK_EVENTS, dest="events")
+    enabled_option(retarget)
+    for action in ("delete", "test"):
+        hook.add_parser(action).add_argument("webhook_id")
+
+    alerts = commands.add_parser("alert", help="Threshold alerts on run and cost metrics")
+    alert = alerts.add_subparsers(dest="action", required=True)
+    alert.add_parser("list")
+    watch = alert.add_parser("create")
+    watch.add_argument("name")
+    watch.add_argument("--metric", required=True, choices=ALERT_METRICS)
+    watch.add_argument("--threshold", type=float, required=True)
+    watch.add_argument("--agent", help="Only this agent's runs (not for cost or latency)")
+    watch.add_argument("--window-minutes", type=int)
+    watch.add_argument("--cooldown-minutes", type=int)
+    watch.add_argument("--disabled", action="store_true")
+    tune = alert.add_parser("update", help="Change only the given fields")
+    tune.add_argument("alert_id")
+    tune.add_argument("--name")
+    tune.add_argument("--threshold", type=float)
+    tune.add_argument("--window-minutes", type=int)
+    tune.add_argument("--cooldown-minutes", type=int)
+    enabled_option(tune)
+    for action in ("delete", "check"):
+        alert.add_parser(action).add_argument("alert_id")
 
     evaluations = commands.add_parser("eval").add_subparsers(dest="action", required=True)
     evaluations.add_parser("list")
     evaluations.add_parser("get").add_argument("eval_id")
     evaluate = evaluations.add_parser("run")
-    evaluate.add_argument("dataset", type=Path)
+    evaluate.add_argument("dataset", type=Path, nargs="?", help="JSON cases; or use --dataset-id")
+    evaluate.add_argument("--dataset-id", help="Evaluate a saved dataset")
+    evaluate.add_argument("--dataset-version", type=int,
+                          help="Saved dataset snapshot; defaults to the current version")
     target = evaluate.add_mutually_exclusive_group(required=True)
     target.add_argument("--agent")
     target.add_argument("--prompt")
-    evaluate.add_argument("--version", type=int, help="Prompt version; defaults to the latest")
+    pinned = evaluate.add_mutually_exclusive_group()
+    pinned.add_argument("--version", type=int, help="Prompt version; defaults to the latest")
+    pinned.add_argument("--label", help="Prompt label, e.g. production")
     evaluate.add_argument("--model", default="mock", help="Prompt evaluation and LLM-judge model")
     evaluate.add_argument("--scorer", default="exact_match", choices=SCORERS)
     evaluate.add_argument("--threshold", type=float, default=1)
@@ -208,6 +378,57 @@ def agent_fields(args: argparse.Namespace) -> dict[str, Any]:
     return fields
 
 
+def cases(path: Path) -> list[dict[str, Any]]:
+    items: Any = json.loads(path.read_text())
+    if not isinstance(items, list):
+        raise ValueError(f"{path} must contain a JSON list of cases")  # noqa: TRY004
+    return items
+
+
+def given(**fields: Any) -> dict[str, Any]:
+    """Only the fields set on the command line."""
+    return {name: value for name, value in fields.items() if value is not None}
+
+
+def changes(**fields: Any) -> dict[str, Any]:
+    values = given(**fields)
+    if not values:
+        raise ValueError("Nothing to update: pass at least one field flag")
+    return values
+
+
+def expected(args: argparse.Namespace) -> dict[str, Any]:
+    if args.expected_json is not None:
+        return {"expected": json.loads(args.expected_json)}
+    return given(expected=args.expected)
+
+
+def variants(specs: list[str]) -> list[dict[str, Any]]:
+    """Parse NAME=REF[:WEIGHT] experiment variants."""
+    parsed = []
+    for spec in specs:
+        name, separator, ref = spec.partition("=")
+        ref, colon, weight = ref.partition(":")
+        if not separator or not name or not ref or (colon and not weight):
+            raise ValueError(f"--variant expects NAME=REF[:WEIGHT], got {spec!r}")
+        variant: dict[str, Any] = {"name": name, "ref": ref}
+        if colon:
+            variant["weight"] = float(weight)
+        parsed.append(variant)
+    return parsed
+
+
+def export_otlp(client: Client, args: argparse.Namespace) -> None:
+    traces = client.otlp_traces(args.otlp_run_id, args.otlp_limit)
+    if args.output is None:
+        show(traces)
+        return
+    args.output.write_text(json.dumps(traces, indent=2))
+    count = sum(len(scope.get("spans", [])) for resource in traces.get("resourceSpans", [])
+                for scope in resource.get("scopeSpans", []))
+    print(f"Wrote {count} spans to {args.output}", file=sys.stderr)
+
+
 def report_run(run: dict[str, Any]) -> int:
     """Print the run; exit 2 when it needs a human or did not finish successfully."""
     show(run)
@@ -224,12 +445,18 @@ def report_run(run: dict[str, Any]) -> int:
 def evaluate(client: Client, args: argparse.Namespace) -> int:
     if not 0 <= args.threshold <= 1:
         raise ValueError("Threshold must be between 0 and 1")
-    dataset = json.loads(args.dataset.read_text())
+    dataset = json.loads(args.dataset.read_text()) if args.dataset else None
     target: dict[str, Any] = {"agent_id": args.agent} if args.agent else {
         "prompt_name": args.prompt,
     }
+    if args.dataset_id:
+        target["dataset_id"] = args.dataset_id
+    if args.dataset_version is not None:
+        target["dataset_version"] = args.dataset_version
     if args.version is not None:
         target["prompt_version"] = args.version
+    if args.label:
+        target["prompt_label"] = args.label
     result = client.evaluate(dataset, args.scorer, model=args.model, threshold=args.threshold,
                              **target)
     show(result)
@@ -246,6 +473,7 @@ def execute(client: Client, args: argparse.Namespace) -> int:
         ("audit", None): lambda: client.audit(
             action=args.action_prefix, key_id=args.key_id, resource_id=args.resource_id,
             before=args.before, limit=args.limit),
+        ("analytics", None): lambda: client.analytics(args.days),
         ("traces", None): lambda: client.traces(args.run_id, args.kind, before=args.before,
                                                 limit=args.limit),
         ("ingest", None): lambda: client.ingest(args.collection, args.file),
@@ -265,6 +493,9 @@ def execute(client: Client, args: argparse.Namespace) -> int:
                                              session_id=args.session, limit=args.limit),
         ("run", "get"): lambda: client.get_run(args.run_id),
         ("run", "cancel"): lambda: client.cancel_run(args.run_id),
+        ("run", "feedback"): lambda: client.add_feedback(args.run_id, args.score, args.comment),
+        ("feedback", "list"): lambda: client.run_feedback(args.run_id) if args.run_id
+        else client.feedback(args.agent, args.limit),
         ("memory", "sessions"): lambda: client.memory_sessions(args.limit),
         ("memory", "list"): lambda: client.memory(args.session_id, limit=args.limit),
         ("memory", "add"): lambda: client.remember(args.session_id, args.content,
@@ -278,11 +509,87 @@ def execute(client: Client, args: argparse.Namespace) -> int:
             args.name, args.template if args.template is not None else args.file.read_text()),
         ("prompt", "render"): lambda: client.render_prompt(args.name, args.version,
                                                            variables(args.var)),
+        ("prompt", "labels"): lambda: client.prompt_labels(args.name),
+        ("prompt", "label"): lambda: client.set_prompt_label(args.name, args.label, args.version),
+        ("dataset", "list"): client.datasets,
+        ("dataset", "get"): lambda: client.get_dataset(args.dataset_id),
+        ("dataset", "create"): lambda: client.create_dataset(
+            args.name, cases(args.file), args.description),
+        ("dataset", "add"): lambda: client.add_dataset_items(args.dataset_id, cases(args.file)),
+        ("dataset", "versions"): lambda: client.dataset_versions(args.dataset_id),
+        ("dataset", "version"): lambda: client.get_dataset_version(args.dataset_id, args.version),
+        ("dataset", "restore"): lambda: client.restore_dataset_version(args.dataset_id,
+                                                                      args.version),
         ("eval", "list"): client.evals,
         ("eval", "get"): lambda: client.get_eval(args.eval_id),
+        ("annotation", "list"): client.annotation_queues,
+        ("annotation", "get"): lambda: client.get_annotation_queue(args.queue_id),
+        ("annotation", "create"): lambda: client.create_annotation_queue(args.name,
+                                                                        args.description),
+        ("annotation", "add"): lambda: client.enqueue_annotations(args.queue_id, args.run_ids),
+        ("annotation", "items"): lambda: client.annotation_items(
+            args.queue_id, status=args.status, limit=args.limit),
+        ("annotation", "next"): lambda: client.next_annotation(args.queue_id),
+        ("annotation", "submit"): lambda: client.submit_annotation(
+            args.queue_id, args.item_id, args.score, args.comment, skip=args.skip),
+        ("online-eval", "list"): lambda: client.online_evals(args.agent),
+        ("online-eval", "create"): lambda: client.create_online_eval(
+            args.agent_id, args.name, args.scorer, **expected(args),
+            **given(model=args.model, sample_rate=args.sample_rate,
+                    enabled=False if args.disabled else None)),
+        ("online-eval", "update"): lambda: client.update_online_eval(args.rule_id, **changes(
+            name=args.name, model=args.model, sample_rate=args.sample_rate, enabled=args.enabled,
+            **expected(args))),
+        ("online-eval", "results"): lambda: client.online_eval_results(args.rule_id, args.limit),
+        ("experiment", "list"): client.experiments,
+        ("experiment", "get"): lambda: client.get_experiment(args.experiment_id),
+        ("experiment", "create"): lambda: client.create_experiment(
+            args.name, args.prompt, variants(args.variant)),
+        ("experiment", "start"): lambda: client.update_experiment(args.experiment_id, "running"),
+        ("experiment", "stop"): lambda: client.update_experiment(args.experiment_id, "stopped"),
+        ("experiment", "render"): lambda: client.render_experiment(
+            args.experiment_id, args.subject, variables(args.var)),
+        ("experiment", "outcome"): lambda: client.record_experiment_outcome(
+            args.experiment_id, args.exposure_id, args.score),
+        ("experiment", "results"): lambda: client.experiment_results(args.experiment_id),
+        ("webhook", "list"): client.webhooks,
+        ("webhook", "update"): lambda: client.update_webhook(args.webhook_id, **changes(
+            url=args.url, events=args.events, enabled=args.enabled)),
+        ("alert", "list"): client.alerts,
+        ("alert", "create"): lambda: client.create_alert(
+            args.name, args.metric, args.threshold, **given(
+                agent_id=args.agent, window_minutes=args.window_minutes,
+                cooldown_minutes=args.cooldown_minutes,
+                enabled=False if args.disabled else None)),
+        ("alert", "update"): lambda: client.update_alert(args.alert_id, **changes(
+            name=args.name, threshold=args.threshold, window_minutes=args.window_minutes,
+            cooldown_minutes=args.cooldown_minutes, enabled=args.enabled)),
+        ("alert", "check"): lambda: client.check_alert(args.alert_id),
+    }
+    deleted: dict[tuple[str, str | None], tuple[Callable[[str], None], str, str]] = {
+        ("annotation", "delete"): (client.delete_annotation_queue, "annotation queue", "queue_id"),
+        ("online-eval", "delete"): (client.delete_online_eval, "online eval", "rule_id"),
+        ("experiment", "delete"): (client.delete_experiment, "experiment", "experiment_id"),
+        ("webhook", "delete"): (client.delete_webhook, "webhook", "webhook_id"),
+        ("alert", "delete"): (client.delete_alert, "alert", "alert_id"),
     }
     if command in printed:
         show(printed[command]())
+    elif command in deleted:
+        remove, noun, field = deleted[command]
+        remove(getattr(args, field))
+        print(f"Deleted {noun} {getattr(args, field)}", file=sys.stderr)
+    elif command == ("traces", "otlp"):
+        export_otlp(client, args)
+    elif command == ("webhook", "create"):
+        show(client.create_webhook(args.url, args.events))
+        print("Store the signing secret now; SI will not show it again.", file=sys.stderr)
+    elif command == ("webhook", "test"):
+        result = client.test_webhook(args.webhook_id)
+        show(result)
+        if not result["delivered"]:
+            print(f"si: webhook {args.webhook_id} delivery failed", file=sys.stderr)
+            return 1
     elif command == ("chat", None):
         if args.stream:
             for chunk in client.stream(args.input, args.model):
@@ -296,6 +603,15 @@ def execute(client: Client, args: argparse.Namespace) -> int:
     elif command == ("collection", "delete-document"):
         client.delete_document(args.collection_id, args.document_id)
         print(f"Deleted document {args.document_id}", file=sys.stderr)
+    elif command == ("feedback", "delete"):
+        client.delete_feedback(args.feedback_id)
+        print(f"Deleted feedback {args.feedback_id}", file=sys.stderr)
+    elif command == ("prompt", "unlabel"):
+        client.delete_prompt_label(args.name, args.label)
+        print(f"Removed label {args.label} from {args.name}", file=sys.stderr)
+    elif command == ("dataset", "delete"):
+        client.delete_dataset(args.dataset_id)
+        print(f"Deleted dataset {args.dataset_id}", file=sys.stderr)
     elif command == ("memory", "delete"):
         client.delete_memory(args.memory_id)
         print(f"Deleted memory {args.memory_id}", file=sys.stderr)
@@ -327,8 +643,13 @@ def execute(client: Client, args: argparse.Namespace) -> int:
 def main() -> int:
     root = parser()
     args = root.parse_args()
-    if args.command == "eval" and args.action == "run" and args.agent and args.version is not None:
-        root.error("--version applies only to --prompt evaluations")
+    if args.command == "eval" and args.action == "run":
+        if args.agent and (args.version is not None or args.label):
+            root.error("--version and --label apply only to --prompt evaluations")
+        if (args.dataset is None) == (args.dataset_id is None):
+            root.error("pass exactly one of DATASET or --dataset-id")
+        if args.dataset_version is not None and args.dataset_id is None:
+            root.error("--dataset-version applies only to --dataset-id")
     try:
         with Client(args.api_url, args.api_key) as client:
             return execute(client, args)

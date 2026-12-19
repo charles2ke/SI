@@ -1,5 +1,12 @@
 export type Row = Record<string, unknown>;
 
+export class ApiError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 export class Api {
   constructor(public key: string, public base = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "")) {}
 
@@ -22,7 +29,7 @@ export class Api {
       const retry = response.status === 429 ? response.headers.get("Retry-After") : null;
       // Server errors carry the request ID that operators can find in the API logs.
       const id = response.status >= 500 ? response.headers.get("X-Request-ID") : null;
-      throw new Error(`API ${response.status}: ${detail}${retry && /^\d+$/.test(retry) ? ` (retry after ${retry}s)` : ""}${id ? ` (request ${id})` : ""}`);
+      throw new ApiError(response.status, `API ${response.status}: ${detail}${retry && /^\d+$/.test(retry) ? ` (retry after ${retry}s)` : ""}${id ? ` (request ${id})` : ""}`);
     }
     return response;
   }

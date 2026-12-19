@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 
 from si.config import settings
-from si.db import Agent, Audit, Memory, Run, Span
+from si.db import Agent, Audit, Feedback, Memory, Run, Span
 from si.retention import _purge_runs, purge
 
 
@@ -52,6 +52,11 @@ def test_purge_removes_only_expired_records(database, monkeypatch):
             Audit(id="ancient-audit", project_id="test-one", key_id="k", action="a",
                   created_at=old - timedelta(days=400)),
         ])
+        session.flush()
+        session.add_all([
+            Feedback(id="old-feedback", project_id="test-one", run_id="old-done", key_id="k", score=1),
+            Feedback(id="new-feedback", project_id="test-one", run_id="new-done", key_id="k", score=0),
+        ])
         session.commit()
     assert purge(replace(settings, retention_days=0, audit_retention_days=0), database) == {
         "spans": 0, "runs": 0, "memories": 0, "audits": 0}
@@ -63,3 +68,4 @@ def test_purge_removes_only_expired_records(database, monkeypatch):
         assert set(session.scalars(select(Span.id))) == {"new-span"}
         assert set(session.scalars(select(Memory.id))) == {"old-long"}
         assert set(session.scalars(select(Audit.id))) == {"old-audit"}
+        assert set(session.scalars(select(Feedback.id))) == {"new-feedback"}

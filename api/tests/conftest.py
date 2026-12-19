@@ -9,6 +9,7 @@ from sqlalchemy.pool import StaticPool
 from si.auth import hash_key
 from si.db import APIKey, Base, Project, get_session
 from si.main import app
+from si.otel import ExportLock
 from si.quotas import get_redis
 
 
@@ -33,6 +34,9 @@ class FakeRedis:
 
     async def set(self, key, value, **kwargs):
         self.values[key] = value
+
+    async def getdel(self, key):
+        return self.values.pop(key, None)
 
     async def eval(self, script, count, *args):
         if count == 1:
@@ -70,6 +74,8 @@ def database():
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory() as session:
         session.add_all([Project(id="test-one", name="One"), Project(id="test-two", name="Two")])
+        if session.get(ExportLock, 1) is None:
+            session.add(ExportLock(id=1))
         session.flush()
         session.add_all([
             APIKey(id="admin-key", project_id="test-one", name="admin", key_hash=hash_key("admin"), role="admin"),

@@ -108,6 +108,13 @@ uv run --project sdk/python si whoami               # this key's name, role and 
 uv run --project sdk/python si usage                # budgets and per-minute limits
 uv run --project sdk/python si key create "CI" --role viewer --expires-in-days 90  # admin; printed once
 uv run --project sdk/python si audit --action api_key.        # admin; newest first
+uv run --project sdk/python si run feedback RUN_ID --score 1 --comment "Correct"  # 0 (bad) to 1 (good)
+uv run --project sdk/python si feedback list --agent AGENT_ID  # or --run RUN_ID; delete
+uv run --project sdk/python si analytics --days 7     # calls, tokens, cost, latency by model and day
+uv run --project sdk/python si prompt label greeting production 3  # pin a version; or labels, unlabel
+uv run --project sdk/python si prompt render greeting production --var name=Ada  # by label or latest
+uv run --project sdk/python si dataset create "Regression" --file examples/eval.json  # or list, get, add, delete
+uv run --project sdk/python si eval run --dataset-id DATASET_ID --prompt greeting --label production
 ```
 
 `si --help` and `si COMMAND --help` list every command, including `get`/`delete`
@@ -122,6 +129,106 @@ runs (filter by `agent_id`, `status` or `session_id`); `POST /v1/runs/{id}/cance
 stops a run and `POST /v1/runs/{id}/resume` requeues an interrupted one. See the
 [run lifecycle](docs/architecture.md#run-lifecycle).
 
+### Feedback, prompt labels, datasets and analytics
+
+- **Run feedback.** `POST /v1/runs/{id}/feedback` records a 0–1 score and optional
+  comment; `GET /v1/feedback?agent_id=` lists recent ratings with the run input. The
+  console rates finished runs with 👍/👎 and can add a run's input and output to a
+  saved dataset.
+- **Prompt labels.** `POST /v1/prompts/{name}/labels` points a label such as
+  `production` at a version (moving it if already set). Render with
+  `POST /v1/prompts/{name}/{version|label|latest}/render`, so deploying a prompt
+  version is a label move, not a code change. Labels start with a lowercase letter;
+  `latest` is reserved.
+- **Saved datasets.** `/v1/datasets` stores up to 1,000 `{input, expected}` cases.
+  `POST /v1/evals` accepts `dataset_id` instead of an inline `dataset`, and
+  `prompt_label` instead of `prompt_version`; the eval records which were used.
+- **Usage analytics.** `GET /v1/analytics?days=30` (1–365) totals model calls,
+  tokens, cost and latency by model and by UTC day, plus run outcomes and feedback.
+  It counts `gateway` and `embedding` spans, so agent model calls (which go through
+  the gateway) are counted once. Cost is SI's estimate; check it against provider billing.
+
+### Review, online evaluation, experiments and notifications
+
+- **Annotation queues.** `/v1/annotation-queues` collects runs for people to review.
+  `POST /v1/annotation-queues/{id}/items` adds runs, `GET .../next` returns the oldest
+  pending run, and `POST .../items/{item_id}` scores (0–1, with a comment) or skips it.
+  Each score is also stored as run feedback with `source: "annotation"`. Any number of
+  reviewers can work one queue; each item is reviewed once.
+- **Online evaluation.** `/v1/online-evals` attaches a scorer (`exact_match`, `contains`,
+  `regex`, `json_schema` or `llm_judge` with grading criteria) to an agent with a
+  `sample_rate`. When a run completes, the worker scores a deterministic sample of runs
+  and stores each score as feedback with `source: "online:<rule id>"`. LLM-judge rules
+  call the gateway, so they count against project budgets.
+- **Prompt A/B experiments.** `/v1/experiments` splits traffic between prompt versions or
+  labels by weight. `POST /v1/experiments/{id}/render {subject, variables}` assigns the
+  subject (for example a user id) to a variant deterministically, renders that prompt and
+  records an exposure; report outcomes with `POST .../exposures/{exposure_id}/outcome` and
+  compare variants with `GET .../results`. The results show counts and averages only; SI
+  does not compute statistical significance.
+- **Dataset versioning.** Every change to a saved dataset's cases creates a new version.
+  `GET /v1/datasets/{id}/versions` lists them, `POST .../versions/{v}/restore` makes an old
+  one current again (as a new version), and `POST /v1/evals` accepts `dataset_version`
+  to evaluate against a fixed snapshot.
+- **Webhooks.** Admins register receivers with `/v1/webhooks` for `run.completed`,
+  `run.failed`, `eval.completed`, `alert.triggered` or `*`. Deliveries come from the worker
+  and are signed: `X-SI-Signature` is `sha256=` + hex HMAC-SHA256 of
+  `"<X-SI-Timestamp>.<body>"` with the secret shown once at creation
+  (`si_sdk.verify_webhook` checks it). Receiver hosts must be in `HTTP_ALLOWED_HOSTS`
+  and resolve to public addresses. Each event is attempted once; the last status is shown
+  on the webhook, and `POST /v1/webhooks/{id}/test` sends a test event. Run payloads
+  include input and output only when `SI_TRACE_CONTENT` is on.
+- **Alerts.** `/v1/alerts` watches `error_rate` or `negative_feedback_rate` (score below
+  0.5) for the project or one agent, or project-wide `cost` or `avg_latency_ms` of model
+  calls, over a window. The worker checks rules every 5 minutes (`POST /v1/alerts/{id}/check`
+  checks now) and sends `alert.triggered` webhooks, at most once per cooldown.
+- **OpenTelemetry export.** `GET /v1/otel/traces?run_id=` returns spans as OTLP/HTTP JSON.
+  Set `SI_OTLP_ENDPOINT` (and optionally `SI_OTLP_HEADERS`, `k=v,k2=v2`) for the worker to
+  push new spans every minute to any OTLP collector (Jaeger, Tempo, Honeycomb, Datadog…).
+  Export is at least once: a crash after collector acceptance can cause duplicates. The first
+  push after upgrading replays retained spans, including those previously covered by the old
+  Redis cursor. Permanently rejected batches are skipped; transient failures are retried.
+  Spans of one run share a trace id; spans are flat, without parent links.
+- **Single sign-on.** Set the `SI_OIDC_*` variables to let people sign in to the console
+  with any OpenID Connect provider (Okta, Entra ID, Google, Keycloak…). Sign-in uses the
+  authorization code flow with PKCE and issues a short-lived API key named `SSO: <email>`
+  with the configured role, recorded in the audit log. Only emails in
+  `SI_OIDC_ADMIN_EMAILS` (admin) or `SI_OIDC_ALLOWED_DOMAINS` (`SI_OIDC_ROLE`) may sign in.
+  The ID token comes straight from the provider's token endpoint over TLS, so SI validates
+  its claims (issuer, audience, expiry, nonce) but not its signature, as OpenID Connect
+  Core 1.0 §3.1.3.7 permits. SSO keys belong to one project (`SI_OIDC_PROJECT`); there is
+  no per-user account model beyond the key name.
+
+### Workflow Builder integration
+
+[`integrations/workflowbuilder`](integrations/workflowbuilder/README.md) adds SI nodes to the open-source [Workflow Builder](https://github.com/synergycodes/workflowbuilder): palette items for the editor and Temporal executors that call the SI API (agents, prompts, chat, search, evals and more). Build it with `pnpm install && pnpm build` in that directory. It has unit tests with a mocked API; it has not been run inside a real editor or Temporal worker.
+
+### Compared with similar platforms
+
+SI was compared with the feature areas that LLM-ops platforms such as Langfuse,
+LangSmith, Helicone, Dify, PromptLayer and Braintrust commonly offer. This table
+summarises SI's coverage. It is not a detailed per-product comparison.
+
+| Capability | SI |
+|---|---|
+| Model gateway, routing, fallback, caching, budgets | Yes |
+| Tracing with tokens, cost and latency | Yes |
+| Usage analytics by model and day | Yes (`/v1/analytics`, Traces tab) |
+| Prompt versioning | Yes |
+| Prompt labels for deployment (`production`, `staging`) | Yes |
+| Evaluations with deterministic and LLM-judge scorers | Yes |
+| Saved evaluation datasets, built from production runs | Yes |
+| User feedback on runs | Yes |
+| Agents with tools, approvals, memory and RAG | Yes |
+| Audit log, RBAC, expiring keys, retention | Yes |
+| Annotation queues, multi-reviewer labelling | Yes (Annotations tab) |
+| Online evaluation of live traffic | Yes (sampled, per agent) |
+| Prompt A/B experiments and dataset versioning | Yes (no significance testing) |
+| Webhooks and alerts | Yes (signed webhooks; single attempt, no retries) |
+| OpenTelemetry export | Yes (OTLP/HTTP JSON pull and push) |
+| SSO and per-user identity | SSO with OpenID Connect; identity is per short-lived key |
+| Visual workflow builder | Through the open-source [Workflow Builder](https://github.com/synergycodes/workflowbuilder); see [integrations/workflowbuilder](integrations/workflowbuilder/README.md). SI has no built-in editor |
+
 ## Layers
 
 | Layer | Location | MVP implementation |
@@ -129,8 +236,8 @@ stops a run and `POST /v1/runs/{id}/resume` requeues an interrupted one. See the
 | Models | `api/si/models` | Mock, OpenAI, Anthropic, Gemini, Amazon Ergo, OpenAI-compatible REST adapters; policies, retries/fallback, tool calls, schemas, usage |
 | Context | `api/si/rag` | txt/md/pdf/html ingestion tracked per document, overlapping chunks, 64-dimensional embeddings, vector + full-text RRF, URL connector, reranker seam |
 | Agents | `api/si/agents` | Persisted definitions, tool catalog, bounded tool loop, session/long-term memory, approvals, cancel/resume, MCP client, ARQ jobs |
-| Developer tools | `sdk/python`, `web` | SDK/CLI, streaming playground with options, agent editor and run controls, knowledge upload/URL import/search/document management, memory browser, settings (usage, expiring keys, audit log), prompt versions, filtered and paged traces, evals |
-| Observability | `api/si/tracing`, `api/si/evals` | Persisted spans/results, request IDs, JSON request logs, exact/contains/regex/schema/LLM-judge scorers |
+| Developer tools | `sdk/python`, `web` | SDK/CLI, streaming playground with options, agent editor and run controls with feedback, knowledge upload/URL import/search/document management, memory browser, settings (usage, expiring keys, audit log), prompt versions and labels, usage analytics, filtered and paged traces, evals with saved datasets |
+| Observability | `api/si/tracing`, `api/si/evals` | Persisted spans/results, request IDs, JSON request logs, usage analytics, run feedback, exact/contains/regex/schema/LLM-judge scorers |
 | Governance | `api/si/guardrails`, auth/quotas, `api/si/retention.py` | Regex PII and secret redaction, injection/block filters, HMAC-hashed expiring project keys/RBAC, queryable audit log, retention, Redis limits/budgets/cache, usage reporting |
 
 See [architecture](docs/architecture.md) and
@@ -166,6 +273,10 @@ changing the env value does not revoke previously issued keys.
 | `SI_TRACE_CONTENT` | `false` keeps prompts, responses, tool data and search queries out of trace spans (default `true`) |
 | `SI_RETENTION_DAYS`, `SI_AUDIT_RETENTION_DAYS` | Days to keep traces, finished runs and short-term memories / audit entries (default `0` keeps them) |
 | `SI_DB_POOL_SIZE`, `SI_DB_MAX_OVERFLOW` | Postgres connections per API or worker process (default 5, plus 10 overflow) |
+| `SI_OTLP_ENDPOINT`, `SI_OTLP_HEADERS` | OTLP/HTTP collector the worker pushes spans to (`/v1/traces` is appended), and its headers as `k=v,k2=v2` |
+| `SI_OIDC_ISSUER`, `SI_OIDC_CLIENT_ID`, `SI_OIDC_CLIENT_SECRET`, `SI_OIDC_REDIRECT_URI` | Enable [single sign-on](#review-online-evaluation-experiments-and-notifications); the redirect URI is `<API URL>/v1/auth/sso/callback` |
+| `SI_OIDC_ALLOWED_DOMAINS`, `SI_OIDC_ADMIN_EMAILS`, `SI_OIDC_ROLE` | Who may sign in: emails in allowed domains get `SI_OIDC_ROLE` (default `viewer`); listed emails get `admin` |
+| `SI_OIDC_PROJECT`, `SI_OIDC_SESSION_HOURS`, `SI_CONSOLE_URL` | Project for SSO keys (default `default`), their lifetime (default 12 hours), and the console URL to return to |
 
 Embeddings default to deterministic 64-dimensional mock vectors, even if chat
 provider keys are configured. They support the demo, not semantic search quality.
@@ -349,10 +460,10 @@ deployment without reissuing keys, set `SI_KEY_HASH_SECRET` to the current
 - **Privacy.** `SI_TRACE_CONTENT=false` keeps prompts, responses, tool arguments and
   results, and search queries out of trace spans, which still record names, timing,
   tokens and cost. Runs, memories, documents and evaluation results still hold content.
-  `SI_RETENTION_DAYS` deletes spans, finished runs (with their spans) and short-term
+  `SI_RETENTION_DAYS` deletes spans, finished runs (with their spans and feedback) and short-term
   memories older than that many days; `SI_AUDIT_RETENTION_DAYS` deletes audit entries.
   The worker purges hourly in batches; `docker compose exec worker python -m si.retention`
-  purges now. Agents, prompts, documents, evaluations and long-term memories are kept
+  purges now. Agents, prompts, datasets, documents, evaluations and long-term memories are kept
   until deleted.
 - **Limits.** Request bodies over `SI_MAX_REQUEST_BYTES` (8 MiB) get 413; document
   uploads allow 11 MiB. `/health` is liveness; `/health/ready` checks Postgres and

@@ -61,7 +61,8 @@ Alembic creates the schema and pgvector extension. Startup validates configurati
 (`SI_ENV=production` refuses demo or missing secrets), then migrates and bootstraps
 under a Postgres advisory lock, so replicas that start together take turns. Migration
 `0005` indexes runs, spans and audit entries by project and creation time for the
-newest-first listings and retention. Each upload or URL import is a
+newest-first listings and retention. Migration `0006` adds run feedback, prompt
+labels and saved evaluation datasets. Each upload or URL import is a
 document that owns its chunks, so removing a document removes its passages; chunks
 ingested before migration `0004` have no document and are deleted with their
 collection. Chunks store 64-dimensional vectors; Postgres combines cosine similarity
@@ -101,7 +102,7 @@ check and SSE polling run their database work in the thread pool; other async
 endpoints still query the database directly. The run queue reuses one Redis connection
 pool. `SI_TRACE_CONTENT=false` replaces span content
 (messages, responses, tool data, search queries) with `{"redacted": true}`.
-`si.retention` deletes expired spans, finished runs, short-term memories and audit
+`si.retention` deletes expired spans, finished runs (and their feedback), short-term memories and audit
 entries per project in batches of 5,000, hourly from the worker when a retention
 window is set.
 
@@ -161,18 +162,49 @@ prefixes. Agent definitions that name unknown tools are rejected with 422.
 `limit` (default and maximum 500); pass the last span's id as `before` for older ones.
 Every authenticated API call records a `request` span with its request ID.
 
-Prompts are append-only versions with plain variable substitution. Evals store
+Prompts are append-only versions with plain variable substitution. Labels such as
+`production` point at one version each and can be moved; rendering accepts a version
+number, a label or `latest`. Evals store
 per-case actual output and scores, plus the configuration they ran with (target,
-scorer, threshold, model and case count) and their creation time; list them with
+scorer, threshold, model, case count, and any saved dataset or prompt label) and
+their creation time; saved datasets are copied into the eval when it runs, so later
+dataset edits do not change past results; list them with
 `GET /v1/evals`. Each case passes when its score reaches the threshold; CI gating
 on the overall score lives in the CLI, which sends its `--threshold` so both agree.
 LLM-judge scores are model-dependent, so deterministic scorers are preferred for
-regression gates. Traces are database records; an external OpenTelemetry collector
-is optional future deployment integration, not required to run the MVP.
+regression gates. Traces are database records; `GET /v1/otel/traces` exports them as
+OTLP/HTTP JSON, and with `SI_OTLP_ENDPOINT` set the worker pushes new spans to a
+collector every minute, advancing a Redis cursor only after the collector accepts a batch.
+Saved datasets keep every version of their cases (`dataset_versions`); evals can pin one.
+
+## Follow-up work after a run
+
+When a run completes or fails, the API or worker queues a `process_run` job only if the
+project has a matching webhook or an enabled online evaluation rule for the agent. That
+job scores a deterministic sample of completed runs (`sha256(rule id, run id)` against the
+rule's `sample_rate`), stores each score as feedback once, then delivers `run.completed`
+or `run.failed` webhooks. Webhook deliveries use the same public-host allowlist and
+DNS checks as HTTP tools, are signed with a per-webhook secret, and are attempted once.
+An `alert` cron checks alert rules every 5 minutes. Prompt experiments assign subjects
+to variants with `sha256(experiment id, subject)`, so assignment is stable without
+storing a lookup table; exposures and outcomes are stored per subject and variant.
+
+Annotation queue reviews and online scores are both stored as `feedback` rows, marked by
+`source` (`user`, `annotation` or `online:<rule id>`), so analytics and datasets treat
+them alike.
+
+Single sign-on uses the OpenID Connect authorization code flow with PKCE. The state,
+nonce and code verifier are kept in Redis for 10 minutes and used once. A successful
+sign-in creates an expiring API key and returns it to the console in the URL fragment,
+which browsers do not send to servers.
 
 ## Deliberate limits
 
-- No fine-tuning, hosted GPU provisioning, visual workflow builder, or enterprise SSO.
+- No fine-tuning or hosted GPU provisioning. SI has no built-in visual workflow editor;
+  it integrates with the open-source Workflow Builder instead (`integrations/workflowbuilder`).
+- SSO issues project-scoped API keys; there are no per-user accounts, SCIM or SAML.
+  ID-token signatures are not verified (the token comes directly from the provider over TLS).
+- Webhooks are attempted once, without retries or a delivery log.
 - Mock vectors are repeatable but not meaningful semantic embeddings.
 - Prices/token estimates require operator verification against provider billing.
 - No distributed workflow exactly-once guarantee; persisted observations and
