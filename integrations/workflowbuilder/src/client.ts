@@ -36,7 +36,7 @@ export class SiApiError extends Error {
   }
 }
 
-/** The request never produced an HTTP response: DNS, connection refused, reset, or timeout. */
+/** A request or response body failed due to a network error or timeout. */
 export class SiNetworkError extends Error {
   readonly method: string;
   readonly path: string;
@@ -86,6 +86,7 @@ export class SiClient {
     if (body !== undefined) headers['Content-Type'] = 'application/json';
 
     let response: Response;
+    let text: string;
     try {
       response = await fetch(`${this.baseUrl}${path}`, {
         method,
@@ -93,12 +94,12 @@ export class SiClient {
         body: body === undefined ? undefined : JSON.stringify(body),
         signal,
       });
+      text = await response.text();
     } catch (error) {
       if (options.signal?.aborted) throw options.signal.reason ?? error;
       throw new SiNetworkError(method, path, error);
     }
 
-    const text = await response.text();
     if (!response.ok) {
       throw new SiApiError(response.status, errorDetail(text, response.statusText), method, path);
     }

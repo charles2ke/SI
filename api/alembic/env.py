@@ -1,6 +1,7 @@
-from alembic import context
 from sqlalchemy import text
 
+from alembic import context
+from si import otel  # noqa: F401 - register exporter metadata
 from si.db import Base, engine, hold_startup_lock
 
 if context.is_offline_mode():

@@ -375,7 +375,19 @@ export const siEval: PaletteItem<typeof evalSchema> = {
       { type: 'VariableText', scope: evalScope('properties.agentId'), label: 'Agent id', rule: showForTarget('agent') },
       { type: 'VariableText', scope: evalScope('properties.promptName'), label: 'Prompt name', rule: showForTarget('prompt') },
       { type: 'VariableText', scope: evalScope('properties.promptLabel'), label: 'Prompt label (optional)', rule: showForTarget('prompt') },
-      { type: 'VariableText', scope: evalScope('properties.model'), label: 'Model (optional)', rule: showForTarget('prompt') },
+      { type: 'VariableText', scope: evalScope('properties.model'), label: 'Model (prompt and LLM judge, optional)', rule: showForTarget('prompt') },
+      {
+        type: 'VariableText',
+        scope: evalScope('properties.model'),
+        label: 'Judge model (optional)',
+        rule: {
+          effect: 'SHOW',
+          condition: {
+            scope: '#',
+            schema: { properties: { target: { const: 'agent' }, scorer: { const: 'llm_judge' } }, required: ['target', 'scorer'] },
+          },
+        },
+      },
       { type: 'Text', scope: evalScope('properties.threshold'), label: 'Pass threshold (0-1)' },
     ],
   },

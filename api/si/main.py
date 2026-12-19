@@ -50,6 +50,7 @@ from si.db import (
     ExperimentExposure,
     Feedback,
     Memory,
+    OnlineEvalClaim,
     OnlineEvalRule,
     Project,
     PromptLabel,
@@ -587,6 +588,10 @@ def delete_agent(agent_id: str, session: DB, key: Key):
         Feedback.run_id.in_(select(Run.id).where(Run.agent_id == item.id))))
     session.execute(delete(AnnotationItem).where(
         AnnotationItem.run_id.in_(select(Run.id).where(Run.agent_id == item.id))))
+    session.execute(delete(OnlineEvalClaim).where(or_(
+        OnlineEvalClaim.rule_id.in_(select(OnlineEvalRule.id).where(
+            OnlineEvalRule.agent_id == item.id)),
+        OnlineEvalClaim.run_id.in_(select(Run.id).where(Run.agent_id == item.id)))))
     session.execute(delete(OnlineEvalRule).where(OnlineEvalRule.agent_id == item.id))
     session.execute(delete(Run).where(Run.agent_id == item.id))
     session.delete(item)
@@ -839,6 +844,8 @@ async def approve(run_id: str, body: Approval, session: DB, key: Key, redis: Red
 @app.post("/v1/runs/{run_id}/feedback", status_code=201)
 def create_feedback(run_id: str, body: FeedbackCreate, session: DB, key: Key):
     run = owned(session, Run, run_id, key.project_id)
+    if run.status not in {"completed", "failed", "cancelled"}:
+        raise HTTPException(409, "Feedback can only be submitted for a final run")
     item = Feedback(project_id=key.project_id, run_id=run.id, key_id=key.id,
                     score=body.score, comment=body.comment)
     session.add(item)
@@ -1158,9 +1165,16 @@ def snapshot(session: Session, item: Dataset) -> None:
 
 @app.get("/v1/datasets")
 def datasets(session: DB, key: Key):
-    return [dataset_summary(item) for item in session.scalars(
-        select(Dataset).where(Dataset.project_id == key.project_id)
-        .order_by(Dataset.created_at.desc(), Dataset.id.desc()))]
+    rows = session.execute(
+        select(Dataset.id, Dataset.project_id, Dataset.name, Dataset.description, Dataset.version,
+               Dataset.created_at, Dataset.updated_at, func.json_array_length(Dataset.items))
+        .where(Dataset.project_id == key.project_id)
+        .order_by(Dataset.created_at.desc(), Dataset.id.desc())
+    ).all()
+    return [{"id": identity, "project_id": project_id, "name": name, "description": description,
+             "version": version, "created_at": jsonable_encoder(created_at),
+             "updated_at": jsonable_encoder(updated_at), "item_count": item_count}
+            for identity, project_id, name, description, version, created_at, updated_at, item_count in rows]
 
 
 @app.post("/v1/datasets", status_code=201)
@@ -1229,12 +1243,19 @@ def delete_dataset(dataset_id: str, session: DB, key: Key):
 
 @app.get("/v1/datasets/{dataset_id}/versions")
 def dataset_versions(dataset_id: str, session: DB, key: Key):
-    item = owned(session, Dataset, dataset_id, key.project_id)
-    return [{"dataset_id": item.id, "version": version.version,
-             "item_count": len(version.items or []),
-             "created_at": jsonable_encoder(version.created_at)}
-            for version in session.scalars(select(DatasetVersion).where(
-                DatasetVersion.dataset_id == item.id).order_by(DatasetVersion.version.desc()))]
+    dataset_exists = session.scalar(select(Dataset.id).where(
+        Dataset.id == dataset_id, Dataset.project_id == key.project_id))
+    if dataset_exists is None:
+        raise HTTPException(404, "Resource not found")
+    rows = session.execute(
+        select(DatasetVersion.dataset_id, DatasetVersion.version,
+               func.json_array_length(DatasetVersion.items), DatasetVersion.created_at)
+        .where(DatasetVersion.dataset_id == dataset_id)
+        .order_by(DatasetVersion.version.desc())
+    ).all()
+    return [{"dataset_id": identity, "version": version, "item_count": item_count,
+             "created_at": jsonable_encoder(created_at)}
+            for identity, version, item_count, created_at in rows]
 
 
 @app.get("/v1/datasets/{dataset_id}/versions/{version}")
@@ -1463,6 +1484,7 @@ def update_online_eval(rule_id: str, body: OnlineEvalPatch, session: DB, key: Ke
 @app.delete("/v1/online-evals/{rule_id}", status_code=204)
 def delete_online_eval(rule_id: str, session: DB, key: Key):
     rule = owned(session, OnlineEvalRule, rule_id, key.project_id)
+    session.execute(delete(OnlineEvalClaim).where(OnlineEvalClaim.rule_id == rule.id))
     session.delete(rule)
     audit(session, key, "online_eval.delete", rule.id)
     session.commit()
@@ -1547,13 +1569,24 @@ def render_experiment(experiment_id: str, body: ExperimentRender, session: DB, k
     rendered = render_template(prompt.template, body.variables)
     exposure = session.scalar(select(ExperimentExposure).where(
         ExperimentExposure.experiment_id == item.id, ExperimentExposure.subject == body.subject,
-        ExperimentExposure.variant == variant["name"]))
+        ExperimentExposure.variant == variant["name"], ExperimentExposure.version == prompt.version))
     if exposure is None:
-        exposure = ExperimentExposure(project_id=key.project_id, experiment_id=item.id,
-                                      variant=variant["name"], version=prompt.version,
-                                      subject=body.subject)
-        session.add(exposure)
-        session.flush()
+        candidate = ExperimentExposure(project_id=key.project_id, experiment_id=item.id,
+                                       variant=variant["name"], version=prompt.version,
+                                       subject=body.subject)
+        try:
+            with session.begin_nested():
+                session.add(candidate)
+                session.flush()
+            exposure = candidate
+        except IntegrityError:
+            exposure = session.scalar(select(ExperimentExposure).where(
+                ExperimentExposure.experiment_id == item.id,
+                ExperimentExposure.subject == body.subject,
+                ExperimentExposure.variant == variant["name"],
+                ExperimentExposure.version == prompt.version))
+            if exposure is None:
+                raise
     session.commit()
     return {"experiment_id": item.id, "exposure_id": exposure.id, "variant": variant["name"],
             "ref": variant["ref"], "version": prompt.version, "rendered": rendered}

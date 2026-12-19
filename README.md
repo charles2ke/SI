@@ -185,6 +185,9 @@ stops a run and `POST /v1/runs/{id}/resume` requeues an interrupted one. See the
 - **OpenTelemetry export.** `GET /v1/otel/traces?run_id=` returns spans as OTLP/HTTP JSON.
   Set `SI_OTLP_ENDPOINT` (and optionally `SI_OTLP_HEADERS`, `k=v,k2=v2`) for the worker to
   push new spans every minute to any OTLP collector (Jaeger, Tempo, Honeycomb, Datadog…).
+  Export is at least once: a crash after collector acceptance can cause duplicates. The first
+  push after upgrading replays retained spans, including those previously covered by the old
+  Redis cursor. Permanently rejected batches are skipped; transient failures are retried.
   Spans of one run share a trace id; spans are flat, without parent links.
 - **Single sign-on.** Set the `SI_OIDC_*` variables to let people sign in to the console
   with any OpenID Connect provider (Okta, Entra ID, Google, Keycloak…). Sign-in uses the

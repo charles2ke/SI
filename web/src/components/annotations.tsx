@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import type { Api, Row } from "@/lib/api";
+import { ApiError, type Api, type Row } from "@/lib/api";
 import { ConfirmButton, ErrorBox, Notice, ResourceStatus, StatusBadge, clip, plural, score as formatScore, segment, time, useAction, useResource } from "@/components/common";
 
 const STATUSES = [["", "All items"], ["pending", "Pending"], ["done", "Reviewed"], ["skipped", "Skipped"]] as const;
@@ -90,6 +90,7 @@ function Queue({ api, queue, busy, onChange, onDelete }: { api: Api; queue: Row;
       </div>
       {typeof queue.description === "string" && queue.description && <p className="muted">{queue.description}</p>}
       <ResourceStatus {...next} />
+      <ErrorBox error={review.error} />
       {next.value !== null && (current ? <Review key={String(current.id)} api={api} action={review} base={base} item={current} pending={Number((next.value as Row).pending) || 0} onDone={reload} />
         : <><Notice notice={review.notice} /><p className="muted">Nothing left to review. Add runs below to keep going.</p></>)}
     </section>
@@ -97,7 +98,7 @@ function Queue({ api, queue, busy, onChange, onDelete }: { api: Api; queue: Row;
       <h2>Add runs</h2>
       <ErrorBox error={action.error} /><Notice notice={action.notice} />
       <form className="filters" onSubmit={e => { e.preventDefault(); enqueue(); }}>
-        <label>Run IDs <small>Separate several with commas or spaces. Runs can also be queued from the Agents tab.</small><input required value={runIds} onChange={e => setRunIds(e.target.value)} placeholder="run-…" /></label>
+        <label>Run IDs <small>Separate several with commas, spaces, or new lines. Runs can also be queued from the Agents tab.</small><textarea required rows={3} value={runIds} onChange={e => setRunIds(e.target.value)} placeholder="run-…" /></label>
         <button disabled={action.busy || !ids(runIds).length}>Add to queue</button>
       </form>
       <div className="section-heading run-section">
@@ -126,7 +127,12 @@ function Review({ api, action, base, item, pending, onDone }: { api: Api; action
   function submit(body: Row, message: string) {
     void action.perform(async () => {
       const note = comment.trim();
-      await api.request(`${base}/items/${segment(item.id)}`, { method: "POST", body: JSON.stringify({ ...body, ...(note ? { comment: note } : {}) }) });
+      try {
+        await api.request(`${base}/items/${segment(item.id)}`, { method: "POST", body: JSON.stringify({ ...body, ...(note ? { comment: note } : {}) }) });
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 409) await onDone();
+        throw error;
+      }
       await onDone();
       return message;
     });
@@ -134,7 +140,7 @@ function Review({ api, action, base, item, pending, onDone }: { api: Api; action
   const score = (value: number) => submit({ score: value }, `Scored ${value.toFixed(2)}.`);
   return <section className="run-section review" aria-label="Run under review">
     <div className="section-heading"><h3>Run <StatusBadge status={run.status} /></h3><small>{plural(pending, "run")} pending · <code>{String(item.run_id)}</code> · {time(run.created_at)}</small></div>
-    <ErrorBox error={action.error} /><Notice notice={action.notice} />
+    <Notice notice={action.notice} />
     <h4>Input</h4><p className="output">{String(run.input ?? "")}</p>
     <h4>Output</h4>{typeof run.output === "string" && run.output ? <p className="output">{run.output}</p> : <p className="muted">No output.</p>}
     {typeof run.error === "string" && run.error && <><h4>Error</h4><p className="run-error">{run.error}</p></>}

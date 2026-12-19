@@ -47,8 +47,8 @@ def deliveries(monkeypatch):
 
     async def fetch(url, **kwargs):
         sent.append({"url": url, **kwargs})
+        kwargs["response_status"].append(204 if "large" in url else 200)
         if "large" in url:
-            kwargs["response_headers"]["content-type"] = "text/html"
             raise ValueError("Response exceeds byte limit")
         if "fail" in url:
             raise httpx2.HTTPStatusError(
@@ -368,23 +368,26 @@ def test_otlp_export_and_push(client, database, redis, monkeypatch):
     transport = httpx2.MockTransport(collector)
     with database() as session:
         total = session.scalar(select(func.count()).select_from(Span))
+        assert session.get(otel.ExportLock, 1) is not None
+        session.rollback()
         assert asyncio.run(otel.push(session, redis, transport)) == 0  # Collector unavailable.
-        assert redis.values.get(otel.CURSOR_KEY) is None
         # A permanently rejected batch is skipped rather than retried forever.
+        monkeypatch.setattr(otel, "BATCH", 2)
+        monkeypatch.setattr(otel, "MAX_BATCHES", 1)
         assert asyncio.run(otel.push(session, redis, transport)) == 0
-        assert redis.values.get(otel.CURSOR_KEY)
-        redis.values.pop(otel.CURSOR_KEY)
-        monkeypatch.setattr(otel, "BATCH", 2)  # Several batches are sent in one push.
-        assert asyncio.run(otel.push(session, redis, transport)) == total
-        assert len(received) == 2 + -(-total // 2)
-        assert asyncio.run(otel.push(session, redis, transport)) == 0  # Cursor advanced.
+        monkeypatch.setattr(otel, "MAX_BATCHES", 20)
+        # The permanently rejected batch does not block later batches.
+        remaining = max(total - 2, 0)
+        assert asyncio.run(otel.push(session, redis, transport)) == remaining
+        assert len(received) == 2 + -(-remaining // 2)
+        assert asyncio.run(otel.push(session, redis, transport)) == 0
         session.add(Span(project_id="test-one", kind="gateway", name="later"))
         session.commit()
         assert asyncio.run(otel.push(session, redis, transport)) == 1
     url, authorization, _ = received[2]
     assert str(url) == "https://collector.example/v1/traces" and authorization == "******"
     assert sum(len(item["scopeSpans"][0]["spans"]) for _, _, body in received[2:-1]
-               for item in body["resourceSpans"]) == total
+               for item in body["resourceSpans"]) == remaining
 
 
 def token(claims):
@@ -474,6 +477,9 @@ def test_sso_issues_short_lived_keys(client, database, idp):
     ({"exp": time.time() - 3600}, "expired"),
     ({"iss": "https://evil.example"}, "issuer"),
     ({"email_verified": False}, "not verified"),
+    ({"email_verified": None}, "not verified"),
+    ({"email_verified": "true"}, "not verified"),
+    ({"email_verified": 1}, "not verified"),
     ({"aud": ["si", "other"]}, "authorized party"),
 ])
 def test_sso_rejects_invalid_sign_ins(client, database, idp, claims, error):
@@ -482,6 +488,13 @@ def test_sso_rejects_invalid_sign_ins(client, database, idp, claims, error):
     with database() as session:
         assert session.scalar(select(func.count()).select_from(APIKey).where(
             APIKey.name.like("SSO:%"))) == 0
+
+
+def test_sso_rejects_missing_email_verification(idp):
+    claims = {"iss": "https://idp.example", "aud": "si", "exp": time.time() + 300,
+              "nonce": "nonce", "email": "boss@example.com"}
+    with pytest.raises(sso.SSOError, match="not verified"):
+        sso.check_claims(claims, "nonce")
 
 
 def test_sso_settings_are_validated():

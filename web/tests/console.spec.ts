@@ -1335,6 +1335,7 @@ test("annotation queues collect runs and record each review as feedback", async 
   await expect(review).toContainText("Nothing left to review.");
 
   const queued = page.getByRole("region", { name: "Queue items" });
+  await expect(queued.getByLabel(/^Run IDs/)).toHaveJSProperty("tagName", "TEXTAREA");
   await queued.getByLabel(/^Run IDs/).fill("run-404");
   await queued.getByRole("button", { name: "Add to queue" }).click();
   await expect(queued.getByRole("alert")).toHaveText("API 404: Run not found: run-404");
@@ -1383,6 +1384,49 @@ test("annotation queues collect runs and record each review as feedback", async 
   await expect(page.getByRole("status").filter({ hasText: "Deleted queue" })).toHaveText("Deleted queue Billing escalations.");
   await expect(page.getByRole("button", { name: /^Billing escalations/ })).toHaveCount(0);
   await expect(review.getByRole("heading", { name: "Weekly quality sample" })).toBeVisible();
+});
+
+test("annotation review conflicts refresh the queue without retrying the stale review", async ({ page }) => {
+  const items = ["run-1", "run-2"].map((id, index) => ({
+    id: `item-${index + 1}`, run_id: id, status: "pending",
+    run: { id, status: "completed", input: `Input ${id}`, output: "Output" },
+  }));
+  let next = 0;
+  let nextReads = 0;
+  let submissions = 0;
+  await mock(page, (path, method, body) => {
+    if (path === "/v1/annotation-queues") return [{ id: "queue-1", name: "Review queue", counts: { pending: 2 - next, done: next, skipped: 0 } }];
+    if (path === "/v1/annotation-queues/queue-1/next") { nextReads++; return { item: items[next] ?? null, pending: 2 - next }; }
+    if (path === "/v1/annotation-queues/queue-1/items" && method === "GET") return items.map((item, index) => ({ ...item, status: index < next ? "done" : "pending" }));
+    if (method === "POST" && path.startsWith("/v1/annotation-queues/queue-1/items/")) {
+      submissions++;
+      if (submissions === 1) return new Reply(500, { detail: "Temporary failure" });
+      expect(path).toBe(`/v1/annotation-queues/queue-1/items/item-${next + 1}`);
+      expect(body).toEqual(next === 0 ? { score: 1, comment: "Draft" } : { skip: true });
+      next++;
+      return new Reply(409, { detail: "Item was already reviewed" });
+    }
+  });
+  await connect(page); await go(page, "Annotations");
+  const review = page.getByRole("region", { name: "Review", exact: true });
+  const current = review.getByRole("region", { name: "Run under review" });
+  await expect(current).toContainText("Input run-1");
+  await current.getByLabel(/^Comment/).fill("Draft");
+  await current.getByRole("button", { name: "👍 Good (1)" }).click();
+  await expect(review.getByRole("alert")).toContainText("API 500: Temporary failure");
+  expect(nextReads).toBe(1);
+  await expect(current.getByLabel(/^Comment/)).toHaveValue("Draft");
+  await current.getByRole("button", { name: "👍 Good (1)" }).click();
+  await expect(current).toContainText("Input run-2");
+  await expect(current.getByLabel(/^Comment/)).toHaveValue("");
+  await expect(review.getByRole("alert")).toContainText("API 409: Item was already reviewed");
+  await expect(page.getByRole("button", { name: /^Review queue/ })).toContainText("1 pending · 1 reviewed");
+  await current.getByRole("button", { name: "Skip" }).click();
+  await expect(review).toContainText("Nothing left to review.");
+  await expect(review.getByRole("alert")).toContainText("API 409: Item was already reviewed");
+  await expect(page.getByRole("button", { name: /^Review queue/ })).toContainText("0 pending · 2 reviewed");
+  expect(submissions).toBe(3);
+  expect(nextReads).toBe(3);
 });
 
 test("finished runs can be sent to an annotation queue from Agents", async ({ page }) => {

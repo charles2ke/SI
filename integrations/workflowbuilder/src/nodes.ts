@@ -49,6 +49,7 @@ export type SiEvalConfig = Shared & {
   agentId?: string;
   promptName?: string;
   promptLabel?: string;
+  /** Model for prompt evaluation and LLM judging; agent evaluations use it for LLM judging only. */
   model?: string;
   threshold?: string;
 };

@@ -161,6 +161,8 @@ exposes. Plain nodes have a single output, so `si-eval` does not route to `pass`
 It returns `passed` (`score >= threshold`); connect a Decision node and branch on
 `{{nodes.<evalNodeId>.passed}}`. Evals run synchronously in SI, so their request timeout is
 `max(timeoutMs, runTimeoutMs)`.
+For an agent eval using the LLM judge scorer, set the optional judge model; otherwise SI uses its
+default model. For prompt evals, the model is used for both generating the response and judging it.
 
 **Queuing runs for review.** Set `si-annotate`'s run ids to an earlier agent node's output, for
 example `{{nodes.<agentNodeId>.runId}}`. The field accepts one id, a comma- or space-separated

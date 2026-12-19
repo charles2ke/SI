@@ -6,6 +6,7 @@ worker job, so API requests never wait on webhook receivers or LLM judges.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -19,21 +20,35 @@ from urllib.parse import urlsplit
 
 import httpx2
 from arq.connections import ArqRedis
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from si.config import settings
-from si.db import AlertRule, Feedback, OnlineEvalRule, Run, Span, Webhook, as_utc, new_id, now
+from si.db import (
+    AlertRule,
+    Feedback,
+    OnlineEvalClaim,
+    OnlineEvalRule,
+    Run,
+    Span,
+    Webhook,
+    as_utc,
+    new_id,
+    now,
+)
 from si.rag.network import UnsafeURLError, allowed_hosts, safe_fetch
 
 log = logging.getLogger("si")
 
 EVENTS = ("run.completed", "run.failed", "eval.completed", "alert.triggered", "webhook.test")
 METRICS = ("error_rate", "negative_feedback_rate", "cost", "avg_latency_ms")
-# Metrics computed from gateway spans, which are not attributed to a single agent.
+# Metrics computed from model spans, which are not attributed to a single agent.
 PROJECT_METRICS = ("cost", "avg_latency_ms")
 FAILED = ("failed", "interrupted")
 ONLINE_KEY = "online"
+ONLINE_TIMEOUT = 300
+ONLINE_LEASE = timedelta(minutes=10)
 
 
 @lru_cache(maxsize=1)
@@ -92,22 +107,25 @@ async def deliver(session: Session, hook: Webhook, event: str, data: dict[str, A
                "X-SI-Signature": sign(hook.secret, timestamp, body)}
     status: int | None = None
     error: str | None = None
-    # Filled once the receiver answers with a 2xx status, before the body is read.
-    accepted: dict[str, str] = {}
+    received_status: list[int] = []
     try:
         await safe_fetch(hook.url, allowed_hosts=allowed_hosts(), method="POST", content=body,
-                         headers=headers, max_bytes=10_000, timeout=10, response_headers=accepted)
-        status = 200
+                         headers=headers, max_bytes=10_000, timeout=10,
+                         response_status=received_status)
+        status = received_status[0]
     except httpx2.HTTPStatusError as exc:
         status, error = exc.response.status_code, f"Receiver returned HTTP {exc.response.status_code}"
     except (UnsafeURLError, ValueError) as exc:
-        if accepted and not isinstance(exc, UnsafeURLError):
-            status = 200  # Accepted; only the acknowledgement body was too large to read.
+        if (received_status and 200 <= received_status[0] < 300
+                and type(exc) is ValueError and str(exc) == "Response exceeds byte limit"):
+            status = received_status[0]
         else:
             # Only SI's own fixed URL-policy messages are stored and shown, never other text.
             error = SAFE_ERRORS.get(str(exc), "Delivery failed: the receiver URL was rejected")
     except Exception as exc:  # noqa: BLE001 - network failures are recorded, not raised
         error = f"Delivery failed: {type(exc).__name__}"
+    if received_status and status is None:
+        status = received_status[0]
     hook.last_status, hook.last_error, hook.last_delivery_at = status, error, now()
     session.commit()
     return error is None
@@ -179,24 +197,53 @@ async def online_evaluate(session: Session, run: Run, redis: Any = None,
     results = []
     for rule in rules:
         source = f"online:{rule.id}"
-        if not sampled(rule.id, run.id, rule.sample_rate) or session.scalar(
-                select(Feedback.id).where(Feedback.run_id == run.id, Feedback.source == source)):
+        if not sampled(rule.id, run.id, rule.sample_rate):
             continue
+        token = new_id()
+        try:
+            with session.begin_nested():
+                session.execute(insert(OnlineEvalClaim).values(
+                    rule_id=rule.id, run_id=run.id, token=token))
+        except IntegrityError:
+            if session.get(OnlineEvalClaim, (rule.id, run.id)) is None:
+                raise
+            reclaimed = session.execute(update(OnlineEvalClaim).where(
+                OnlineEvalClaim.rule_id == rule.id, OnlineEvalClaim.run_id == run.id,
+                OnlineEvalClaim.completed.is_(False),
+                OnlineEvalClaim.claimed_at < now() - ONLINE_LEASE,
+            ).values(token=token, claimed_at=now()))
+            if not reclaimed.rowcount:
+                continue
+        # Gateway calls may commit their own spans, so reserve the pair durably first.
+        session.commit()
         expected = rule.expected
         if rule.scorer == "llm_judge":
             expected = {"input": run.input, "criteria": rule.expected}
         try:
-            value = await score(rule.scorer, run.output or "", expected,
-                                gateway=gateway or ProjectGateway(session, run.project_id, redis),
-                                model=rule.model or "mock", project_id=run.project_id)
+            async with asyncio.timeout(ONLINE_TIMEOUT):
+                value = await score(
+                    rule.scorer, run.output or "", expected,
+                    gateway=gateway or ProjectGateway(session, run.project_id, redis),
+                    model=rule.model or "mock", project_id=run.project_id)
+            completed = session.execute(update(OnlineEvalClaim).where(
+                OnlineEvalClaim.rule_id == rule.id, OnlineEvalClaim.run_id == run.id,
+                OnlineEvalClaim.token == token, OnlineEvalClaim.completed.is_(False),
+            ).values(completed=True))
+            if not completed.rowcount:
+                session.rollback()
+                continue
+            session.add(Feedback(project_id=run.project_id, run_id=run.id, key_id=ONLINE_KEY,
+                                 score=min(max(value, 0.0), 1.0), comment=rule.name, source=source))
+            session.commit()
         except Exception as exc:  # noqa: BLE001 - one failing rule must not stop the others
             session.rollback()
+            session.execute(delete(OnlineEvalClaim).where(
+                OnlineEvalClaim.rule_id == rule.id, OnlineEvalClaim.run_id == run.id,
+                OnlineEvalClaim.token == token, OnlineEvalClaim.completed.is_(False)))
+            session.commit()
             log.warning(json.dumps({"event": "online_eval_failed", "rule_id": rule.id,
                                     "run_id": run.id, "error": str(exc)[:200]}))
             continue
-        session.add(Feedback(project_id=run.project_id, run_id=run.id, key_id=ONLINE_KEY,
-                             score=min(max(value, 0.0), 1.0), comment=rule.name, source=source))
-        session.commit()
         results.append({"rule_id": rule.id, "name": rule.name, "score": value})
     return results
 
@@ -218,7 +265,7 @@ def measure(session: Session, rule: AlertRule) -> float | None:
     since = now() - timedelta(minutes=rule.window_minutes)
     if rule.metric in PROJECT_METRICS:
         spans = (Span.project_id == rule.project_id, Span.created_at >= since,
-                 Span.kind == "gateway")
+                 Span.kind.in_(("gateway", "embedding")))
         if rule.metric == "cost":
             return float(session.scalar(select(func.coalesce(func.sum(Span.cost), 0))
                                         .where(*spans)) or 0)
@@ -241,8 +288,18 @@ def measure(session: Session, rule: AlertRule) -> float | None:
     return negative / total if total else None
 
 
-def evaluate_alert(session: Session, rule: AlertRule) -> dict[str, Any] | None:
+def evaluate_alert(session: Session, rule: AlertRule, *,
+                   enabled_only: bool = False) -> dict[str, Any] | None:
     """Update the rule's state; return the alert payload when it should fire now."""
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE; acquire its write lock before reading the rule.
+        session.execute(update(AlertRule).where(AlertRule.id == rule.id)
+                        .values(last_checked_at=AlertRule.last_checked_at))
+    rule = session.scalar(select(AlertRule).where(AlertRule.id == rule.id)
+                          .with_for_update().execution_options(populate_existing=True))
+    if rule is None or (enabled_only and not rule.enabled):
+        session.commit()
+        return None
     value = measure(session, rule)
     current = now()
     rule.last_value, rule.last_checked_at = value, current
@@ -264,7 +321,7 @@ async def check_alerts(session: Session) -> int:
     """Evaluate every enabled alert rule and deliver ``alert.triggered`` for breaches."""
     fired = 0
     for rule in session.scalars(select(AlertRule).where(AlertRule.enabled.is_(True))).all():
-        if payload := evaluate_alert(session, rule):
+        if payload := evaluate_alert(session, rule, enabled_only=True):
             fired += 1
             await dispatch(session, rule.project_id, "alert.triggered", payload)
     return fired

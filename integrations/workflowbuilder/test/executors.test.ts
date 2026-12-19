@@ -124,6 +124,16 @@ describe('si-chat', () => {
     );
   });
 
+  it('maps a response body read failure to a transient error', async () => {
+    globalThis.fetch = (async () => new Response(new ReadableStream({
+      start(controller) { controller.error(new TypeError('connection reset')); },
+    }))) as typeof fetch;
+    await assert.rejects(
+      async () => executors['si-chat'](node('si-chat', { prompt: 'hi' }), context()),
+      (error: unknown) => error instanceof TransientNodeExecutionError && error.code === 'si_unreachable',
+    );
+  });
+
   it('maps other 4xx to a permanent error carrying the SI detail', async () => {
     replies.push({ status: 422, body: { detail: [{ loc: ['body', 'temperature'], msg: 'too large' }] } });
     await assert.rejects(
@@ -262,6 +272,33 @@ describe('other nodes', () => {
     assert.deepEqual(requests[0]?.body, { dataset_id: 'ds-1', scorer: 'contains', threshold: 0.8, agent_id: 'agent-1' });
     assert.equal((result as { output: { passed: boolean } }).output.passed, false);
     assert.equal('nextPort' in result, false);
+  });
+
+  it('si-eval sends the resolved judge model for agent LLM judging', async () => {
+    replies.push({ body: { score: 1 } });
+    await executors['si-eval'](
+      node('si-eval', { datasetId: 'ds', scorer: 'llm_judge', target: 'agent', agentId: 'a', model: '{{trigger.model}}' }),
+      context({}, { model: 'judge-model' }),
+    );
+    assert.deepEqual(requests[0]?.body, {
+      dataset_id: 'ds', scorer: 'llm_judge', threshold: 1, agent_id: 'a', model: 'judge-model',
+    });
+  });
+
+  it('si-eval omits blank or irrelevant agent models and retains the prompt model', async () => {
+    for (const config of [
+      { target: 'agent', agentId: 'a', scorer: 'llm_judge', model: ' ' },
+      { target: 'agent', agentId: 'a', scorer: 'contains', model: 'unused' },
+      { target: 'prompt', promptName: 'p', scorer: 'contains', model: 'prompt-model' },
+    ]) {
+      replies.push({ body: { score: 1 } });
+      await executors['si-eval'](node('si-eval', { datasetId: 'ds', ...config }), context());
+    }
+    assert.deepEqual(requests.map((request) => request.body), [
+      { dataset_id: 'ds', scorer: 'llm_judge', threshold: 1, agent_id: 'a' },
+      { dataset_id: 'ds', scorer: 'contains', threshold: 1, agent_id: 'a' },
+      { dataset_id: 'ds', scorer: 'contains', threshold: 1, prompt_name: 'p', model: 'prompt-model' },
+    ]);
   });
 
   it('si-annotate enqueues run ids produced upstream', async () => {

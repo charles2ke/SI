@@ -1,6 +1,6 @@
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
-from si.db import Feedback, Span
+from si.db import ExperimentExposure, Feedback, OnlineEvalClaim, Run, Span
 
 VIEWER = {"x-api-key": "viewer"}
 OTHER = {"x-api-key": "other"}
@@ -35,6 +35,46 @@ def test_run_feedback_create_list_and_delete(client, database):
     assert client.delete(f"/v1/agents/{agent['id']}").status_code == 204
     with database() as session:
         assert session.scalar(select(func.count()).select_from(Feedback)) == 0
+
+
+def test_feedback_requires_final_run(client, database):
+    _, run = run_once(client)
+    path = f"/v1/runs/{run['id']}/feedback"
+    with database() as session:
+        stored_run = session.get(Run, run["id"])
+        stored_run.status = "running"
+        session.commit()
+    rejected = client.post(path, json={"score": 1})
+    assert rejected.status_code == 409
+    with database() as session:
+        assert session.scalar(select(func.count()).select_from(Feedback)) == 0
+
+
+def test_online_eval_claims_are_removed_before_rule_and_agent_deletion(client, database):
+    agent, run = run_once(client)
+
+    def create_rule(name):
+        response = client.post("/v1/online-evals", json={
+            "agent_id": agent["id"], "name": name, "scorer": "exact_match", "expected": "hi"})
+        assert response.status_code == 201, response.text
+        return response.json()["id"]
+
+    def add_claim(rule_id):
+        with database() as session:
+            session.add(OnlineEvalClaim(rule_id=rule_id, run_id=run["id"], token="claim"))
+            session.commit()
+
+    rule_id = create_rule("Rule")
+    add_claim(rule_id)
+    assert client.delete(f"/v1/online-evals/{rule_id}").status_code == 204
+    with database() as session:
+        assert session.scalar(select(func.count()).select_from(OnlineEvalClaim)) == 0
+
+    remaining_rule = create_rule("Agent rule")
+    add_claim(remaining_rule)
+    assert client.delete(f"/v1/agents/{agent['id']}").status_code == 204
+    with database() as session:
+        assert session.scalar(select(func.count()).select_from(OnlineEvalClaim)) == 0
 
 
 def test_prompt_labels_pin_versions_for_rendering(client):
@@ -106,8 +146,63 @@ def test_datasets_crud_append_and_evals(client):
         "dataset_id": dataset["id"]}).status_code == 422
     assert client.post("/v1/evals", json={
         "prompt_name": "echo", "scorer": "contains", "dataset_id": dataset["id"]}, headers=OTHER).status_code == 404
+    assert client.post("/v1/evals", json={
+        "prompt_name": "echo", "scorer": "contains", "dataset_id": ""}).status_code == 422
     assert client.delete(f"/v1/datasets/{dataset['id']}").status_code == 204
     assert client.get("/v1/datasets").json() == []
+
+
+def test_dataset_list_counts_items_in_sql_without_loading_json(client, database):
+    created = client.post("/v1/datasets", json={
+        "name": "Counts", "items": [{"input": "a", "expected": "a"}] * 2}).json()
+    engine = database.kw["bind"]
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        lowered = statement.lower()
+        if "from datasets" in lowered or "from dataset_versions" in lowered:
+            statements.append(lowered)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        listed = client.get("/v1/datasets")
+        versions = client.get(f"/v1/datasets/{created['id']}/versions")
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert listed.json()[0]["item_count"] == 2
+    assert versions.json()[0]["item_count"] == 2
+    dataset_sql = next(sql for sql in statements if "from datasets" in sql)
+    version_sql = next(sql for sql in statements if "from dataset_versions" in sql)
+    assert "json_array_length(datasets.items)" in dataset_sql
+    assert "json_array_length(dataset_versions.items)" in version_sql
+    assert ", datasets.items" not in dataset_sql
+    assert ", dataset_versions.items" not in version_sql
+
+
+def test_exposure_identity_includes_prompt_version(client, database):
+    client.post("/v1/prompts", json={"name": "variant", "template": "v1 {name}"})
+    experiment = client.post("/v1/experiments", json={
+        "name": "Versions", "prompt_name": "variant",
+        "variants": [{"name": "control", "ref": "latest", "weight": 1},
+                     {"name": "treatment", "ref": "latest", "weight": 1}],
+    }).json()
+    path = f"/v1/experiments/{experiment['id']}/render"
+    body = {"subject": "same-subject", "variables": {"name": "Ada"}}
+    first = client.post(path, json=body).json()
+    repeated = client.post(path, json=body).json()
+    assert (first["version"], first["exposure_id"]) == (1, repeated["exposure_id"])
+
+    client.post("/v1/prompts", json={"name": "variant", "template": "v2 {name}"})
+    revised = client.post(path, json=body).json()
+    assert revised["version"] == 2
+    assert revised["exposure_id"] != first["exposure_id"]
+    with database() as session:
+        exposures = session.scalars(select(ExperimentExposure).where(
+            ExperimentExposure.experiment_id == experiment["id"])).all()
+    assert {(item.version, item.subject, item.variant) for item in exposures} == {
+        (1, body["subject"], first["variant"]),
+        (2, body["subject"], revised["variant"]),
+    }
 
 
 def test_analytics_summarises_model_usage_and_feedback(client, database):

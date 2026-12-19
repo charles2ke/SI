@@ -97,7 +97,7 @@ class EvalCreate(Input):
     model: str = Field(default="mock", min_length=1, max_length=200)
     # Exactly one of an inline dataset or a saved dataset_id.
     dataset: list[EvalItem] | None = Field(default=None, min_length=1, max_length=1000)
-    dataset_id: str | None = Field(default=None, max_length=36)
+    dataset_id: str | None = Field(default=None, min_length=1, max_length=36)
     scorer: Literal["exact_match", "contains", "regex", "json_schema", "llm_judge"]
     agent_id: str | None = None
     prompt_name: str | None = None

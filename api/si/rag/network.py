@@ -36,6 +36,7 @@ async def safe_fetch(
     json: object = None,
     content: bytes | None = None,
     response_headers: dict[str, str] | None = None,
+    response_status: list[int] | None = None,
 ) -> tuple[bytes, str]:
     """Resolve every redirect, reject non-public addresses, and connect to that IP.
 
@@ -104,6 +105,8 @@ async def safe_fetch(
                             raise UnsafeURLError("Redirects forbidden for authenticated requests")
                         url = urljoin(url, location)
                         continue
+                    if response_status is not None:
+                        response_status[:] = [response.status_code]
                     response.raise_for_status()
                     if response_headers is not None:
                         response_headers.update(response.headers)

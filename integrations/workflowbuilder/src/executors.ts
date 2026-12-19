@@ -230,7 +230,10 @@ export function createSiExecutors(options: SiExecutorOptions): NodeExecutorRegis
               ...optionalField('prompt_label', resolve(config.promptLabel, context)),
               ...optionalField('model', resolve(config.model, context)),
             }
-          : { agent_id: required(resolve(config.agentId, context), 'agentId', node.id) };
+          : {
+              agent_id: required(resolve(config.agentId, context), 'agentId', node.id),
+              ...(scorer === 'llm_judge' ? optionalField('model', resolve(config.model, context)) : {}),
+            };
       const result = await call<{ id?: string; score: number; status?: string; results?: unknown[] }>(
         'POST',
         '/v1/evals',

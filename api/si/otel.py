@@ -9,17 +9,19 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import Any
 
 import httpx2
-from sqlalchemy import and_, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import Boolean, Index, Integer, false, select, update
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from si.config import settings
-from si.db import Span, as_utc
+from si.db import Base, Span, as_utc
 
 log = logging.getLogger("si")
 CURSOR_KEY = "si:otlp:cursor"
@@ -29,6 +31,16 @@ MAX_BATCHES = 20
 MAX_ATTRIBUTE = 8_000
 # OTLP SpanKind: INTERNAL for SI work, CLIENT for calls to model providers.
 KINDS = {"gateway": 3, "embedding": 3}
+
+# Kept with the exporter rather than the shared Span model. The server default
+# also covers processes that write spans without importing this module.
+Span.otlp_exported = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+Index("ix_spans_otlp_pending", Span.otlp_exported, Span.created_at, Span.id)
+
+
+class ExportLock(Base):
+    __tablename__ = "otlp_export_lock"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
 
 
 def _nanos(value: datetime) -> str:
@@ -115,39 +127,76 @@ def headers() -> dict[str, str]:
     return parsed
 
 
-async def push(session: Session, redis: Any, transport: Any = None) -> int:
-    """Send spans recorded since the last push to the configured collector.
+def _lock_exporter(session: Session) -> bool:
+    if session.get_bind().dialect.name != "sqlite":
+        return session.scalar(
+            select(ExportLock.id).where(ExportLock.id == 1).with_for_update(skip_locked=True)
+        ) is not None
+    connection = session.connection()
+    timeout = connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
+    try:
+        # A blocking SQLite write would freeze the event loop while another push
+        # waits for its HTTP response. Let the next scheduled push retry instead.
+        connection.exec_driver_sql("PRAGMA busy_timeout=0")
+        try:
+            result = session.execute(update(ExportLock).where(ExportLock.id == 1).values(id=1))
+        except OperationalError as error:
+            code = getattr(error.orig, "sqlite_errorcode", None)
+            if code is not None and code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return False
+            raise
+        if result.rowcount != 1:
+            raise RuntimeError("OTLP export lock is missing; run database migrations")
+        return True
+    finally:
+        connection.exec_driver_sql(f"PRAGMA busy_timeout={int(timeout)}")
 
-    Sends batches until caught up (at most ``MAX_BATCHES`` per call). The cursor advances
-    when the collector accepts a batch, or permanently rejects it (a 4xx other than 408
-    or 429), so one bad batch cannot stall the export; other failures are retried later.
+
+async def push(session: Session, redis: Any, transport: Any = None) -> int:
+    """Send unprocessed spans using a dedicated session, committing each batch.
+
+    The database lock serializes exporters across workers. An accepted or permanently
+    rejected batch is marked processed; transient failures are retried. Delivery is
+    at least once: a crash after the HTTP response but before commit can resend spans.
+    The old Redis cursor is deliberately ignored, including on upgrade, because spans
+    can commit after that cursor has passed them.
     """
     if not settings.otlp_endpoint:
         return 0
+    if session.in_transaction():
+        raise ValueError("OTLP push requires a dedicated session with no active transaction")
     sent = 0
     async with httpx2.AsyncClient(timeout=10, transport=transport) as client:
         for _ in range(MAX_BATCHES):
-            statement = select(Span)
-            if raw := await redis.get(CURSOR_KEY):
-                created, _, last_id = (raw.decode() if isinstance(raw, bytes) else raw).partition("|")
-                after = datetime.fromisoformat(created)
-                statement = statement.where(or_(Span.created_at > after,
-                                                and_(Span.created_at == after, Span.id > last_id)))
-            spans = session.scalars(statement.order_by(Span.created_at, Span.id).limit(BATCH)).all()
-            if not spans:
-                break
-            response = await client.post(endpoint(), content=json.dumps(to_otlp(spans)).encode(),
-                                         headers=headers())
-            status = response.status_code
-            if status >= 300:
-                log.warning(json.dumps({"event": "otlp_push_failed", "status": status,
-                                        "spans": len(spans)}))
-                if not 400 <= status < 500 or status in (408, 429):
+            try:
+                if not _lock_exporter(session):
+                    session.rollback()
                     break
-            else:
-                sent += len(spans)
-            last = spans[-1]
-            await redis.set(CURSOR_KEY, f"{as_utc(last.created_at).isoformat()}|{last.id}")
-            if len(spans) < BATCH:
-                break
+                spans = session.scalars(
+                    select(Span).where(Span.otlp_exported.is_(False))
+                    .order_by(Span.created_at, Span.id).limit(BATCH)
+                ).all()
+                if not spans:
+                    session.rollback()
+                    break
+                response = await client.post(endpoint(), content=json.dumps(to_otlp(spans)).encode(),
+                                             headers=headers())
+                status = response.status_code
+                if status >= 300:
+                    log.warning(json.dumps({"event": "otlp_push_failed", "status": status,
+                                            "spans": len(spans)}))
+                    if not 400 <= status < 500 or status in (408, 429):
+                        session.rollback()
+                        break
+                else:
+                    sent += len(spans)
+                count = len(spans)
+                for span in spans:
+                    span.otlp_exported = True
+                session.commit()
+                if count < BATCH:
+                    break
+            except BaseException:
+                session.rollback()
+                raise
     return sent

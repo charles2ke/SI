@@ -116,7 +116,7 @@ def check_claims(claims: dict[str, Any], nonce: str) -> str:
     email = str(claims.get("email") or "").strip().lower()
     if not email or "@" not in email:
         raise SSOError("Identity provider returned no email address")
-    if claims.get("email_verified") is False:
+    if claims.get("email_verified") is not True:
         raise SSOError("Email address is not verified")
     return email
 

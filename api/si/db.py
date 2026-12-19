@@ -226,6 +226,21 @@ class OnlineEvalRule(Base, Scoped):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+class OnlineEvalClaim(Base):
+    """A rule/run pair claimed before its online evaluation is performed."""
+
+    __tablename__ = "online_eval_claims"
+    rule_id: Mapped[str] = mapped_column(
+        ForeignKey("online_eval_rules.id", ondelete="CASCADE"), primary_key=True
+    )
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    token: Mapped[str] = mapped_column(String(36))
+    claimed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    completed: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class Experiment(Base, Scoped):
     """A prompt A/B test: weighted variants, each a version or label of one prompt."""
 
@@ -239,7 +254,11 @@ class Experiment(Base, Scoped):
 
 class ExperimentExposure(Base, Scoped):
     __tablename__ = "experiment_exposures"
-    __table_args__ = (Index("ix_experiment_exposures_experiment", "experiment_id", "variant"),)
+    __table_args__ = (
+        Index("ix_experiment_exposures_experiment", "experiment_id", "variant"),
+        UniqueConstraint("experiment_id", "subject", "variant", "version",
+                         name="uq_experiment_exposures_identity"),
+    )
     experiment_id: Mapped[str] = mapped_column(ForeignKey("experiments.id"))
     variant: Mapped[str] = mapped_column(String(50))
     version: Mapped[int] = mapped_column(Integer)
