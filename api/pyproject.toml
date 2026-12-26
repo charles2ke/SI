@@ -21,6 +21,10 @@ dependencies = [
   "starlette==1.10.0",
 ]
 
+[project.optional-dependencies]
+# Only the browser service (si.browser.server) needs Playwright and its Chromium build.
+browser = ["playwright==1.66.1"]
+
 [dependency-groups]
 dev = ["pytest==9.2.0", "pytest-asyncio==1.5.0", "ruff==0.17.6", "mypy==2.4.1"]
 

@@ -9,6 +9,7 @@ from typing import Any
 
 from si.guardrails import Guardrails
 from si.models import Gateway
+from si.models.schemas import IMAGE_TOKENS, image_count, without_images
 from si.quotas import get_redis, reserve
 from si.tracing import record_span
 
@@ -31,7 +32,8 @@ class ProjectGateway:
     async def chat(self, request: Any) -> Any:
         request = self.gateway.resolve_output_limit(request)
         request = self.guard.check_request(request)
-        estimate = len(json.dumps(request.model_dump(mode="json")).encode()) + request.max_tokens
+        estimate = (len(json.dumps(without_images(request)).encode()) + request.max_tokens
+                    + image_count(request) * IMAGE_TOKENS)
         reservation = await self._reserve(estimate)
         started = time.monotonic()
         # Unknown upstream failures retain reservations: usage may have accrued.

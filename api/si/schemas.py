@@ -60,7 +60,17 @@ class AgentPatch(Input):
 class RunCreate(Input):
     input: str = Field(min_length=1, max_length=100000)
     session_id: str | None = Field(default=None, max_length=200)
+    # An open browser session (see /v1/browser-sessions) for the computer tool to drive.
+    browser_session_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]{1,64}$")
     background: bool = True
+
+
+class BrowserSessionCreate(Input):
+    url: str | None = Field(default=None, min_length=1, max_length=8192)
+
+
+class BrowserActions(Input):
+    actions: list[dict[str, Any]] = Field(min_length=1, max_length=10)
 
 
 class RunResume(Input):

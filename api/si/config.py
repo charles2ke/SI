@@ -77,6 +77,9 @@ class Settings:
     oidc_project: str = field(default_factory=lambda: _env("SI_OIDC_PROJECT", "default"))
     oidc_session_hours: int = field(default_factory=lambda: int(_env(
         "SI_OIDC_SESSION_HOURS", "12")))
+    # Computer use: the browser service (si.browser.server) and the token it requires.
+    browser_url: str = field(default_factory=lambda: _env("SI_BROWSER_URL").strip())
+    browser_token: str = field(default_factory=lambda: _env("SI_BROWSER_TOKEN"))
     console_url: str = field(default_factory=lambda: _env(
         "SI_CONSOLE_URL", "http://localhost:3000").rstrip("/"))
 
@@ -129,6 +132,9 @@ class Settings:
                          "characters")
         elif self.key_hash_secret == self.bootstrap_key:
             found.append("SI_KEY_HASH_SECRET must differ from SI_BOOTSTRAP_KEY")
+        if self.browser_url and len(self.browser_token) < MIN_SECRET_LENGTH:
+            found.append(f"SI_BROWSER_TOKEN must be a secret of at least {MIN_SECRET_LENGTH} "
+                         "characters when SI_BROWSER_URL is set")
         if self.python_tool:
             found.append("SI_ENABLE_PYTHON_TOOL must be false: the Python tool is not a sandbox")
         return found

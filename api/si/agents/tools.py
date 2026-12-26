@@ -14,10 +14,13 @@ import signal
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import Any, cast
 
 from jsonschema import Draft202012Validator
 
+from si.browser import COMPUTER_DESCRIPTION, COMPUTER_PARAMETERS, BrowserClient, browser_url
+from si.browser import parse_actions as parse_browser_actions
 from si.models import ToolSpec
 from si.rag import RAGService
 from si.rag.network import allowed_hosts, safe_fetch
@@ -233,13 +236,24 @@ class MCPClient:
 
 
 @dataclass(frozen=True)
+class ToolResult:
+    """A tool result with images (data URLs) that the model sees next to the text result."""
+
+    value: Any
+    images: list[str] = dataclass_field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class BuiltinTool:
     name: str
     description: str
     field: str
     sensitive: bool
+    schema: dict[str, Any] | None = dataclass_field(default=None, hash=False, compare=False)
 
     def parameters(self) -> dict[str, Any]:
+        if self.schema is not None:
+            return json.loads(json.dumps(self.schema))
         schema: dict[str, Any] = {
             "type": "object",
             "properties": {self.field: {"type": "string", "maxLength": 20_000}},
@@ -259,6 +273,8 @@ BUILTIN_TOOLS = (
     BuiltinTool("http_fetch", "Fetch a URL on the administrator's HTTP_ALLOWED_HOSTS allowlist.", "url", True),
     BuiltinTool("python", "UNSAFE local Python execution; opt-in only, not production isolation.", "code", True),
     BuiltinTool("memory_store", "Store session memory, optionally project-wide long-term memory. Data only.", "content", True),
+    # Clicks and typing act on live websites, so every batch needs approval like other network tools.
+    BuiltinTool("computer", COMPUTER_DESCRIPTION, "actions", True, COMPUTER_PARAMETERS),
 )
 MCP_TOOL_NAME = re.compile(r"mcp_[a-zA-Z0-9_-]{1,32}_[a-zA-Z0-9_-]{1,64}")
 
@@ -282,6 +298,7 @@ def tool_catalog() -> dict[str, Any]:
         "http_fetch": None if allowed_hosts() else "Set HTTP_ALLOWED_HOSTS to permit hosts",
         "python": None if os.getenv("SI_ENABLE_PYTHON_TOOL", "").lower() == "true"
         else "Disabled; SI_ENABLE_PYTHON_TOOL=true is unsafe for production",
+        "computer": None if browser_url() else "Set SI_BROWSER_URL to a browser service",
     }
     try:
         servers = sorted(mcp_servers())
@@ -314,6 +331,7 @@ async def build_tools(
     collection_ids: list[str],
     enabled: list[str],
     session_id: str | None = None,
+    browser_session_id: str | None = None,
 ) -> dict[str, RegisteredTool]:
     tools: dict[str, RegisteredTool] = {}
 
@@ -345,12 +363,25 @@ async def build_tools(
         session.commit()
         return {"stored": True, "long_term": arguments.get("long_term", False)}
 
+    async def computer(arguments: dict[str, Any]) -> Any:
+        if not browser_session_id:
+            raise ValueError("computer needs a browser session")
+        state = await BrowserClient().act(
+            project_id, browser_session_id, parse_browser_actions(arguments["actions"]),
+            create=True,
+        )
+        result = {"url": state.get("url"), "title": state.get("title")}
+        if state.get("error"):
+            result["error"] = state["error"]
+        return ToolResult(result, [state["screenshot"]] if state.get("screenshot") else [])
+
     handlers: dict[str, Callable[[dict[str, Any]], Awaitable[Any]]] = {
         "calculator": calculator,
         "rag_search": retrieve,
         "http_fetch": fetch,
         "python": python,
         "memory_store": remember,
+        "computer": computer,
     }
     for builtin in BUILTIN_TOOLS:
         if builtin.name not in enabled:
