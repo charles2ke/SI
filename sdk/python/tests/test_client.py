@@ -1,3 +1,4 @@
+import base64
 import json
 
 import httpx
@@ -812,3 +813,50 @@ def test_verify_webhook_signature_and_age():
                                            hashlib.sha256).hexdigest()
     assert not verify_webhook("whsec", stale, body, stale_signature)
     assert verify_webhook("whsec", stale, body, stale_signature, tolerance=600)
+
+
+def test_cli_browser_commands(monkeypatch, capsys, tmp_path):
+    requests = []
+    image = "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8shot").decode()
+
+    def handler(request):
+        body = json.loads(request.content) if request.content else None
+        requests.append((request.method, request.url.path, dict(request.url.params), body))
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        if request.url.path == "/v1/browser-sessions" and request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "b1"}], "configured": True})
+        if request.url.path.endswith("/runs"):
+            return httpx.Response(201, json={"id": "r1", "status": "waiting_approval"})
+        error = "Action 1 (navigate) was blocked" if body and "navigate" in json.dumps(body) else None
+        return httpx.Response(200, json={"id": "b1", "url": "https://example.com",
+                                         "screenshot": image, "error": error})
+
+    code, output = run_cli(monkeypatch, capsys, handler, "browser", "list")
+    assert code == 0 and json.loads(output.out) == [{"id": "b1"}]
+    code, output = run_cli(monkeypatch, capsys, handler, "browser", "open", "--url", "https://example.com")
+    assert code == 0 and "screenshot" not in json.loads(output.out)
+    shot = tmp_path / "page.jpg"
+    code, output = run_cli(monkeypatch, capsys, handler, "browser", "get", "b1", "--screenshot", str(shot))
+    assert code == 0 and shot.read_bytes() == b"\xff\xd8shot"
+    assert json.loads(output.out)["screenshot_file"] == str(shot)
+    code, output = run_cli(monkeypatch, capsys, handler, "browser", "act", "b1",
+                           '[{"type": "click", "x": 1, "y": 2}]')
+    assert code == 0 and "base64" not in output.out
+    code, output = run_cli(monkeypatch, capsys, handler, "browser", "act", "b1",
+                           '[{"type": "navigate", "url": "http://10.0.0.1"}]')
+    assert code == 1 and "blocked" in output.err
+    code, output = run_cli(monkeypatch, capsys, handler, "browser", "close", "b1")
+    assert code == 0 and "Closed browser session b1" in output.err
+    code, output = run_cli(monkeypatch, capsys, handler, "agent", "run", "a1", "go", "--browser", "b1")
+    assert code == 2 and "si run approve r1" in output.err
+    assert requests == [
+        ("GET", "/v1/browser-sessions", {}, None),
+        ("POST", "/v1/browser-sessions", {}, {"url": "https://example.com"}),
+        ("GET", "/v1/browser-sessions/b1", {"screenshot": "true"}, None),
+        ("POST", "/v1/browser-sessions/b1/actions", {}, {"actions": [{"type": "click", "x": 1, "y": 2}]}),
+        ("POST", "/v1/browser-sessions/b1/actions", {},
+         {"actions": [{"type": "navigate", "url": "http://10.0.0.1"}]}),
+        ("DELETE", "/v1/browser-sessions/b1", {}, None),
+        ("POST", "/v1/agents/a1/runs", {}, {"input": "go", "background": True, "browser_session_id": "b1"}),
+    ]

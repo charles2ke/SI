@@ -202,11 +202,14 @@ class Client:
 
     def run_agent(
         self, agent_id: str, content: str, *, session_id: str | None = None,
-        wait: bool = True, timeout: float = 120,
+        browser_session_id: str | None = None, wait: bool = True, timeout: float = 120,
     ) -> dict[str, Any]:
+        """Start a run; ``browser_session_id`` names the shared browser its computer tool drives."""
         payload: dict[str, Any] = {"input": content, "background": True}
         if session_id:
             payload["session_id"] = session_id
+        if browser_session_id:
+            payload["browser_session_id"] = browser_session_id
         run = self.request("POST", f"/v1/agents/{_segment(agent_id)}/runs", json=payload)
         return self._settled(self.wait_for_run(run, timeout=timeout)) if wait else run
 
@@ -268,6 +271,33 @@ class Client:
             "POST", f"/v1/runs/{_segment(run_id)}/resume", json={"background": True},
         )
         return self._settled(self.wait_for_run(run, timeout=timeout)) if wait else run
+
+    def browser_sessions(self) -> list[dict[str, Any]]:
+        """Open shared browser sessions, without screenshots."""
+        return self.request("GET", "/v1/browser-sessions")["data"]
+
+    def open_browser(self, url: str | None = None) -> dict[str, Any]:
+        """Open a shared browser session for people and agents' computer tool."""
+        return self.request("POST", "/v1/browser-sessions", json={} if url is None else {"url": url})
+
+    def get_browser(self, browser_session_id: str, *, screenshot: bool = True) -> dict[str, Any]:
+        """The page URL, title and, unless disabled, a JPEG screenshot as a data URL."""
+        return self.request(
+            "GET", f"/v1/browser-sessions/{_segment(browser_session_id)}",
+            params={"screenshot": str(screenshot).lower()},
+        )
+
+    def browser_act(
+        self, browser_session_id: str, actions: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Run up to 10 actions such as {"type": "click", "x": 10, "y": 20}; returns the new state."""
+        return self.request(
+            "POST", f"/v1/browser-sessions/{_segment(browser_session_id)}/actions",
+            json={"actions": actions},
+        )
+
+    def close_browser(self, browser_session_id: str) -> None:
+        self.request("DELETE", f"/v1/browser-sessions/{_segment(browser_session_id)}")
 
     def memory(self, session_id: str, limit: int | None = None) -> Any:
         """A session's newest memories plus long-term ones, oldest first (20 by default)."""
