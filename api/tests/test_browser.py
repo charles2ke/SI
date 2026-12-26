@@ -208,7 +208,7 @@ def test_service_requires_token_and_isolates_projects(service, factory):
         state = created.json()
         assert state["url"] == "https://example.com" and state["title"] == "Example page"
         assert state["screenshot"] == IMAGE and state["error"] is None
-        assert state["viewport"] == {"width": 1280, "height": 800}
+        assert state["viewport"] == {"width": 1280, "height": 800} and state["busy"] is False
         session_id = state["id"]
         assert browser.get(f"/sessions/{session_id}", params={"project_id": "q"}).status_code == 404
         assert browser.post(f"/sessions/{session_id}/actions", json={
@@ -244,7 +244,7 @@ def test_service_runs_actions_and_reports_failures(browser, factory):
         {"type": "navigate", "url": "https://www.example.org/"},
         {"type": "forward"},
     ]}).json()
-    assert state["error"] is None and state["screenshot"] == IMAGE
+    assert state["error"] is None and state["screenshot"] == IMAGE and state["busy"] is False
     assert page.log == [
         ("click", 10, 20, "left"), ("click", 10, 20, "middle"), ("back",), ("dblclick", 3, 4),
         ("type", "hello"), ("press", "Control+a"), ("move", 5, 6), ("wheel", 0, 300),
@@ -465,7 +465,10 @@ def test_production_requires_a_browser_token(monkeypatch):
     monkeypatch.setenv("SI_BROWSER_URL", "http://browser:8100")
     monkeypatch.setenv("SI_BROWSER_TOKEN", "short")
     assert any("SI_BROWSER_TOKEN" in problem for problem in Settings().problems())
+    monkeypatch.setenv("SI_BROWSER_TOKEN", "si-local-browser-token")
+    assert any("SI_BROWSER_TOKEN" in problem for problem in Settings().problems())
     monkeypatch.setenv("SI_BROWSER_TOKEN", "x" * 32)
     assert not any("SI_BROWSER_TOKEN" in problem for problem in Settings().problems())
-    with pytest.raises(RuntimeError, match="SI_BROWSER_TOKEN"):
-        create_app(Factory(), token="short")
+    for token in ("short", "si-local-browser-token"):
+        with pytest.raises(RuntimeError, match="SI_BROWSER_TOKEN"):
+            create_app(Factory(), token=token)

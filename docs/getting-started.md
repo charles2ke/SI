@@ -175,6 +175,13 @@ The same allowlist governs importing a web page into a collection with
 `POST /v1/collections/{id}/urls` and `{"url": "https://..."}`,
 `si collection ingest-url`, or the console's **Import URL**.
 
+The `computer` tool drives a shared headless browser and needs the browser service
+(`docker compose --profile browser up`, then `SI_BROWSER_URL=http://browser-service:8100`).
+Each batch of clicks and keystrokes stops for approval; the console shows the
+agent's screen with its click targets numbered, and the **Browser** tab lets you
+take over. Pages load only from `SI_BROWSER_ALLOWED_HOSTS`. See
+[Computer use](../README.md#computer-use).
+
 Do not treat approval as sandboxing. MCP tools can have external side effects.
 Subprocess code shares the worker's filesystem/network boundary; use an isolated
 execution service for production.

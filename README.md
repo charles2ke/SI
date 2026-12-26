@@ -39,6 +39,7 @@ In the console:
    API keys and read the audit log.
 
 Runs that call a sensitive tool pause with **Approve** and **Reject** buttons.
+With the optional browser service, agents can also [use a web browser](#computer-use).
 Active runs can be cancelled; runs interrupted by a worker failure can be resumed.
 
 Each tab has its own address, such as `http://localhost:3000/#traces`, so links and
@@ -104,6 +105,10 @@ uv run --project sdk/python si traces --limit 50 --before SPAN_ID  # 50 spans ol
 uv run --project sdk/python si collection ingest-url COLLECTION_ID URL  # host must be in HTTP_ALLOWED_HOSTS
 uv run --project sdk/python si collection documents COLLECTION_ID      # or rename, delete-document
 uv run --project sdk/python si memory sessions      # or list, add, delete, clear
+uv run --project sdk/python si browser open --url https://example.com  # or list, get, act, close
+uv run --project sdk/python si browser get BROWSER_ID --screenshot page.jpg
+uv run --project sdk/python si browser act BROWSER_ID '[{"type": "click", "x": 640, "y": 400}]'
+uv run --project sdk/python si agent run AGENT_ID "Find the pricing page" --browser BROWSER_ID
 uv run --project sdk/python si whoami               # this key's name, role and project
 uv run --project sdk/python si usage                # budgets and per-minute limits
 uv run --project sdk/python si key create "CI" --role viewer --expires-in-days 90  # admin; printed once
@@ -128,6 +133,37 @@ for project-authorized approval via `/v1/runs/{id}/approve`. `GET /v1/runs` list
 runs (filter by `agent_id`, `status` or `session_id`); `POST /v1/runs/{id}/cancel`
 stops a run and `POST /v1/runs/{id}/resume` requeues an interrupted one. See the
 [run lifecycle](docs/architecture.md#run-lifecycle).
+
+### Computer use
+
+Agents with the `computer` tool operate a real web browser the way Meta's Muse models
+do: the model looks at a screenshot, returns a short batch of mouse and keyboard
+actions (`click`, `double_click`, `move`, `drag`, `scroll`, `type`, `keypress`, `wait`,
+`screenshot`, `navigate`, `back`, `forward`, at most 10 per call), SI runs them in
+headless Chromium, and the next screenshot goes back to the model. Coordinates are
+pixels in a 1280x800 viewport.
+
+```sh
+# .env: SI_BROWSER_URL=http://browser-service:8100 and, for example, SI_BROWSER_ALLOWED_HOSTS=*.example.com
+docker compose --profile browser up --build -d
+```
+
+Browsers live in a separate service (`si.browser.server`), so the API, the worker and
+people share each session. The console's **Browser** tab shows open sessions live:
+click the screenshot to click in the page, type, press keys, scroll, navigate, or
+close the browser. `/v1/browser-sessions` offers the same over REST
+(`GET`/`POST`, `GET`/`DELETE /{id}`, `POST /{id}/actions`), and the SDK has
+`open_browser`, `get_browser`, `browser_act`, `browser_sessions` and `close_browser`.
+
+`computer` is sensitive, so **every batch needs approval**. In the console the
+approval shows the agent's current screen with its click targets numbered. Start a
+run with `browser_session_id` to drive a browser you opened; otherwise the run opens
+its own session, named after the run ID, at its first approved action. Sessions are
+per project, held in memory by the service (lost when it restarts), and closed after
+`SI_BROWSER_IDLE_SECONDS` without use. The model must accept images: OpenAI,
+Anthropic, Gemini and compatible vision models receive the screenshots; Ergo
+receives text only. Each run keeps only its latest screenshot in its messages, and
+traces leave screenshots out.
 
 ### Feedback, prompt labels, datasets and analytics
 
@@ -267,6 +303,9 @@ changing the env value does not revoke previously issued keys.
 | `HTTP_ALLOWED_HOSTS` | Comma-separated explicit public-host allowlist for outbound tools/connectors |
 | `SI_MCP_SERVERS` | JSON map of MCP server names to public Streamable HTTP endpoint URLs |
 | `SI_ENABLE_PYTHON_TOOL` | Opt in to subprocess execution; default false |
+| `SI_BROWSER_URL`, `SI_BROWSER_TOKEN` | [Computer use](#computer-use) browser service and its shared secret; empty URL disables the `computer` tool |
+| `SI_BROWSER_ALLOWED_HOSTS` | Browser service: public hosts pages may load (`example.com`, `*.example.com`, or `*`); empty allows none |
+| `SI_BROWSER_MAX_SESSIONS`, `SI_BROWSER_IDLE_SECONDS` | Browser service: open sessions (default 4) and idle timeout (default 900 seconds) |
 | `NEXT_PUBLIC_API_URL`, `CORS_ORIGINS` | Browser API URL (build-time; also the console's CSP `connect-src`), permitted console origins |
 | `SI_ENABLE_DOCS` | Serve `/docs`, `/redoc` and `/openapi.json`; on in development, off in production by default |
 | `SI_MAX_REQUEST_BYTES` | Request body limit (default 8 MiB; `0` disables). Document uploads allow 11 MiB |
@@ -436,7 +475,9 @@ aren't supported.
 
 Set `SI_ENV=production`. The API and worker then refuse to start unless
 `SI_BOOTSTRAP_KEY` and `SI_KEY_HASH_SECRET` are different secrets of at least 16
-characters (not the demo key) and `SI_ENABLE_PYTHON_TOOL` is off. Production mode also
+characters (not the demo key), `SI_ENABLE_PYTHON_TOOL` is off, and, when
+`SI_BROWSER_URL` is set, `SI_BROWSER_TOKEN` is a secret of at least 16 characters (the
+browser service checks this too). Production mode also
 hides the OpenAPI pages (unless `SI_ENABLE_DOCS=true`) and adds HSTS to API responses.
 
 ```sh
@@ -577,3 +618,12 @@ an approved program can still access worker files and network resources.
 Use a separate hardened container/VM service with explicit network/filesystem policy
 for untrusted code. MCP servers and HTTP tools are also trusted integrations, require
 approval, and use the public-host allowlist. Never expose this demo key publicly.
+
+The computer-use browser loads only `SI_BROWSER_ALLOWED_HOSTS` and blocks private,
+loopback and link-local addresses for every request, but it cannot close every gap:
+a host can change its DNS answer between SI's check and Chromium's connection, and
+WebSocket traffic is not inspected. Page content can also try to instruct the
+model. Keep the service on its own network, as `docker-compose.yml` does
+(`browser-control` is internal; only the browser joins `browser-egress`), never sign
+it into accounts you would not hand to the model, and review each batch before
+approving it.

@@ -33,6 +33,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from si.browser import MAX_ACTIONS, SESSION_ID, VIEWPORT, parse_actions
+from si.config import DEMO_BROWSER_TOKEN, MIN_SECRET_LENGTH
 
 log = logging.getLogger("si.browser")
 JPEG_QUALITY = 70
@@ -320,7 +321,8 @@ class SessionPool:
         # "screenshot" needs no work: every response ends with a fresh screenshot.
 
     async def state(self, item: BrowserSession, *, screenshot: bool = True,
-                    error: str | None = None) -> dict[str, Any]:
+                    error: str | None = None, holding: bool = False) -> dict[str, Any]:
+        """``holding``: the caller holds the session lock, so it is not busy with anyone else."""
         page = item.page
         title = ""
         image = None
@@ -342,7 +344,7 @@ class SessionPool:
             "viewport": dict(VIEWPORT),
             "screenshot": image,
             "error": error,
-            "busy": item.lock.locked(),
+            "busy": item.lock.locked() and not holding,
             "created_at": item.created_at,
             "last_used_at": item.last_used_at,
         }
@@ -371,8 +373,10 @@ def create_app(factory: PageFactory | None = None, guard: NetworkGuard | None = 
     chromium = Chromium() if factory is None else None
     pool = SessionPool(factory or chromium, guard, **limits)  # type: ignore[arg-type]
     secret = os.getenv("SI_BROWSER_TOKEN", "") if token is None else token
-    if os.getenv("SI_ENV", "").strip().lower() == "production" and len(secret) < 16:
-        raise RuntimeError("SI_BROWSER_TOKEN must be a secret of at least 16 characters")
+    if os.getenv("SI_ENV", "").strip().lower() == "production" and (
+            len(secret) < MIN_SECRET_LENGTH or secret == DEMO_BROWSER_TOKEN):
+        raise RuntimeError("SI_BROWSER_TOKEN must be a secret of at least 16 characters, "
+                           "not the demo token")
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -425,7 +429,7 @@ def create_app(factory: PageFactory | None = None, guard: NetworkGuard | None = 
         async with item.lock:
             if body.url:
                 error = await pool.run(item, [{"type": "navigate", "url": body.url}])
-            return await pool.state(item, error=error)
+            return await pool.state(item, error=error, holding=True)
 
     @service.get("/sessions/{session_id}")
     async def get(session_id: str, project_id: Annotated[str, Query(max_length=64)],
@@ -439,7 +443,7 @@ def create_app(factory: PageFactory | None = None, guard: NetworkGuard | None = 
         # People and agents take turns: one batch at a time per session.
         async with item.lock:
             error = await pool.run(item, body.actions)
-            return await pool.state(item, error=error)
+            return await pool.state(item, error=error, holding=True)
 
     @service.delete("/sessions/{session_id}", status_code=204)
     async def close(session_id: str, project_id: Annotated[str, Query(max_length=64)]) -> Response:

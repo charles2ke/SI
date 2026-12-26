@@ -72,6 +72,12 @@ x-backend: &backend
     SI_MONTHLY_TOKENS: ${SI_MONTHLY_TOKENS:-1000000}
     SI_MONTHLY_COST: ${SI_MONTHLY_COST:-100}
     SI_CACHE_TTL: ${SI_CACHE_TTL:-300}
+    # Computer use: set SI_BROWSER_URL=http://browser-service:8100 and start the "browser" profile.
+    SI_BROWSER_URL: ${SI_BROWSER_URL:-}
+    SI_BROWSER_TOKEN: ${SI_BROWSER_TOKEN:-si-local-browser-token}
+  networks:
+    - default
+    - browser-control
   restart: unless-stopped
 
 services:
@@ -136,6 +142,36 @@ services:
       api:
         condition: service_healthy
 
+  # Headless Chromium for the computer tool: docker compose --profile browser up
+  # It reaches the internet but not postgres or redis; api and worker reach it on browser-control.
+  browser:
+    <<: *hardening
+    profiles: ["browser"]
+    build:
+      context: .
+      dockerfile: api/Dockerfile.browser
+    environment:
+      SI_ENV: ${SI_ENV:-development}
+      SI_BROWSER_TOKEN: ${SI_BROWSER_TOKEN:-si-local-browser-token}
+      SI_BROWSER_ALLOWED_HOSTS: ${SI_BROWSER_ALLOWED_HOSTS:-}
+      SI_BROWSER_MAX_SESSIONS: ${SI_BROWSER_MAX_SESSIONS:-4}
+      SI_BROWSER_IDLE_SECONDS: ${SI_BROWSER_IDLE_SECONDS:-900}
+    networks:
+      # Reach it as browser-service: an alias only on browser-control, so it never resolves to the egress address.
+      browser-control:
+        aliases: [browser-service]
+      browser-egress: {}
+    mem_limit: 2g
+    # Chromium threads count against the PID limit.
+    pids_limit: 2048
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(urllib.request.Request('http://localhost:8100/health', headers={'Authorization': 'Bearer ' + os.environ['SI_BROWSER_TOKEN']}))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
   web:
     <<: *hardening
     tmpfs:
@@ -151,6 +187,12 @@ services:
       api:
         condition: service_healthy
     restart: unless-stopped
+
+networks:
+  default:
+  browser-control:
+    internal: true
+  browser-egress:
 
 volumes:
   postgres-data:
