@@ -1804,3 +1804,104 @@ test("traces export as OpenTelemetry OTLP JSON", async ({ page }, testInfo) => {
   expect(JSON.parse(await readFile(file, "utf8"))).toEqual(otlp);
   expect(queries).toEqual(["run_id=run-1&limit=1000"]);
 });
+
+/** A stand-in browser screenshot: a 1280x800 page with a search box and a button. */
+function pageShot(heading: string, typed = "") {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800"><rect width="1280" height="800" fill="#f6f7f8"/><rect width="1280" height="64" fill="#1f3b57"/><text x="40" y="41" font-family="sans-serif" font-size="22" fill="#fff">Example Docs</text><text x="40" y="170" font-family="sans-serif" font-size="44" fill="#1b1f23">${heading}</text><rect x="40" y="230" width="760" height="56" rx="6" fill="#fff" stroke="#9aa4ad"/><text x="60" y="266" font-family="sans-serif" font-size="22" fill="#1b1f23">${typed}</text><rect x="820" y="230" width="160" height="56" rx="6" fill="#2f6fde"/><text x="862" y="266" font-family="sans-serif" font-size="22" fill="#fff">Search</text></svg>`;
+  return `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
+}
+
+test("watch and drive a shared browser session", async ({ page }, testInfo) => {
+  const actions: unknown[] = [];
+  let state: Record<string, unknown> = { id: "b-docs", url: "https://docs.example.com/", title: "Example Docs", viewport: { width: 1280, height: 800 }, screenshot: pageShot("Welcome"), error: null, busy: false, created_at: 1735812000, last_used_at: 1735812060 };
+  let open = true;
+  await mock(page, (path, method, body, query) => {
+    if (path === "/v1/browser-sessions" && method === "GET") return { data: open ? [{ ...state, screenshot: null }] : [], configured: true };
+    if (path === "/v1/browser-sessions" && method === "POST") { expect(body).toEqual({ url: "https://docs.example.com/" }); open = true; return new Reply(201, state); }
+    if (path === "/v1/browser-sessions/b-docs" && method === "GET") { expect(query.get("screenshot")).toBe(null); return open ? state : new Reply(404, { detail: "Browser session not found" }); }
+    if (path === "/v1/browser-sessions/b-docs" && method === "DELETE") { open = false; return new Reply(204); }
+    if (path === "/v1/browser-sessions/b-docs/actions") {
+      const batch = (body as { actions: Record<string, unknown>[] }).actions;
+      actions.push(...batch);
+      const action = batch[0];
+      if (action.type === "navigate" && String(action.url).startsWith("http://10.")) return { ...state, error: "Action 1 (navigate) failed: blocked by the browser network policy" };
+      if (action.type === "type") state = { ...state, screenshot: pageShot("Welcome", String(action.text)) };
+      if (action.type === "keypress") state = { ...state, url: "https://docs.example.com/search?q=approvals", title: "Search · Example Docs", screenshot: pageShot("Results for approvals") };
+      return state;
+    }
+  });
+  open = false;
+  await connect(page); await go(page, "Browser");
+  await expect(page).toHaveURL(/#browser$/);
+  await expect(page.getByText("No open browsers.")).toBeVisible();
+  await page.getByLabel("Start page").fill("https://docs.example.com/");
+  await page.getByRole("button", { name: "Open browser" }).click();
+  await expect(page.getByText("Browser session opened.")).toBeVisible();
+  const view = page.getByRole("region", { name: "Browser session" });
+  const screen = view.getByRole("img", { name: "Screenshot of Example Docs" });
+  await expect(screen).toBeVisible();
+
+  // Clicks on the screenshot are scaled to the browser's 1280x800 viewport.
+  const box = (await screen.boundingBox())!;
+  await screen.click({ position: { x: box.width * 0.3, y: box.height * 0.32 } });
+  await expect.poll(() => actions.length).toBe(1);
+  const click = actions[0] as { type: string; x: number; y: number };
+  expect(click.type).toBe("click");
+  expect(Math.abs(click.x - 384)).toBeLessThanOrEqual(2);
+  expect(Math.abs(click.y - 256)).toBeLessThanOrEqual(2);
+  await view.getByLabel("Text to type").fill("approvals");
+  await view.getByRole("button", { name: "Type", exact: true }).click();
+  await view.getByRole("button", { name: "Enter", exact: true }).click();
+  await expect(view.getByRole("heading", { name: "Search · Example Docs" })).toBeVisible();
+  expect(actions.slice(1)).toEqual([{ type: "type", text: "approvals" }, { type: "keypress", keys: ["Enter"] }]);
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("browser-session.png"), fullPage: true });
+
+  await view.getByLabel("Address").fill("http://10.0.0.1/admin");
+  await view.getByRole("button", { name: "Go" }).click();
+  await expect(view.getByRole("alert")).toContainText("blocked by the browser network policy");
+  await fitsMobile(page);
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  await view.getByRole("button", { name: "Close browser" }).click();
+  await view.getByRole("button", { name: "Yes, close it" }).click();
+  await expect(page.getByText("No open browsers.")).toBeVisible();
+});
+
+test("the browser tab explains how to enable the browser service", async ({ page }, testInfo) => {
+  await mock(page, path => path === "/v1/browser-sessions" ? { data: [], configured: false } : undefined);
+  await connect(page); await go(page, "Browser");
+  await expect(page.getByRole("heading", { name: "Browser not configured" })).toBeVisible();
+  await expect(page.getByText("SI_BROWSER_URL")).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("browser-not-configured.png"), fullPage: true });
+});
+
+test("approving a computer call shows the agent's browser and starts runs in a chosen session", async ({ page }, testInfo) => {
+  const call = { id: "call-1", name: "computer", arguments: { actions: [{ type: "click", x: 900, y: 258 }] } };
+  let started: Body = null;
+  await mock(page, (path, method, body) => {
+    if (path === "/v1/agents") return { data: [{ id: "agent-web", name: "Web researcher", model: "local-model", tools: ["computer"], collection_ids: [], max_steps: 8 }] };
+    if (path === "/v1/tools") return { data: [{ name: "computer", description: "Operate a shared web browser.", sensitive: true, available: true }] };
+    if (path === "/v1/agents/agent-web/runs" && method === "POST") {
+      started = body;
+      return new Reply(201, { id: "run-web", input: "Find the approvals guide", status: "waiting_approval", browser_session_id: "b-docs", pending_tool: { ...call, approved: null, remaining: [] }, events: [{ type: "approval_required", data: call }] });
+    }
+    if (path === "/v1/runs/run-web") return { id: "run-web", input: "Find the approvals guide", status: "waiting_approval", browser_session_id: "b-docs", pending_tool: { ...call, approved: null, remaining: [] }, events: [{ type: "approval_required", data: call }] };
+    if (path === "/v1/browser-sessions/b-docs") return { id: "b-docs", url: "https://docs.example.com/", title: "Example Docs", viewport: { width: 1280, height: 800 }, screenshot: pageShot("Welcome", "approvals"), error: null, busy: false };
+  });
+  await connect(page); await go(page, "Agents");
+  await page.getByRole("button", { name: /Web researcher/ }).click();
+  await page.getByLabel("Task input").fill("Find the approvals guide");
+  await page.getByLabel("Browser session").fill("b-docs");
+  await page.getByRole("button", { name: "Start run →" }).click();
+  const approval = page.locator(".approval");
+  await expect(approval).toContainText("Approval required: computer");
+  await expect(approval.getByRole("img", { name: "Screenshot of Example Docs" })).toBeVisible();
+  await expect(approval.getByRole("button", { name: "Close browser" })).toHaveCount(0);
+  await expect(approval.locator(".target")).toHaveAttribute("title", "click at 900, 258");
+  expect(await approval.locator(".target").evaluate(el => [el.style.left, el.style.top])).toEqual(["70.3125%", "32.25%"]);
+  expect(started).toEqual({ input: "Find the approvals guide", background: true, browser_session_id: "b-docs" });
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("browser-approval.png"), fullPage: true });
+});
