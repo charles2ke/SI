@@ -32,6 +32,8 @@ from starlette.types import Scope
 from alembic import command
 from si import events, otel, sso
 from si.auth import audit, bootstrap, hash_key, issue_key, require_admin, require_key
+from si.browser import BrowserClient, BrowserError, BrowserSessionNotFound
+from si.browser import parse_actions as parse_browser_actions
 from si.config import settings
 from si.db import (
     Agent,
@@ -75,6 +77,8 @@ from si.schemas import (
     AnnotationQueueCreate,
     AnnotationSubmit,
     Approval,
+    BrowserActions,
+    BrowserSessionCreate,
     CollectionCreate,
     CollectionUpdate,
     DatasetAppend,
@@ -291,6 +295,7 @@ def models(key: Key):
 async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
     from si.guardrails import GuardrailError, Guardrails
     from si.models import ChatRequest, Gateway
+    from si.models.schemas import image_count
 
     try:
         payload = await request.json()
@@ -325,6 +330,9 @@ async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
         body = ChatRequest.model_validate(payload)
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         raise HTTPException(422, "Invalid chat request") from exc
+    if image_count(body):
+        # Images are internal to computer-use runs; the public chat API stays text-only.
+        raise HTTPException(422, "Chat messages do not accept images")
     gateway = Gateway()
     body = gateway.resolve_output_limit(body)
     guard = Guardrails()
@@ -605,6 +613,56 @@ def tools(key: Key):
     return tool_catalog()
 
 
+BrowserSessionId = Annotated[str, PathParam(pattern=r"^[A-Za-z0-9-]{1,64}$")]
+
+
+async def browser_call(call: Any) -> Any:
+    try:
+        return await call
+    except BrowserError as exc:
+        raise HTTPException(exc.status, exc.detail) from exc
+
+
+@app.get("/v1/browser-sessions")
+async def browser_sessions(key: Key):
+    client = BrowserClient()
+    if not client.configured:
+        return {"data": [], "configured": False}
+    return {"data": await browser_call(client.sessions(key.project_id)), "configured": True}
+
+
+@app.post("/v1/browser-sessions", status_code=201)
+async def create_browser_session(body: BrowserSessionCreate, session: DB, key: Key):
+    state = await browser_call(BrowserClient().create(key.project_id, url=body.url))
+    audit(session, key, "browser_session.create", state["id"])
+    session.commit()
+    return state
+
+
+@app.get("/v1/browser-sessions/{browser_session_id}")
+async def get_browser_session(browser_session_id: BrowserSessionId, key: Key,
+                              screenshot: bool = True):
+    return await browser_call(
+        BrowserClient().get(key.project_id, browser_session_id, screenshot=screenshot))
+
+
+@app.post("/v1/browser-sessions/{browser_session_id}/actions")
+async def browser_actions(browser_session_id: BrowserSessionId, body: BrowserActions, key: Key):
+    """Act in the shared browser, for example to take over from an agent paused for approval."""
+    try:
+        actions = parse_browser_actions(body.actions)
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid browser actions") from exc
+    return await browser_call(BrowserClient().act(key.project_id, browser_session_id, actions))
+
+
+@app.delete("/v1/browser-sessions/{browser_session_id}", status_code=204)
+async def close_browser_session(browser_session_id: BrowserSessionId, session: DB, key: Key):
+    await browser_call(BrowserClient().close(key.project_id, browser_session_id))
+    audit(session, key, "browser_session.close", browser_session_id)
+    session.commit()
+
+
 @app.get("/v1/memory")
 def memory(session_id: str, session: DB, key: Key,
            limit: Annotated[int, Query(ge=1, le=100)] = 20):
@@ -716,8 +774,15 @@ async def enqueue_run(run_id: str):
 async def create_run(agent_id: str, body: RunCreate, session: DB, key: Key, redis: RedisDep):
     from si.agents import execute_run
     owned(session, Agent, agent_id, key.project_id)
+    if body.browser_session_id:
+        try:
+            await BrowserClient().get(key.project_id, body.browser_session_id, screenshot=False)
+        except BrowserSessionNotFound as exc:
+            raise HTTPException(422, "Browser session not found; open one first") from exc
+        except BrowserError as exc:
+            raise HTTPException(exc.status, exc.detail) from exc
     run = Run(project_id=key.project_id, agent_id=agent_id, input=body.input,
-              session_id=body.session_id)
+              session_id=body.session_id, browser_session_id=body.browser_session_id)
     session.add(run)
     try:
         session.flush()
@@ -760,8 +825,8 @@ def get_run(run_id: str, session: DB, key: Key):
 
 
 @app.post("/v1/runs/{run_id}/cancel")
-def cancel(run_id: str, session: DB, key: Key):
-    from si.agents import RunStateError, cancel_run
+async def cancel(run_id: str, session: DB, key: Key):
+    from si.agents import RunStateError, cancel_run, release_browser
     owned(session, Run, run_id, key.project_id)
     try:
         run = cancel_run(session, run_id)
@@ -769,6 +834,8 @@ def cancel(run_id: str, session: DB, key: Key):
         raise HTTPException(409, str(exc)) from exc
     audit(session, key, "run.cancel", run_id)
     session.commit()
+    # A running run is only asked to stop; its executor closes the browser when it does.
+    await release_browser(run)
     return serialize(run)
 
 

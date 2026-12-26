@@ -12,13 +12,15 @@ import { Traces } from "@/components/traces";
 import { Evals } from "@/components/evals";
 import { Settings } from "@/components/settings";
 import { Annotations } from "@/components/annotations";
+import { Browser } from "@/components/browser";
 
-const tabs = ["Playground", "Agents", "Knowledge", "Memory", "Prompts", "Traces", "Annotations", "Evals", "Settings"] as const;
+const tabs = ["Playground", "Agents", "Browser", "Knowledge", "Memory", "Prompts", "Traces", "Annotations", "Evals", "Settings"] as const;
 type Tab = (typeof tabs)[number];
-const icons: Record<Tab, string> = { Playground: "◈", Agents: "⌘", Knowledge: "▤", Memory: "∞", Prompts: "¶", Traces: "≋", Annotations: "✎\uFE0E", Evals: "◎", Settings: "⚙\uFE0E" };
+const icons: Record<Tab, string> = { Playground: "◈", Agents: "⌘", Browser: "▣", Knowledge: "▤", Memory: "∞", Prompts: "¶", Traces: "≋", Annotations: "✎\uFE0E", Evals: "◎", Settings: "⚙\uFE0E" };
 const descriptions: Record<Tab, string> = {
   Playground: "A space to explore your models. Start a conversation.",
   Agents: "Give your models a purpose, tools, and room to work.",
+  Browser: "Watch agents use the web, and take over whenever you like.",
   Knowledge: "Ground your intelligence in your own knowledge.",
   Memory: "See what your agents remember. Keep what matters, forget the rest.",
   Prompts: "Version your prompts. Render them before you rely on them.",
@@ -111,6 +113,7 @@ export default function Home() {
           <section key={`${activeKey}-${tab}-${traceRun}`} aria-label={`${tab} workspace`}>
             {tab === "Playground" && <Playground api={api} />}
             {tab === "Agents" && <Agents api={api} onTraces={runId => open("Traces", runId)} />}
+            {tab === "Browser" && <Browser api={api} />}
             {tab === "Knowledge" && <Knowledge api={api} />}
             {tab === "Memory" && <MemoryView api={api} />}
             {tab === "Prompts" && <Prompts api={api} />}

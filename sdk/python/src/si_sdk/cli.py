@@ -1,6 +1,7 @@
 """Small CLI suitable for interactive use and threshold-based CI evaluation."""
 
 import argparse
+import base64
 import json
 import sys
 from collections.abc import Callable
@@ -123,8 +124,22 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("agent_id")
     run.add_argument("input")
     run.add_argument("--session")
+    run.add_argument("--browser", help="Browser session for the computer tool")
     run.add_argument("--no-wait", action="store_true")
     run.add_argument("--timeout", type=float, default=120)
+
+    browsers = commands.add_parser("browser", help="Shared browser sessions for computer use")
+    browser = browsers.add_subparsers(dest="action", required=True)
+    browser.add_parser("list")
+    browser.add_parser("open").add_argument("--url")
+    look = browser.add_parser("get", help="Show the page; --screenshot saves it as JPEG")
+    look.add_argument("browser_session_id")
+    look.add_argument("--screenshot", type=Path, metavar="FILE")
+    act = browser.add_parser("act", help="Run a JSON list of actions in the browser")
+    act.add_argument("browser_session_id")
+    act.add_argument("actions", help='For example \'[{"type": "click", "x": 640, "y": 400}]\'')
+    act.add_argument("--screenshot", type=Path, metavar="FILE")
+    browser.add_parser("close").add_argument("browser_session_id")
 
     runs = commands.add_parser("run").add_subparsers(dest="action", required=True)
     listing = runs.add_parser("list", help="Recent runs, newest first")
@@ -626,7 +641,24 @@ def execute(client: Client, args: argparse.Namespace) -> int:
         print(f"Deleted agent {args.agent_id}", file=sys.stderr)
     elif command == ("agent", "run"):
         return report_run(client.run_agent(args.agent_id, args.input, session_id=args.session,
+                                           browser_session_id=args.browser,
                                            wait=not args.no_wait, timeout=args.timeout))
+    elif command == ("browser", "list"):
+        show(client.browser_sessions())
+    elif command == ("browser", "open"):
+        show(browser_state(client.open_browser(args.url), None))
+    elif command == ("browser", "get"):
+        show(browser_state(client.get_browser(
+            args.browser_session_id, screenshot=args.screenshot is not None), args.screenshot))
+    elif command == ("browser", "act"):
+        state = client.browser_act(args.browser_session_id, json.loads(args.actions))
+        show(browser_state(state, args.screenshot))
+        if state.get("error"):
+            print(f"si: {state['error']}", file=sys.stderr)
+            return 1
+    elif command == ("browser", "close"):
+        client.close_browser(args.browser_session_id)
+        print(f"Closed browser session {args.browser_session_id}", file=sys.stderr)
     elif command in {("run", "approve"), ("run", "reject")}:
         return report_run(client.approve(args.run_id, approved=args.action == "approve"))
     elif command == ("run", "resume"):
@@ -638,6 +670,15 @@ def execute(client: Client, args: argparse.Namespace) -> int:
     elif command == ("eval", "run"):
         return evaluate(client, args)
     return 0
+
+
+def browser_state(state: dict[str, Any], screenshot: Path | None) -> dict[str, Any]:
+    """Save the screenshot to a file if asked; never print the base64 image."""
+    image = state.pop("screenshot", None)
+    if screenshot is not None and image:
+        screenshot.write_bytes(base64.b64decode(image.split(",", 1)[1]))
+        state["screenshot_file"] = str(screenshot)
+    return state
 
 
 def main() -> int:

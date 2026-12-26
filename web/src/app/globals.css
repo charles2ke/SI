@@ -123,6 +123,15 @@ label.inline select { width: auto; margin: 0; padding: 7px 10px; }
 .status-running, .status-queued, .status-started, .status-resumed { color: #b6d4ff; background: #1f2b3a; }
 .approval { border: 1px solid #5f5230; background: #221f17; border-radius: 8px; padding: 15px; margin: 14px 0; }
 .approval .actions { margin-top: 0; }
+.browser-bar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+.browser-bar input { flex: 1; min-width: 0; margin: 0; }
+.browser .actions input { flex: 1; min-width: 160px; margin: 0; }
+.browser-url { font-size: 12px; overflow-wrap: anywhere; margin: 0 0 8px; }
+.screen { display: block; width: 100%; height: auto; aspect-ratio: 1280 / 800; border: 1px solid var(--line); border-radius: 6px; background: #0d0f10; }
+.screen.interactive { cursor: crosshair; }
+.screen-frame { position: relative; }
+.target { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; background: rgba(232, 74, 52, .9); border: 2px solid #fff; color: #fff; font-size: 11px; line-height: 18px; text-align: center; pointer-events: none; box-shadow: 0 0 0 4px rgba(232, 74, 52, .3); }
+.approval .browser { margin-top: 12px; }
 .output { white-space: pre-wrap; overflow-wrap: anywhere; background: #111415; border: 1px solid var(--line); border-radius: 6px; padding: 13px 15px; }
 .run-error { color: #ffc2b7; overflow-wrap: anywhere; }
 .timeline { list-style: none; margin: 0; padding: 0 0 0 18px; border-left: 1px solid var(--line); }

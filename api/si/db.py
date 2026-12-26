@@ -118,6 +118,8 @@ class Run(Base, Scoped):
     __table_args__ = (Index("ix_runs_project_created", "project_id", "created_at"),)
     agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), index=True)
     session_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # Browser session the computer tool drives; empty uses a session named after the run.
+    browser_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     input: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(30), default="queued")
     output: Mapped[str | None] = mapped_column(Text, nullable=True)

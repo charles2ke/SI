@@ -123,12 +123,16 @@ class Guardrails:
         return (len(text.encode("utf-8")) + 2) // 3
 
     def check_request(self, request: "ChatRequest") -> "ChatRequest":
+        # Imported here: si.models imports this package.
+        from si.models.schemas import IMAGE_TOKENS, image_count, without_images
+
         messages = [
             message.model_copy(update={"content": self.pre(message.content)})
             for message in request.messages
         ]
-        payload = request.model_dump(mode="json", exclude={"max_tokens"})
-        estimate = self.tokens(json.dumps(payload, ensure_ascii=False))
+        payload = without_images(request, max_tokens=True)
+        estimate = (self.tokens(json.dumps(payload, ensure_ascii=False))
+                    + image_count(request) * IMAGE_TOKENS)
         if estimate + request.max_tokens > self.max_tokens:
             raise GuardrailError("Request exceeds total input/output token budget")
         return request.model_copy(update={"messages": messages})

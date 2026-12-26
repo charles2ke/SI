@@ -12,7 +12,9 @@ flowchart TD
     REDIS --> WORKER[Background worker]
     WORKER --> AGENT[Bounded agent loop + approvals]
     AGENT --> GW
-    AGENT --> TOOLS[RAG / calculator / HTTP / Python / MCP]
+    AGENT --> TOOLS[RAG / calculator / HTTP / Python / MCP / computer]
+    TOOLS --> BROWSER[Browser service: Playwright Chromium sessions]
+    API --> BROWSER
     TOOLS --> RAG[Ingestion + hybrid retrieval + memory]
     RAG --> PG
     API --> EVAL[Prompt versions + evaluation scorers]
@@ -211,6 +213,9 @@ which browsers do not send to servers.
   interruption states prevent blind replay, not all crash windows.
 - The subprocess Python tool is opt-in and **not a secure sandbox**.
 - HTTP/MCP hosts are explicitly allowlisted; local/private targets are rejected.
+- Browser sessions are held in the browser service's memory and lost when it
+  restarts. Its host checks cannot stop DNS rebinding between check and connection,
+  and WebSocket traffic is not inspected, so it runs on its own networks.
 - Regex PII and injection heuristics are incomplete. Do not ingest secrets.
 - Bootstrap provisions a local project; enterprise tenant provisioning is a future
   control-plane extension. Operators still own backups, TLS termination, secret

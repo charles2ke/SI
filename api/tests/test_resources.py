@@ -102,19 +102,25 @@ def test_traces_page_newest_first_with_a_cursor(client, database):
 def test_tool_catalog_reports_availability(client, monkeypatch):
     monkeypatch.delenv("HTTP_ALLOWED_HOSTS", raising=False)
     monkeypatch.delenv("SI_ENABLE_PYTHON_TOOL", raising=False)
+    monkeypatch.delenv("SI_BROWSER_URL", raising=False)
     monkeypatch.setenv("SI_MCP_SERVERS", json.dumps({"docs": "http://mcp.test", "bad name": "http://x"}))
     catalog = client.get("/v1/tools", headers=VIEWER).json()
     tools = {tool["name"]: tool for tool in catalog["data"]}
-    assert list(tools) == ["calculator", "rag_search", "http_fetch", "python", "memory_store"]
+    assert list(tools) == ["calculator", "rag_search", "http_fetch", "python", "memory_store",
+                           "computer"]
     assert tools["calculator"]["available"] and not tools["calculator"]["sensitive"]
     assert tools["memory_store"]["sensitive"]
     assert tools["memory_store"]["parameters"]["properties"]["long_term"] == {"type": "boolean"}
     assert not tools["http_fetch"]["available"] and "HTTP_ALLOWED_HOSTS" in tools["http_fetch"]["unavailable_reason"]
     assert not tools["python"]["available"]
+    assert tools["computer"]["sensitive"] and not tools["computer"]["available"]
+    assert "SI_BROWSER_URL" in tools["computer"]["unavailable_reason"]
+    assert tools["computer"]["parameters"]["required"] == ["actions"]
     assert catalog["mcp_servers"] == [{"name": "docs", "tool_prefix": "mcp_docs_"}]
 
     monkeypatch.setenv("HTTP_ALLOWED_HOSTS", "example.com")
     monkeypatch.setenv("SI_ENABLE_PYTHON_TOOL", "true")
+    monkeypatch.setenv("SI_BROWSER_URL", "http://browser:8100")
     monkeypatch.setenv("SI_MCP_SERVERS", "[]")
     catalog = client.get("/v1/tools").json()
     assert all(tool["available"] and tool["unavailable_reason"] is None for tool in catalog["data"])

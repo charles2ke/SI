@@ -33,7 +33,7 @@ import jsonschema
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
-from .schemas import ChatRequest, ChatResponse, ToolCall
+from .schemas import ChatRequest, ChatResponse, ToolCall, split_image
 
 _DEFAULT_MODELS: dict[str, dict[str, Any]] = {
     "mock": {"provider": "mock", "input_price": 0.0, "output_price": 0.0, "speed": 0, "quality": 0},
@@ -116,6 +116,23 @@ def allowed_providers() -> set[str] | None:
     if not value:
         return None
     return {name.strip().lower() for name in value.split(",") if name.strip()}
+
+
+def _image_message(images: list[str]) -> dict[str, Any]:
+    return {"role": "user", "content": [
+        {"type": "text", "text": "Screenshot returned by the tool call above."},
+        *({"type": "image_url", "image_url": {"url": url}} for url in images),
+    ]}
+
+
+def _anthropic_image(url: str) -> dict[str, Any]:
+    media_type, data = split_image(url)
+    return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}
+
+
+def _gemini_image(url: str) -> dict[str, Any]:
+    media_type, data = split_image(url)
+    return {"inlineData": {"mimeType": media_type, "data": data}}
 
 
 def _arguments(value: Any) -> dict[str, Any]:
@@ -399,9 +416,23 @@ class Gateway:
             # Bedrock rejects "none" because Ergo always reasons; "low" is the closest setting.
             common["reasoning_effort"] = os.getenv("ERGO_REASONING_EFFORT", "").strip() or "low"
         if provider in ("openai", "compatible", "ergo"):
-            messages = []
+            messages: list[dict[str, Any]] = []
+            # Chat Completions tool messages are text-only, so screenshots from tool results
+            # follow the block of tool messages in a user message.
+            pending: list[str] = []
             for message in request.messages:
+                if pending and message.role != "tool":
+                    messages.append(_image_message(pending))
+                    pending = []
                 item: dict[str, Any] = {"role": message.role, "content": message.content}
+                if message.images and provider == "ergo":
+                    item["content"] = (message.content + "\n[Images omitted: this provider "
+                                       "accepts text only]").strip()
+                elif message.images and message.role == "tool":
+                    pending.extend(message.images)
+                elif message.images:
+                    item["content"] = [{"type": "text", "text": message.content}, *(
+                        {"type": "image_url", "image_url": {"url": url}} for url in message.images)]
                 if message.tool_call_id:
                     item["tool_call_id"] = message.tool_call_id
                 if message.tool_calls:
@@ -411,6 +442,8 @@ class Gateway:
                         },
                     } for call in message.tool_calls]
                 messages.append(item)
+            if pending:
+                messages.append(_image_message(pending))
             common["messages"] = messages
             if request.tools:
                 common["tools"] = [{"type": "function", "function": {
@@ -430,13 +463,18 @@ class Gateway:
                     continue
                 blocks: list[dict[str, Any]] = []
                 if message.role == "tool":
-                    blocks.append({"type": "tool_result", "tool_use_id": message.tool_call_id, "content": message.content})
+                    result: Any = message.content
+                    if message.images:
+                        result = [{"type": "text", "text": message.content},
+                                  *map(_anthropic_image, message.images)]
+                    blocks.append({"type": "tool_result", "tool_use_id": message.tool_call_id, "content": result})
                 else:
                     if message.role == "assistant":
                         blocks.extend(block for block in message.thinking_blocks or []
                                       if block.get("type") in ("thinking", "redacted_thinking"))
                     if message.content:
                         blocks.append({"type": "text", "text": message.content})
+                    blocks.extend(map(_anthropic_image, message.images or []))
                     blocks.extend({"type": "tool_use", "id": c.id, "name": c.name, "input": c.arguments}
                                   for c in message.tool_calls or [])
                 converted.append({"role": "assistant" if message.role == "assistant" else "user", "content": blocks})
@@ -461,9 +499,11 @@ class Gateway:
                     "name": call_names.get(message.tool_call_id or "", message.tool_call_id or "tool"),
                     "response": result if isinstance(result, dict) else {"result": result},
                 }})
+                parts.extend(map(_gemini_image, message.images or []))
             else:
                 if message.content:
                     parts.append({"text": message.content})
+                parts.extend(map(_gemini_image, message.images or []))
                 for index, call in enumerate(message.tool_calls or []):
                     part: dict[str, Any] = {"functionCall": {"name": call.name, "args": call.arguments}}
                     # Gemini 3+ rejects a step whose first call lacks a signature; calls created
@@ -558,6 +598,12 @@ class Gateway:
             match := re.search(r"(?<![\w.])-?\d+(?:\.\d+)?(?:\s*[+\-*/%]\s*-?\d+(?:\.\d+)?)+", query)
         ):
             calls = [ToolCall(id="mock-calculator", name="calculator", arguments={"expression": match.group().strip()})]
+        elif "computer" in tools and "computer" not in used:
+            # Open the first URL in the request, otherwise look at the current page.
+            link = re.search(r"https?://[^\s<>\"')\]]+", query)
+            action = {"type": "navigate", "url": link.group().rstrip(".,;:!?")} if link else {
+                "type": "screenshot"}
+            calls = [ToolCall(id="mock-computer", name="computer", arguments={"actions": [action]})]
         elif request.response_schema is not None:
             content = json.dumps(_sample(request.response_schema), sort_keys=True)
         elif observations:

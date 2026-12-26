@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { Api, Row } from "@/lib/api";
+import { BrowserView } from "@/components/browser";
 import { ConfirmButton, ErrorBox, Json, Notice, ResourceStatus, StatusBadge, clip, plural, rows, segment, time, useAction, useResource } from "@/components/common";
 
 type Draft = { name: string; system_prompt: string; model: string; tools: string[]; extra_tools: string; collection_ids: string[]; max_steps: number };
@@ -53,6 +54,7 @@ export function Agents({ api, onTraces }: { api: Api; onTraces: (runId: string) 
   const [draft, setDraft] = useState(blank);
   const [input, setInput] = useState("");
   const [session, setSession] = useState("");
+  const [browser, setBrowser] = useState("");
   const [run, setRun] = useState<Row | null>(null);
   const [pollError, setPollError] = useState("");
   const action = useAction();
@@ -112,7 +114,12 @@ export function Agents({ api, onTraces }: { api: Api; onTraces: (runId: string) 
     const target = id;
     const selection = ++runSelection.current;
     void runAction.perform(async () => {
-      const body = { input, background: true, ...(session.trim() ? { session_id: session.trim() } : {}) };
+      const body = {
+        input,
+        background: true,
+        ...(session.trim() ? { session_id: session.trim() } : {}),
+        ...(draft.tools.includes("computer") && browser.trim() ? { browser_session_id: browser.trim() } : {}),
+      };
       const next = await api.request(`/v1/agents/${segment(target)}/runs`, { method: "POST", body: JSON.stringify(body) }) as Row;
       if (selection === runSelection.current) {
         setRun(next); setPollError("");
@@ -205,6 +212,7 @@ export function Agents({ api, onTraces }: { api: Api; onTraces: (runId: string) 
         <form onSubmit={e => { e.preventDefault(); start(); }}>
           <label>Task input<textarea required rows={3} value={input} onChange={e => setInput(e.target.value)} /></label>
           <label>Session ID <small>Optional. Runs with the same session ID share conversation memory.</small><input maxLength={200} value={session} onChange={e => setSession(e.target.value)} /></label>
+          {draft.tools.includes("computer") && <label>Browser session <small>Optional. The computer tool drives this open browser; otherwise each run gets its own.</small><input maxLength={64} pattern="[A-Za-z0-9\-]{1,64}" value={browser} onChange={e => setBrowser(e.target.value)} /></label>}
           <button disabled={runAction.busy || !input.trim()}>Start run →</button>
         </form>
         {run && <RunDetail api={api} run={run} busy={runAction.busy} onAct={act} onTraces={onTraces} />}
@@ -229,6 +237,7 @@ function RunDetail({ api, run, busy, onAct, onTraces }: { api: Api; run: Row; bu
       <strong>Approval required: {String(pending.name)}</strong>
       <p className="muted">The agent wants to call this sensitive tool with the arguments below. Rejecting tells the agent the call was denied, and the run continues without it.</p>
       <Json value={pending.arguments ?? {}} />
+      {pending.name === "computer" && <BrowserView key={String(run.browser_session_id || run.id)} api={api} id={String(run.browser_session_id || run.id)} interactive={false} targets={rows((pending.arguments as Row | undefined)?.actions)} />}
       <div className="actions">
         <button className="primary" disabled={busy} onClick={() => onAct("approve", { approved: true })}>Approve tool call</button>
         <button disabled={busy} onClick={() => onAct("approve", { approved: false })}>Reject tool call</button>
