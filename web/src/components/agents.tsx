@@ -114,7 +114,12 @@ export function Agents({ api, onTraces }: { api: Api; onTraces: (runId: string) 
     const target = id;
     const selection = ++runSelection.current;
     void runAction.perform(async () => {
-      const body = { input, background: true, ...(session.trim() ? { session_id: session.trim() } : {}), ...(browser.trim() ? { browser_session_id: browser.trim() } : {}) };
+      const body = {
+        input,
+        background: true,
+        ...(session.trim() ? { session_id: session.trim() } : {}),
+        ...(draft.tools.includes("computer") && browser.trim() ? { browser_session_id: browser.trim() } : {}),
+      };
       const next = await api.request(`/v1/agents/${segment(target)}/runs`, { method: "POST", body: JSON.stringify(body) }) as Row;
       if (selection === runSelection.current) {
         setRun(next); setPollError("");
@@ -232,7 +237,7 @@ function RunDetail({ api, run, busy, onAct, onTraces }: { api: Api; run: Row; bu
       <strong>Approval required: {String(pending.name)}</strong>
       <p className="muted">The agent wants to call this sensitive tool with the arguments below. Rejecting tells the agent the call was denied, and the run continues without it.</p>
       <Json value={pending.arguments ?? {}} />
-      {pending.name === "computer" && <BrowserView api={api} id={String(run.browser_session_id || run.id)} interactive={false} targets={rows((pending.arguments as Row | undefined)?.actions)} />}
+      {pending.name === "computer" && <BrowserView key={String(run.browser_session_id || run.id)} api={api} id={String(run.browser_session_id || run.id)} interactive={false} targets={rows((pending.arguments as Row | undefined)?.actions)} />}
       <div className="actions">
         <button className="primary" disabled={busy} onClick={() => onAct("approve", { approved: true })}>Approve tool call</button>
         <button disabled={busy} onClick={() => onAct("approve", { approved: false })}>Reject tool call</button>

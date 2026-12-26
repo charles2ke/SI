@@ -1,7 +1,8 @@
 import asyncio
 import base64
+import gc
 import json
-from types import SimpleNamespace
+import weakref
 
 import httpx2
 import pytest
@@ -205,19 +206,26 @@ async def test_network_guard_blocks_private_and_unlisted_destinations():
 class FakeRoute:
     """A Playwright route whose responses are (status, Location) pairs by URL."""
 
-    def __init__(self, url, responses, *, navigation=True, method="GET"):
-        self.request = SimpleNamespace(url=url, method=method,
-                                       is_navigation_request=lambda: navigation)
+    def __init__(self, url, responses, *, navigation=True, method="GET", frame=None,
+                 frame_error=False, fetch_delay=0):
+        self.request = FakeRequest(url, method, navigation,
+                                   frame if frame is not None else FakeFrame(), frame_error)
         self.responses = responses
+        self.fetch_delay = fetch_delay
         self.fetched = []
+        self.response_objects = []
         self.result = None
 
     async def fetch(self, url=None, max_redirects=None):
         assert max_redirects == 0
+        if self.fetch_delay:
+            await asyncio.sleep(self.fetch_delay)
         url = url or self.request.url
         self.fetched.append(url)
         status, location = self.responses[url]
-        return SimpleNamespace(status=status, headers={"location": location} if location else {})
+        response = FakeAPIResponse(status, location)
+        self.response_objects.append(response)
+        return response
 
     async def fulfill(self, response=None, **page):
         self.result = ("fulfill", response.status if response else page["body"])
@@ -227,6 +235,38 @@ class FakeRoute:
 
     async def continue_(self):
         self.result = ("continue",)
+
+
+class FakeRequest:
+    def __init__(self, url, method, navigation, frame, frame_error):
+        self.url = url
+        self.method = method
+        self._navigation = navigation
+        self._frame = frame
+        self._frame_error = frame_error
+
+    def is_navigation_request(self):
+        return self._navigation
+
+    @property
+    def frame(self):
+        if self._frame_error:
+            raise RuntimeError("popup frame is not available yet")
+        return self._frame
+
+
+class FakeFrame:
+    pass
+
+
+class FakeAPIResponse:
+    def __init__(self, status, location):
+        self.status = status
+        self.headers = {"location": location} if location else {}
+        self.disposed = False
+
+    async def dispose(self):
+        self.disposed = True
 
 
 async def test_network_guard_checks_every_redirect():
@@ -251,19 +291,151 @@ async def test_network_guard_checks_every_redirect():
     }, navigation=False)
     await route(images)
     assert images.result == ("fulfill", 200) and len(images.fetched) == 3
+    assert all(response.disposed for response in images.response_objects)
     loop = FakeRoute("https://example.com/l", {"https://example.com/l": (302, "/l")}, navigation=False)
     await route(loop)
     assert loop.result == ("abort", "blockedbyclient") and len(loop.fetched) == 6
+    assert all(response.disposed for response in loop.response_objects)
     posted = FakeRoute("https://example.com/p", {"https://example.com/p": (303, "/done")},
                        navigation=False, method="POST")
     await route(posted)
     assert posted.result == ("abort", "blockedbyclient")
+    assert all(response.disposed for response in posted.response_objects)
+    redirected_post = FakeRoute("https://example.com/p", {"https://example.com/p": (307, "/done")},
+                                method="POST")
+    await route(redirected_post)
+    assert redirected_post.result == ("abort", "blockedbyclient")
+    assert all(response.disposed for response in redirected_post.response_objects)
     blocked = FakeRoute("https://internal.example.org/", {})
     await route(blocked)
     assert blocked.result == ("abort", "blockedbyclient") and not blocked.fetched
     data = FakeRoute("data:text/html,hi", {})
     await route(data)
     assert data.result == ("continue",)
+
+
+async def test_navigation_redirect_limit_persists_across_hops():
+    network = guard()
+    frame = FakeFrame()
+    url = "https://example.com/0"
+    routes = []
+    for hop in range(browser_server.MAX_REDIRECTS + 1):
+        location = f"https://EXAMPLE.com:443/a b/{hop + 1}"
+        browser_url = f"https://example.com/a%20b/{hop + 1}"
+        route = FakeRoute(url, {url: (302, location)}, frame=frame)
+        routes.append(route)
+        await network.route(route)
+        url = browser_url
+
+    assert [route.result[0] for route in routes] == [
+        "fulfill",
+    ] * browser_server.MAX_REDIRECTS + ["abort"]
+    assert routes[-1].result == ("abort", "blockedbyclient")
+    assert all(response.disposed for route in routes for response in route.response_objects)
+
+
+async def test_navigation_budgets_are_scoped_and_frames_are_not_retained():
+    network = guard()
+    frame = FakeFrame()
+    first_url = "https://example.com/0"
+    second_url = "https://example.com/1"
+    first = FakeRoute(first_url, {first_url: (302, second_url)}, frame=frame)
+    await network.route(first)
+    terminal = FakeRoute(second_url, {second_url: (200, None)}, frame=frame)
+    await network.route(terminal)
+    assert terminal.result == ("fulfill", 200)
+
+    # A completed chain clears its state, so a later independent navigation starts fresh.
+    start = "https://example.com/independent"
+    target = "https://example.com/independent-next"
+    independent = FakeRoute(start, {start: (302, target)}, frame=frame)
+    await network.route(independent)
+    assert independent.result[0] == "fulfill"
+    independent_terminal = FakeRoute(target, {target: (200, None)}, frame=frame)
+    await network.route(independent_terminal)
+    assert independent_terminal.result == ("fulfill", 200)
+
+    # A separate page sharing this guard has its own pending budget.
+    other_frame = FakeFrame()
+    other_start = "https://example.com/other"
+    other_target = "https://example.com/other-next"
+    other = FakeRoute(other_start, {other_start: (302, other_target)}, frame=other_frame)
+    await network.route(other)
+    assert other.result[0] == "fulfill"
+
+    orphan = FakeFrame()
+    orphan_ref = weakref.ref(orphan)
+    orphan_route = FakeRoute("https://example.com/orphan", {
+        "https://example.com/orphan": (302, "https://example.com/next"),
+    }, frame=orphan)
+    await network.route(orphan_route)
+    del orphan_route, orphan
+    gc.collect()
+    assert orphan_ref() is None
+    assert len(network.navigation_redirects) == 1
+    assert network.navigation_redirects.get(other_frame) is not None
+
+
+async def test_interrupted_navigation_redirect_conservatively_uses_pending_budget():
+    network = guard()
+    frame = FakeFrame()
+    url = "https://example.com/0"
+    for hop in range(browser_server.MAX_REDIRECTS):
+        target = f"https://example.com/{hop + 1}"
+        route = FakeRoute(url, {url: (302, target)}, frame=frame)
+        await network.route(route)
+        assert route.result[0] == "fulfill"
+        url = target
+
+    # If the script redirect is canceled, an unrelated navigation on that frame
+    # conservatively consumes the pending budget rather than silently resetting it.
+    independent_url = "https://example.com/independent"
+    independent = FakeRoute(
+        independent_url, {independent_url: (302, "https://example.com/independent-next")},
+        frame=frame)
+    await network.route(independent)
+    assert independent.result == ("abort", "blockedbyclient")
+    assert all(response.disposed for response in independent.response_objects)
+
+
+async def test_popup_navigation_without_frame_still_follows_checked_redirects():
+    url = "https://example.com/popup"
+    target = "https://example.com/popup-final"
+    route = FakeRoute(url, {url: (302, target), target: (200, None)}, frame_error=True)
+    await guard().route(route)
+    assert route.fetched == [url, target]
+    assert route.result == ("fulfill", 200)
+    assert all(response.disposed for response in route.response_objects)
+
+
+async def test_navigation_state_is_cleared_for_non_http_and_superseded_hops():
+    network = guard()
+    frame = FakeFrame()
+    start = "https://example.com/start"
+    target = "https://example.com/target"
+    redirect = FakeRoute(start, {start: (302, target)}, frame=frame)
+    await network.route(redirect)
+    assert network.navigation_redirects.get(frame) is not None
+
+    data = FakeRoute("data:text/html,hi", {}, frame=frame)
+    await network.route(data)
+    assert data.result == ("continue",)
+    assert network.navigation_redirects.get(frame) is None
+
+    stale_url = "https://example.com/slow"
+    stale_target = "https://example.com/slow-next"
+    stale = FakeRoute(stale_url, {stale_url: (302, stale_target)}, frame=frame,
+                      fetch_delay=0.01)
+    pending = asyncio.create_task(network.route(stale))
+    await asyncio.sleep(0)
+    current_url = "https://example.com/current"
+    current = FakeRoute(current_url, {current_url: (200, None)}, frame=frame)
+    await network.route(current)
+    await pending
+    assert current.result == ("fulfill", 200)
+    assert stale.result == ("abort", "blockedbyclient")
+    assert all(response.disposed for response in stale.response_objects)
+    assert network.navigation_redirects.get(frame) is None
 
 
 async def test_busy_sessions_refuse_batches_instead_of_queueing(service, factory, monkeypatch):
@@ -560,3 +732,52 @@ def test_production_requires_a_browser_token(monkeypatch):
     for token in ("short", "si-local-browser-token"):
         with pytest.raises(RuntimeError, match="SI_BROWSER_TOKEN"):
             create_app(Factory(), token=token)
+
+
+def test_browser_service_requires_a_token_in_every_environment(monkeypatch):
+    monkeypatch.delenv("SI_ENV", raising=False)
+    monkeypatch.delenv("SI_BROWSER_TOKEN", raising=False)
+    with pytest.raises(RuntimeError, match="SI_BROWSER_TOKEN"):
+        create_app(Factory())
+    with pytest.raises(RuntimeError, match="SI_BROWSER_TOKEN"):
+        create_app(Factory(), token="")
+
+
+async def test_computer_tool_only_recreates_run_owned_browser_sessions(database, monkeypatch):
+    calls = []
+
+    async def act(self, project_id, session_id, actions, *, create=False):
+        calls.append((session_id, create))
+        if create:
+            return {"url": None, "title": None}
+        raise BrowserError(404, "Browser session not found")
+
+    monkeypatch.setattr(BrowserClient, "act", act)
+    with database() as session:
+        session.add(Agent(
+            id="browser-owner", project_id="test-one", name="Browser", tools=["computer"],
+        ))
+        owned_run = Run(project_id="test-one", agent_id="browser-owner", input="go")
+        session.add(owned_run)
+        session.flush()
+
+        owned_tools = await build_tools(
+            session, None, "test-one", [], ["computer"], browser_session_id=owned_run.id,
+            create_browser_session=True,
+        )
+        await owned_tools["computer"].call({"actions": [{"type": "screenshot"}]})
+        assert calls[-1] == (owned_run.id, True)
+
+        shared_run = Run(
+            project_id="test-one", agent_id="browser-owner", input="go",
+            browser_session_id=owned_run.id,
+        )
+        session.add(shared_run)
+        session.flush()
+        shared_tools = await build_tools(
+            session, None, "test-one", [], ["computer"],
+            browser_session_id=shared_run.browser_session_id, create_browser_session=False,
+        )
+        with pytest.raises(BrowserError, match="Browser session not found"):
+            await shared_tools["computer"].call({"actions": [{"type": "screenshot"}]})
+        assert calls[-1] == (owned_run.id, False)

@@ -148,6 +148,11 @@ pixels in a 1280x800 viewport.
 docker compose --profile browser up --build -d
 ```
 
+The browser service requires a nonempty `SI_BROWSER_TOKEN` in every environment.
+Compose supplies `si-local-browser-token` for local development; replace it with a
+secret for deployments. In production, the token must be at least 16 characters and
+must not be the Compose demo token.
+
 Browsers live in a separate service (`si.browser.server`), so the API, the worker and
 people share each session. The console's **Browser** tab shows open sessions live:
 click the screenshot to click in the page, type, press keys, scroll, navigate, or
@@ -479,7 +484,8 @@ Set `SI_ENV=production`. The API and worker then refuse to start unless
 `SI_BOOTSTRAP_KEY` and `SI_KEY_HASH_SECRET` are different secrets of at least 16
 characters (not the demo key), `SI_ENABLE_PYTHON_TOOL` is off, and, when
 `SI_BROWSER_URL` is set, `SI_BROWSER_TOKEN` is a secret of at least 16 characters (the
-browser service checks this too). Production mode also
+browser service enforces the nonempty-token requirement in every environment and the
+same production strength requirement when it runs in production). Production mode also
 hides the OpenAPI pages (unless `SI_ENABLE_DOCS=true`) and adds HSTS to API responses.
 
 ```sh

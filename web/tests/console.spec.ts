@@ -1880,9 +1880,17 @@ test("the browser tab explains how to enable the browser service", async ({ page
 test("approving a computer call shows the agent's browser and starts runs in a chosen session", async ({ page }, testInfo) => {
   const call = { id: "call-1", name: "computer", arguments: { actions: [{ type: "click", x: 900, y: 258 }] } };
   let started: Body = null;
+  let textStarted: Body = null;
   await mock(page, (path, method, body) => {
-    if (path === "/v1/agents") return { data: [{ id: "agent-web", name: "Web researcher", model: "local-model", tools: ["computer"], collection_ids: [], max_steps: 8 }] };
+    if (path === "/v1/agents") return { data: [
+      { id: "agent-web", name: "Web researcher", model: "local-model", tools: ["computer"], collection_ids: [], max_steps: 8 },
+      { id: "agent-text", name: "Text researcher", model: "local-model", tools: ["http_fetch"], collection_ids: [], max_steps: 8 },
+    ] };
     if (path === "/v1/tools") return { data: [{ name: "computer", description: "Operate a shared web browser.", sensitive: true, available: true }] };
+    if (path === "/v1/agents/agent-text/runs" && method === "POST") {
+      textStarted = body;
+      return new Reply(201, { id: "run-text", input: "Summarize the report", status: "completed", output: "Done", events: [] });
+    }
     if (path === "/v1/agents/agent-web/runs" && method === "POST") {
       started = body;
       return new Reply(201, { id: "run-web", input: "Find the approvals guide", status: "waiting_approval", browser_session_id: "b-docs", pending_tool: { ...call, approved: null, remaining: [] }, events: [{ type: "approval_required", data: call }] });
@@ -1904,4 +1912,89 @@ test("approving a computer call shows the agent's browser and starts runs in a c
   expect(started).toEqual({ input: "Find the approvals guide", background: true, browser_session_id: "b-docs" });
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({ path: testInfo.outputPath("browser-approval.png"), fullPage: true });
+
+  await page.getByRole("button", { name: /Text researcher/ }).click();
+  await expect(page.getByLabel("Browser session")).toHaveCount(0);
+  await page.getByLabel("Task input").fill("Summarize the report");
+  await page.getByRole("button", { name: "Start run →" }).click();
+  await expect.poll(() => textStarted).toEqual({ input: "Summarize the report", background: true });
 });
+
+test("switching approval runs clears the previous browser preview", async ({ page }) => {
+  let releaseSecond!: () => void;
+  const secondReady = new Promise<void>(resolve => { releaseSecond = resolve; });
+  let secondRequested = false;
+  const runs = ["one", "two"].map((name, index) => ({
+    id: `run-${name}`, input: `Task ${name}`, status: "waiting_approval",
+    browser_session_id: `b-${name}`,
+    pending_tool: { name: "computer", arguments: { actions: [{ type: "click", x: 100 + index * 100, y: 200 }] } },
+    events: [],
+  }));
+  await mock(page, async path => {
+    if (path === "/v1/agents") return { data: [{ id: "agent-web", name: "Web researcher", model: "local-model", tools: ["computer"], collection_ids: [], max_steps: 8 }] };
+    if (path === "/v1/runs") return { data: runs };
+    if (path === "/v1/runs/run-one") return runs[0];
+    if (path === "/v1/runs/run-two") return runs[1];
+    if (path === "/v1/browser-sessions/b-one") return { title: "First page", screenshot: pageShot("First page") };
+    if (path === "/v1/browser-sessions/b-two") {
+      secondRequested = true;
+      await secondReady;
+      return { title: "Second page", screenshot: pageShot("Second page") };
+    }
+  });
+  await connect(page); await go(page, "Agents");
+  await page.getByRole("button", { name: /Web researcher/ }).click();
+  const history = page.getByRole("region", { name: "Recent runs" });
+  await history.getByRole("button", { name: /Task one/ }).click();
+  const preview = page.getByRole("region", { name: "Browser session" });
+  await expect(preview.getByRole("img", { name: "Screenshot of First page" })).toBeVisible();
+  await history.getByRole("button", { name: /Task two/ }).click();
+  await expect.poll(() => secondRequested).toBe(true);
+  await expect(preview.getByRole("img")).toHaveCount(0);
+  await expect(preview.getByText("Loading screenshot…")).toBeVisible();
+  releaseSecond();
+  await expect(preview.getByRole("img", { name: "Screenshot of Second page" })).toBeVisible();
+  await expect(preview.locator(".target")).toHaveAttribute("title", "click at 200, 200");
+});
+
+for (const staleStatus of [200, 404, 500]) {
+  test(`browser ignores stale poll ${staleStatus} after an action and serializes polls`, async ({ page }) => {
+    await page.clock.install();
+    let releasePoll!: () => void;
+    const pollReady = new Promise<void>(resolve => { releasePoll = resolve; });
+    let polls = 0;
+    const before = { id: "b-docs", title: "Before action", screenshot: pageShot("Before action") };
+    const after = { id: "b-docs", title: "After action", screenshot: pageShot("After action") };
+    let current = before;
+    await mock(page, async (path, method) => {
+      if (path === "/v1/browser-sessions") return { data: [{ id: "b-docs", title: "Docs" }], configured: true };
+      if (path === "/v1/browser-sessions/b-docs" && method === "GET") {
+        polls += 1;
+        if (polls === 2) {
+          await pollReady;
+          return staleStatus === 200 ? before : new Reply(staleStatus, { detail: "Stale poll error" });
+        }
+        return current;
+      }
+      if (path === "/v1/browser-sessions/b-docs/actions") { current = after; return after; }
+    });
+    await connect(page); await go(page, "Browser");
+    const view = page.getByRole("region", { name: "Browser session" });
+    await expect(view.getByRole("img", { name: "Screenshot of Before action" })).toBeVisible();
+    await page.clock.runFor(2100);
+    await expect.poll(() => polls).toBe(2);
+    await page.clock.runFor(6100);
+    expect(polls).toBe(2);
+    await view.getByRole("button", { name: "Back", exact: true }).click();
+    await expect(view.getByRole("img", { name: "Screenshot of After action" })).toBeVisible();
+    const staleResponse = page.waitForResponse(response => response.url().endsWith("/v1/browser-sessions/b-docs") && response.request().method() === "GET");
+    releasePoll();
+    await staleResponse;
+    await page.waitForTimeout(100);
+    await expect(view.getByRole("img", { name: "Screenshot of After action" })).toBeVisible();
+    await expect(view.getByRole("alert")).toHaveCount(0);
+    await page.clock.runFor(2100);
+    await expect.poll(() => polls).toBe(3);
+    await expect(view.getByRole("img", { name: "Screenshot of After action" })).toBeVisible();
+  });
+}

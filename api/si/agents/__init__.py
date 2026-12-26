@@ -391,6 +391,7 @@ class AgentExecutor:
                     self.session, self.gateway, run.project_id, agent.collection_ids, agent.tools,
                     session_id=run.session_id,
                     browser_session_id=run.browser_session_id or run.id,
+                    create_browser_session=run.browser_session_id is None,
                 )
             tools = {name: tool for name, tool in tools.items() if name in agent.tools}
             if not run.messages:

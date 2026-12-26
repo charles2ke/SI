@@ -78,20 +78,27 @@ export function BrowserView({ api, id, interactive = true, targets = [], onClose
   const [typed, setTyped] = useState("");
   const action = useAction();
   const busy = useRef(false);
+  const pollGeneration = useRef(0);
   const path = `/v1/browser-sessions/${segment(id)}`;
 
   useEffect(() => {
     const controller = new AbortController();
+    let pollInFlight = false;
     async function poll() {
-      if (busy.current || document.hidden) return;
+      if (busy.current || pollInFlight || document.hidden) return;
+      pollInFlight = true;
+      const generation = pollGeneration.current;
       try {
         const next = await api.request(path, { signal: controller.signal }) as Row;
-        if (!busy.current) { setState(next); setPollError(""); setMissing(false); }
+        if (!controller.signal.aborted && generation === pollGeneration.current && !busy.current) { setState(next); setPollError(""); setMissing(false); }
       } catch (e) {
+        if (controller.signal.aborted || generation !== pollGeneration.current || busy.current) return;
         if ((e as Error).name === "AbortError") return;
         // A run's own browser opens with its first approved action.
         if (e instanceof ApiError && e.status === 404) { setState(null); setPollError(""); setMissing(true); }
         else setPollError((e as Error).message);
+      } finally {
+        pollInFlight = false;
       }
     }
     void poll();
@@ -100,7 +107,9 @@ export function BrowserView({ api, id, interactive = true, targets = [], onClose
   }, [api, path]);
 
   function act(actions: Row[]) {
+    if (busy.current) return;
     busy.current = true;
+    pollGeneration.current += 1;
     void action.perform(async () => {
       try {
         const next = await api.request(`${path}/actions`, { method: "POST", body: JSON.stringify({ actions }) }) as Row;

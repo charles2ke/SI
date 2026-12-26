@@ -26,6 +26,7 @@ import re
 import socket
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Annotated, Any
@@ -96,6 +97,13 @@ class UnsafeDestination(ValueError):
     pass
 
 
+@dataclass
+class NavigationRedirectState:
+    token: object
+    redirects: int = 0
+    awaiting_navigation: bool = False
+
+
 class NetworkGuard:
     """Allows page requests only to allowlisted hosts that resolve to public addresses."""
 
@@ -104,6 +112,8 @@ class NetworkGuard:
         self.patterns = allowed_patterns() if patterns is None else patterns
         self.resolve = resolve or self._resolve
         self.cache: dict[tuple[str, int], tuple[float, bool]] = {}
+        self.navigation_redirects: weakref.WeakKeyDictionary[Any, NavigationRedirectState] = (
+            weakref.WeakKeyDictionary())
 
     @staticmethod
     async def _resolve(hostname: str, port: int) -> set[str]:
@@ -148,9 +158,36 @@ class NetworkGuard:
 
     async def route(self, route: Any) -> None:
         request = route.request
+        is_navigation = False
+        frame = None
+        navigation_token = None
+        response = None
         try:
+            is_navigation = request.is_navigation_request()
+            if is_navigation:
+                # Popup requests may not have a frame until their first response commits.
+                with contextlib.suppress(Exception):
+                    frame = request.frame
+            if frame is not None:
+                try:
+                    state = self.navigation_redirects.get(frame)
+                    if state is not None and state.awaiting_navigation:
+                        navigation_token = state.token
+                        redirect_count = state.redirects
+                    else:
+                        navigation_token = object()
+                        redirect_count = 0
+                    # A fulfilled redirect page starts the next navigation on this frame.
+                    # Reserve it before awaiting so concurrent requests cannot share a budget.
+                    self.navigation_redirects[frame] = NavigationRedirectState(
+                        navigation_token, redirects=redirect_count, awaiting_navigation=False)
+                except TypeError:
+                    # If a wrapper cannot be weakly referenced, follow this one navigation's
+                    # checked redirect chain locally instead of retaining a frame identifier.
+                    frame = None
             await self.check(request.url)
             if urlsplit(request.url).scheme not in {"http", "https"}:
+                self._clear_navigation(frame, navigation_token)
                 await route.continue_()
                 return
             # Chromium follows redirects without calling route handlers again, so SI makes the
@@ -160,7 +197,10 @@ class NetworkGuard:
             for hops in range(MAX_REDIRECTS + 1):
                 location = response.headers.get("location")
                 if not 300 <= response.status < 400 or not location:
+                    if frame is not None and not self._navigation_is_current(frame, navigation_token):
+                        raise UnsafeDestination("Navigation was superseded")
                     await route.fulfill(response=response)
+                    self._clear_navigation(frame, navigation_token)
                     return
                 if hops == MAX_REDIRECTS:
                     raise UnsafeDestination("Too many redirects")
@@ -168,17 +208,50 @@ class NetworkGuard:
                 await self.check(url)
                 if urlsplit(url).scheme not in {"http", "https"}:
                     raise UnsafeDestination("Only HTTP(S) redirects are allowed")
-                if request.is_navigation_request():
-                    # A new navigation goes through this handler again and keeps the address bar right.
+                if is_navigation and frame is not None:
+                    if not self._navigation_is_current(frame, navigation_token):
+                        raise UnsafeDestination("Navigation was superseded")
+                    if redirect_count >= MAX_REDIRECTS:
+                        raise UnsafeDestination("Too many redirects")
+                    if request.method != "GET" and not (
+                            request.method == "POST" and response.status in {301, 302, 303}):
+                        raise UnsafeDestination(
+                            "This navigation redirect would change or preserve an unsupported method")
+                    # Do not match the next request URL: Chromium's WHATWG URL serialization
+                    # can canonicalize a Location differently from Python. The next navigation
+                    # on this frame consumes this pending budget; if the redirect is interrupted,
+                    # a later navigation conservatively consumes it too.
+                    self.navigation_redirects[frame] = NavigationRedirectState(
+                        navigation_token, redirect_count + 1, awaiting_navigation=True)
                     await route.fulfill(status=200, content_type="text/html", body=redirect_page(url))
                     return
+                if is_navigation and request.method not in {"GET", "HEAD"}:
+                    raise UnsafeDestination("Cannot safely follow a popup navigation redirect")
                 if request.method not in {"GET", "HEAD"}:
                     raise UnsafeDestination("Redirects of non-GET subresource requests are not followed")
+                await _quietly(response.dispose())
+                response = None
                 response = await route.fetch(url=url, max_redirects=0)
         except UnsafeDestination:
+            self._clear_navigation(frame, navigation_token)
             await route.abort("blockedbyclient")
         except Exception:  # noqa: BLE001 - a failed request is reported to the page like any network error
+            self._clear_navigation(frame, navigation_token)
             await _quietly(route.abort("failed"))
+        finally:
+            if response is not None:
+                await _quietly(response.dispose())
+
+    def _navigation_is_current(self, frame: Any, token: object | None) -> bool:
+        try:
+            state = self.navigation_redirects.get(frame)
+        except TypeError:
+            return False
+        return state is not None and state.token is token
+
+    def _clear_navigation(self, frame: Any, token: object | None) -> None:
+        if frame is not None and self._navigation_is_current(frame, token):
+            self.navigation_redirects.pop(frame, None)
 
 
 def redirect_page(url: str) -> str:
@@ -426,6 +499,8 @@ def create_app(factory: PageFactory | None = None, guard: NetworkGuard | None = 
     chromium = Chromium() if factory is None else None
     pool = SessionPool(factory or chromium, guard, **limits)  # type: ignore[arg-type]
     secret = os.getenv("SI_BROWSER_TOKEN", "") if token is None else token
+    if not secret:
+        raise RuntimeError("SI_BROWSER_TOKEN must be configured")
     if os.getenv("SI_ENV", "").strip().lower() == "production" and (
             len(secret) < MIN_SECRET_LENGTH or secret == DEMO_BROWSER_TOKEN):
         raise RuntimeError("SI_BROWSER_TOKEN must be a secret of at least 16 characters, "

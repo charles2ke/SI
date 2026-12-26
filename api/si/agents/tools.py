@@ -332,6 +332,7 @@ async def build_tools(
     enabled: list[str],
     session_id: str | None = None,
     browser_session_id: str | None = None,
+    create_browser_session: bool = False,
 ) -> dict[str, RegisteredTool]:
     tools: dict[str, RegisteredTool] = {}
 
@@ -368,7 +369,7 @@ async def build_tools(
             raise ValueError("computer needs a browser session")
         state = await BrowserClient().act(
             project_id, browser_session_id, parse_browser_actions(arguments["actions"]),
-            create=True,
+            create=create_browser_session,
         )
         result = {"url": state.get("url"), "title": state.get("title")}
         if state.get("error"):
