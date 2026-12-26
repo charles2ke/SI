@@ -1,5 +1,7 @@
+import asyncio
 import base64
 import json
+from types import SimpleNamespace
 
 import httpx2
 import pytest
@@ -8,6 +10,8 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 import si.agents.tools as agent_tools
+import si.browser
+import si.browser.server as browser_server
 from si import main
 from si.agents import AgentExecutor
 from si.agents.tools import RegisteredTool, ToolResult, build_tools
@@ -147,6 +151,7 @@ def configured(monkeypatch, service):
 
     monkeypatch.setattr(main, "BrowserClient", client)
     monkeypatch.setattr(agent_tools, "BrowserClient", client)
+    monkeypatch.setattr(si.browser, "BrowserClient", client)
     monkeypatch.setenv("SI_BROWSER_URL", "http://browser")
     return service
 
@@ -195,6 +200,87 @@ async def test_network_guard_blocks_private_and_unlisted_destinations():
     ):
         with pytest.raises(ValueError, match=message):
             await check(url)
+
+
+class FakeRoute:
+    """A Playwright route whose responses are (status, Location) pairs by URL."""
+
+    def __init__(self, url, responses, *, navigation=True, method="GET"):
+        self.request = SimpleNamespace(url=url, method=method,
+                                       is_navigation_request=lambda: navigation)
+        self.responses = responses
+        self.fetched = []
+        self.result = None
+
+    async def fetch(self, url=None, max_redirects=None):
+        assert max_redirects == 0
+        url = url or self.request.url
+        self.fetched.append(url)
+        status, location = self.responses[url]
+        return SimpleNamespace(status=status, headers={"location": location} if location else {})
+
+    async def fulfill(self, response=None, **page):
+        self.result = ("fulfill", response.status if response else page["body"])
+
+    async def abort(self, reason="failed"):
+        self.result = ("abort", reason)
+
+    async def continue_(self):
+        self.result = ("continue",)
+
+
+async def test_network_guard_checks_every_redirect():
+    route = guard().route
+    # Chromium would follow redirects without asking again, so SI checks each hop itself.
+    private = FakeRoute("https://example.com/r", {"https://example.com/r": (302, "https://internal.example.org/")})
+    await route(private)
+    assert private.result == ("abort", "blockedbyclient")
+    unlisted = FakeRoute("https://example.com/r", {"https://example.com/r": (301, "https://other.test/")},
+                         navigation=False)
+    await route(unlisted)
+    assert unlisted.result == ("abort", "blockedbyclient")
+    # An allowed navigation redirect becomes a new navigation, which is checked again.
+    page = FakeRoute("https://example.com/r", {"https://example.com/r": (302, "/next?a=<b>")})
+    await route(page)
+    kind, body = page.result
+    assert kind == "fulfill" and 'location.replace("https://example.com/next?a=\\u003cb>")' in body
+    images = FakeRoute("https://example.com/i", {
+        "https://example.com/i": (302, "https://a.example.org/i"),
+        "https://a.example.org/i": (307, "https://a.example.org/j"),
+        "https://a.example.org/j": (200, None),
+    }, navigation=False)
+    await route(images)
+    assert images.result == ("fulfill", 200) and len(images.fetched) == 3
+    loop = FakeRoute("https://example.com/l", {"https://example.com/l": (302, "/l")}, navigation=False)
+    await route(loop)
+    assert loop.result == ("abort", "blockedbyclient") and len(loop.fetched) == 6
+    posted = FakeRoute("https://example.com/p", {"https://example.com/p": (303, "/done")},
+                       navigation=False, method="POST")
+    await route(posted)
+    assert posted.result == ("abort", "blockedbyclient")
+    blocked = FakeRoute("https://internal.example.org/", {})
+    await route(blocked)
+    assert blocked.result == ("abort", "blockedbyclient") and not blocked.fetched
+    data = FakeRoute("data:text/html,hi", {})
+    await route(data)
+    assert data.result == ("continue",)
+
+
+async def test_busy_sessions_refuse_batches_instead_of_queueing(service, factory, monkeypatch):
+    monkeypatch.setattr(browser_server, "LOCK_WAIT", 0.05)
+    transport = httpx2.ASGITransport(app=service)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://browser",
+                                  headers={"Authorization": "Bearer " + TOKEN}) as browser:
+        session_id = (await browser.post("/sessions", json={"project_id": "p"})).json()["id"]
+        lock = service.state.pool.sessions[session_id].lock
+        await lock.acquire()
+        busy = await browser.post(f"/sessions/{session_id}/actions", json={
+            "project_id": "p", "actions": [{"type": "click", "x": 1, "y": 1}]})
+        assert busy.status_code == 409 and "busy" in busy.json()["detail"]
+        lock.release()
+        await asyncio.sleep(0.1)
+        # The refused batch never runs later.
+        assert factory.pages[0].log == []
 
 
 def test_service_requires_token_and_isolates_projects(service, factory):
@@ -355,7 +441,9 @@ def test_runs_without_a_session_use_one_named_after_the_run(client, configured):
     assert run["pending_tool"]["arguments"] == {"actions": [{"type": "screenshot"}]}
     done = client.post(f"/v1/runs/{run['id']}/approve", json={"approved": True}).json()
     assert done["status"] == "completed", done.get("error")
-    assert client.get(f"/v1/browser-sessions/{run['id']}").status_code == 200
+    assert done["events"][-3]["type"] == "tool_result"
+    # The run's own browser closes with the run; shared ones stay open (see above).
+    assert client.get(f"/v1/browser-sessions/{run['id']}").status_code == 404
 
 
 class ScriptedGateway:

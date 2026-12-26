@@ -158,7 +158,9 @@ close the browser. `/v1/browser-sessions` offers the same over REST
 `computer` is sensitive, so **every batch needs approval**. In the console the
 approval shows the agent's current screen with its click targets numbered. Start a
 run with `browser_session_id` to drive a browser you opened; otherwise the run opens
-its own session, named after the run ID, at its first approved action. Sessions are
+its own session, named after the run ID, at its first approved action, and closes it
+when the run completes, fails or is cancelled. One batch runs at a time per browser; a
+batch that would wait more than 2 seconds for another is refused with 409. Sessions are
 per project, held in memory by the service (lost when it restarts), and closed after
 `SI_BROWSER_IDLE_SECONDS` without use. The model must accept images: OpenAI,
 Anthropic, Gemini and compatible vision models receive the screenshots; Ergo
@@ -620,7 +622,8 @@ for untrusted code. MCP servers and HTTP tools are also trusted integrations, re
 approval, and use the public-host allowlist. Never expose this demo key publicly.
 
 The computer-use browser loads only `SI_BROWSER_ALLOWED_HOSTS` and blocks private,
-loopback and link-local addresses for every request, but it cannot close every gap:
+loopback and link-local addresses for every request and redirect hop, but it cannot
+close every gap:
 a host can change its DNS answer between SI's check and Chromium's connection, and
 WebSocket traffic is not inspected. Page content can also try to instruct the
 model. Keep the service on its own network, as `docker-compose.yml` does

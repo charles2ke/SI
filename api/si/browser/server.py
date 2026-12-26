@@ -17,7 +17,9 @@ import asyncio
 import base64
 import contextlib
 import hmac
+import html
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -27,7 +29,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Annotated, Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -40,6 +42,11 @@ JPEG_QUALITY = 70
 NAVIGATION_TIMEOUT_MS = 15_000
 # With the load wait and screenshot below, a response stays inside the client's 25 seconds.
 BATCH_TIMEOUT = 15.0
+# Wait for another batch in the same session at most this long, then report it busy. The lock
+# wait, batch, load wait (2 s) and screenshot (5 s) stay inside the client's 25 second timeout,
+# so a batch never runs after its caller has given up and reported a failure.
+LOCK_WAIT = 2.0
+MAX_REDIRECTS = 5
 DNS_TTL = 60.0
 SCROLL_SETTLE = 0.3
 KEYS = {
@@ -140,12 +147,44 @@ class NetworkGuard:
             raise UnsafeDestination("Non-public network destinations are forbidden")
 
     async def route(self, route: Any) -> None:
+        request = route.request
         try:
-            await self.check(route.request.url)
+            await self.check(request.url)
+            if urlsplit(request.url).scheme not in {"http", "https"}:
+                await route.continue_()
+                return
+            # Chromium follows redirects without calling route handlers again, so SI makes the
+            # request and checks every hop itself.
+            response = await route.fetch(max_redirects=0)
+            url = request.url
+            for hops in range(MAX_REDIRECTS + 1):
+                location = response.headers.get("location")
+                if not 300 <= response.status < 400 or not location:
+                    await route.fulfill(response=response)
+                    return
+                if hops == MAX_REDIRECTS:
+                    raise UnsafeDestination("Too many redirects")
+                url = urljoin(url, location)
+                await self.check(url)
+                if urlsplit(url).scheme not in {"http", "https"}:
+                    raise UnsafeDestination("Only HTTP(S) redirects are allowed")
+                if request.is_navigation_request():
+                    # A new navigation goes through this handler again and keeps the address bar right.
+                    await route.fulfill(status=200, content_type="text/html", body=redirect_page(url))
+                    return
+                if request.method not in {"GET", "HEAD"}:
+                    raise UnsafeDestination("Redirects of non-GET subresource requests are not followed")
+                response = await route.fetch(url=url, max_redirects=0)
         except UnsafeDestination:
             await route.abort("blockedbyclient")
-            return
-        await route.continue_()
+        except Exception:  # noqa: BLE001 - a failed request is reported to the page like any network error
+            await _quietly(route.abort("failed"))
+
+
+def redirect_page(url: str) -> str:
+    target = json.dumps(url).replace("<", "\\u003c")
+    return (f"<!doctype html><title>Redirecting</title><a href=\"{html.escape(url)}\">Continue</a>"
+            f"<script>location.replace({target})</script>")
 
 
 @dataclass
@@ -350,6 +389,20 @@ class SessionPool:
         }
 
 
+@contextlib.asynccontextmanager
+async def turn(item: BrowserSession) -> AsyncIterator[None]:
+    """Hold the session for one batch; people and agents take turns."""
+    try:
+        async with asyncio.timeout(LOCK_WAIT):
+            await item.lock.acquire()
+    except TimeoutError:
+        raise HTTPException(409, "The browser is busy with another batch; try again") from None
+    try:
+        yield
+    finally:
+        item.lock.release()
+
+
 class SessionCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     project_id: str = Field(min_length=1, max_length=64)
@@ -426,7 +479,7 @@ def create_app(factory: PageFactory | None = None, guard: NetworkGuard | None = 
         except Exception as exc:
             log.exception("browser launch failed")
             raise HTTPException(503, "Browser could not start") from exc
-        async with item.lock:
+        async with turn(item):
             if body.url:
                 error = await pool.run(item, [{"type": "navigate", "url": body.url}])
             return await pool.state(item, error=error, holding=True)
@@ -440,8 +493,7 @@ def create_app(factory: PageFactory | None = None, guard: NetworkGuard | None = 
     @service.post("/sessions/{session_id}/actions")
     async def act(session_id: str, body: ActionBatch) -> dict[str, Any]:
         item = pool.owned(body.project_id, check_id(session_id))
-        # People and agents take turns: one batch at a time per session.
-        async with item.lock:
+        async with turn(item):
             error = await pool.run(item, body.actions)
             return await pool.state(item, error=error, holding=True)
 

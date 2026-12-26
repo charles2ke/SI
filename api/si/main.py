@@ -825,8 +825,8 @@ def get_run(run_id: str, session: DB, key: Key):
 
 
 @app.post("/v1/runs/{run_id}/cancel")
-def cancel(run_id: str, session: DB, key: Key):
-    from si.agents import RunStateError, cancel_run
+async def cancel(run_id: str, session: DB, key: Key):
+    from si.agents import RunStateError, cancel_run, release_browser
     owned(session, Run, run_id, key.project_id)
     try:
         run = cancel_run(session, run_id)
@@ -834,6 +834,8 @@ def cancel(run_id: str, session: DB, key: Key):
         raise HTTPException(409, str(exc)) from exc
     audit(session, key, "run.cancel", run_id)
     session.commit()
+    # A running run is only asked to stop; its executor closes the browser when it does.
+    await release_browser(run)
     return serialize(run)
 
 
