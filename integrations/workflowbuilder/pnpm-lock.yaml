@@ -12,20 +12,20 @@ importers:
         specifier: ^2.0.0
         version: 2.0.0
       '@temporalio/activity':
-        specifier: 1.23.0
-        version: 1.23.0
+        specifier: 1.28.0
+        version: 1.28.0(long@5.3.2)(protobufjs@8.8.1)
       '@temporalio/client':
-        specifier: 1.23.0
-        version: 1.23.0
+        specifier: 1.28.0
+        version: 1.28.0(long@5.3.2)(protobufjs@8.8.1)
       '@temporalio/plugin':
-        specifier: 1.23.0
-        version: 1.23.0
+        specifier: 1.28.0
+        version: 1.28.0
       '@temporalio/worker':
-        specifier: 1.23.0
-        version: 1.23.0
+        specifier: 1.28.0
+        version: 1.28.0(long@5.3.2)(protobufjs@8.8.1)
       '@temporalio/workflow':
-        specifier: 1.23.0
-        version: 1.23.0
+        specifier: 1.28.0
+        version: 1.28.0(long@5.3.2)(protobufjs@8.8.1)
       '@types/node':
         specifier: ^22.20.8
         version: 22.20.8
@@ -34,25 +34,25 @@ importers:
         version: 19.3.4
       '@workflowbuilder/sdk':
         specifier: 4.0.0
-        version: 4.0.0(@types/react@19.3.4)(@xyflow/react@12.10.0(@types/react@19.3.4)(immer@10.2.0)(react-dom@19.1.0(react@19.1.0))(react@19.1.0))(class-variance-authority@0.7.1)(react-dom@19.1.0(react@19.1.0))(react@19.1.0)(tailwind-merge@3.7.3)(typescript@6.0.3)(zustand@5.1.0(@types/react@19.3.4)(immer@10.2.0)(react@19.1.0)(use-sync-external-store@1.7.0(react@19.1.0)))
+        version: 4.0.0(@types/react@19.3.4)(@xyflow/react@12.10.0(@types/react@19.3.4)(immer@10.2.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(class-variance-authority@0.7.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwind-merge@3.7.3)(typescript@6.0.3)(zustand@5.1.1(@types/react@19.3.4)(immer@10.2.0)(react@19.3.1)(use-sync-external-store@1.7.0(react@19.3.1)))
       '@workflowbuilder/temporal':
         specifier: 0.4.0
-        version: 0.4.0(@temporalio/activity@1.23.0)(@temporalio/client@1.23.0)(@temporalio/plugin@1.23.0)(@temporalio/worker@1.23.0)(@temporalio/workflow@1.23.0)
+        version: 0.4.0(@temporalio/activity@1.28.0(long@5.3.2)(protobufjs@8.8.1))(@temporalio/client@1.28.0(long@5.3.2)(protobufjs@8.8.1))(@temporalio/plugin@1.28.0)(@temporalio/worker@1.28.0(long@5.3.2)(protobufjs@8.8.1))(@temporalio/workflow@1.28.0(long@5.3.2)(protobufjs@8.8.1))
       '@xyflow/react':
         specifier: 12.10.0
-        version: 12.10.0(@types/react@19.3.4)(immer@10.2.0)(react-dom@19.1.0(react@19.1.0))(react@19.1.0)
+        version: 12.10.0(@types/react@19.3.4)(immer@10.2.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       react:
-        specifier: 19.1.0
-        version: 19.1.0
+        specifier: 19.3.1
+        version: 19.3.1
       react-dom:
-        specifier: 19.1.0
-        version: 19.1.0(react@19.1.0)
+        specifier: 19.3.1
+        version: 19.3.1(react@19.3.1)
       typescript:
         specifier: ^6.0.3
         version: 6.0.3
       zustand:
-        specifier: ^5.1.0
-        version: 5.1.0(@types/react@19.3.4)(immer@10.2.0)(react@19.1.0)(use-sync-external-store@1.7.0(react@19.1.0))
+        specifier: ^5.1.1
+        version: 5.1.1(@types/react@19.3.4)(immer@10.2.0)(react@19.3.1)(use-sync-external-store@1.7.0(react@19.3.1))
 
 packages:
 
@@ -388,41 +388,62 @@ packages:
   '@swc/types@0.1.28':
     resolution: {integrity: sha512-V6Mnml8v09QALx6K0elJ7o9K/MkVDtW3t6L+7Ou/JcWtb3xwId2AH4FeOceySd2JaO87IMw4+6vSZxLm34LPbw==}
 
-  '@temporalio/activity@1.23.0':
-    resolution: {integrity: sha512-BVeiizVD08yk0Ls6MhKCK+g3fPIWbVM9MLx+o990KwhCaZtRM6o1+du1/qfIIShHl6YjHk+H0ewkx2x14QQ6bA==}
+  '@temporalio/activity@1.28.0':
+    resolution: {integrity: sha512-WQ9QQSrJ2PDK0+QOHh8sCyZBb8weHR37E3W5h2l9YiVPhx3TI3SoRsr/4WG36PjHwlyIelaDk5VMYyFlmSZx1A==}
+    engines: {node: '>= 20.3.0'}
+    peerDependencies:
+      long: ^5.3.2
+      protobufjs: ^8.7.1
+
+  '@temporalio/client@1.28.0':
+    resolution: {integrity: sha512-ba91tY05eaVa8boQ0qU4CRLQ/P1Q0fSVy2NKwte0vLiWs581ddK88+fnCSc/SJY5dWXrBgdEm9JK/cipXOncYA==}
+    engines: {node: '>= 20.3.0'}
+    peerDependencies:
+      long: ^5.3.2
+      protobufjs: ^8.7.1
+
+  '@temporalio/common@1.28.0':
+    resolution: {integrity: sha512-y9sKrENqPrx8zcSJvemvytK3A0toa8KmpqCjO2wleuIITw72k/pLBk/vw2UmWAynt+NtmD67pnOdhSKWt5qq8A==}
+    engines: {node: '>= 20.3.0'}
+    peerDependencies:
+      long: ^5.3.2
+      protobufjs: ^8.7.1
+
+  '@temporalio/core-bridge@1.28.0':
+    resolution: {integrity: sha512-CJFgv8+Z82I4859E2ZsrwOorzVi+6LrSRu3fWi0ocsgS4GKVdh3M14pI8AhkOMD1+ftE+8UZtqvK81riWwi0jw==}
+    engines: {node: '>= 20.3.0'}
+    peerDependencies:
+      long: ^5.3.2
+      protobufjs: ^8.7.1
+
+  '@temporalio/nexus@1.28.0':
+    resolution: {integrity: sha512-gq2xzrv5ToqeFGttokyd/IVKpqiHSyXaC+tjdQzssoEuAEDABuyOAteo6LixIe/sJkmPbpGS7SPnU9kXh0Mxng==}
+    engines: {node: '>= 20.3.0'}
+    peerDependencies:
+      long: ^5.3.2
+      protobufjs: ^8.7.1
+
+  '@temporalio/plugin@1.28.0':
+    resolution: {integrity: sha512-GTsOp2bd3NX38U+ZYc520C5qbNWUeSM3AeMNg1cdkgtIT4oqmGh41l3kqBlDm7W6BntPi6D9n3tkIqLfo+xvnQ==}
     engines: {node: '>= 20.3.0'}
 
-  '@temporalio/client@1.23.0':
-    resolution: {integrity: sha512-E9nXZPiKDGEDbPpRi0EyQ9i1x70fEIG26aMXZO88kKslKZnEKNPphs06xIic7bhuDoSrPsgVfdDap6o3l6IO2A==}
+  '@temporalio/proto@1.28.0':
+    resolution: {integrity: sha512-zdVRQRLcRkKritPRm7HdfYhWzGbwzqokX+i9SMhJBXJ2gqt7A7WNKwtNL1yJkH3iwcDJkqIf5dmK9hsQtaAr2A==}
     engines: {node: '>= 20.3.0'}
 
-  '@temporalio/common@1.23.0':
-    resolution: {integrity: sha512-TaZYb/ruzgzJ8jd42EqRUCI4ispLZETt2Jigc9szES6q9edDmfncRw143HyvPi7b8n9naohYmA/IxTe9COH/dg==}
+  '@temporalio/worker@1.28.0':
+    resolution: {integrity: sha512-Aqi3qE9mkDcqzBtlf+KzNTxQsjcv0CMwG4Isub/SVd4COsEAHtlsmBXai/2KgYS1TvuydshzYP17gKN0MF1SjA==}
     engines: {node: '>= 20.3.0'}
+    peerDependencies:
+      long: ^5.3.2
+      protobufjs: ^8.7.1
 
-  '@temporalio/core-bridge@1.23.0':
-    resolution: {integrity: sha512-sid14odlYnci9WgB+iDLyxFbzkq+qBbRPp+CW9U1v+DLRfHlFJwpznQ1AZl4mHjtAZRGQFvDsDG0XNncl9ESSA==}
+  '@temporalio/workflow@1.28.0':
+    resolution: {integrity: sha512-W/L5JGjaGB5HyuOtTJ8X4wsTmZEZh95DCwUD6iylE3kZfPsKJd5Th3L7onsHoZWHIh9SaRHkyfBM/plJX8LxQA==}
     engines: {node: '>= 20.3.0'}
-
-  '@temporalio/nexus@1.23.0':
-    resolution: {integrity: sha512-mObGNp3thR+mTXdtKXpUvFpsdjEI9xpVjewhblKXao7Nqv6xrs7RpFiLdKfJhkEvDyfRgIk/dH5RkiCbZ58I9w==}
-    engines: {node: '>= 20.3.0'}
-
-  '@temporalio/plugin@1.23.0':
-    resolution: {integrity: sha512-sT3eXN4YG5G4UYo5TxBco/eUDxEn5nmrBYKdUyXwKRCRoqKMRq9oLR/iTmytbecfz07MnqGVW1glGBx0WPr9ow==}
-    engines: {node: '>= 20.3.0'}
-
-  '@temporalio/proto@1.23.0':
-    resolution: {integrity: sha512-90JWnYEs1wyq97/SXkQGknRVMr/BCV9sZ0pOnK3fHTedVinfvz3/PBVFkeAJyU3CJqMQGnzRs9IIfsBTT1icrA==}
-    engines: {node: '>= 20.3.0'}
-
-  '@temporalio/worker@1.23.0':
-    resolution: {integrity: sha512-k1MrK10lD1s7U66PFqAwGlQMRsVrfU5nCB+CjIAg5RyL7JpOzidDCz/E/jB2HobXzZnxtMcDBfBHh/BYUoyhxw==}
-    engines: {node: '>= 20.3.0'}
-
-  '@temporalio/workflow@1.23.0':
-    resolution: {integrity: sha512-dHQnYmxU/QN7VfTmdfCfpdfTS1w0hoW/NQ7Zefr55QnqLwZw+E0Vn6S4fAbJrpfHrsAmezUZQFVLi+Z4Sq+jzA==}
-    engines: {node: '>= 20.3.0'}
+    peerDependencies:
+      long: ^5.3.2
+      protobufjs: ^8.7.1
 
   '@types/d3-color@3.1.3':
     resolution: {integrity: sha512-iO90scth9WAbmgv7ogoq57O9YpKmFBbmoEoCHDB2xMBY0+/KVrqAaCDyCE16dUspeOvIxFFRI+0sEtqDqy2b4A==}
@@ -538,10 +559,6 @@ packages:
 
   '@xyflow/system@0.0.74':
     resolution: {integrity: sha512-7v7B/PkiVrkdZzSbL+inGAo6tkR/WQHHG0/jhSvLQToCsfa8YubOGmBYd1s08tpKpihdHDZFwzQZeR69QSBb4Q==}
-
-  abort-controller@3.0.0:
-    resolution: {integrity: sha512-h8lQ8tacZYnR3vNQTgibj+tODHI5/+l06Au2Pcriv/Gmet0eaj4TwWH41sO9wnHDiQsEj19q0drzdWdeAHtweg==}
-    engines: {node: '>=6.5'}
 
   ace-builds@1.45.2:
     resolution: {integrity: sha512-a0IADaETGBnBW5CIkniUJn7F+NyTuHWKqlv1A8FXaMmFflJsMGnU3TzkiyslInqIZ3odfcVKOdXBGIKBefzFDA==}
@@ -693,10 +710,6 @@ packages:
 
   escalade@3.2.0:
     resolution: {integrity: sha512-WUj2qlxaQtO4g6Pq5c29GTcWGDyd8itL8zTlipgECz3JesAiiOKotd8JU6otB3PACgG6xkJUyVhboMS+bje/jA==}
-    engines: {node: '>=6'}
-
-  event-target-shim@5.0.1:
-    resolution: {integrity: sha512-i/2XbnSz/uxRCU6+NdVJgKWDTM427+MqYbkQzD321DuCQJUqOuJKIA0IM2+W2xtYHdKOmZ4dR6fExsd4SXL+WQ==}
     engines: {node: '>=6'}
 
   events@3.3.0:
@@ -859,9 +872,9 @@ packages:
       uglify-js:
         optional: true
 
-  ms@3.0.0-canary.1:
-    resolution: {integrity: sha512-kh8ARjh8rMN7Du2igDRO9QJnqCb2xYTJxyQYK7vJJS4TvLLmsbyhiKpSW+t+y26gyOyMd0riphX0GeWKU3ky5g==}
-    engines: {node: '>=12.13'}
+  ms@3.0.0-canary.202508261828:
+    resolution: {integrity: sha512-NotsCoUCIUkojWCzQff4ttdCfIPoA1UGZsyQbi7KmqkNRfKCrvga8JJi2PknHymHOuor0cJSn/ylj52Cbt2IrQ==}
+    engines: {node: '>=18'}
 
   nexus-rpc@0.0.3:
     resolution: {integrity: sha512-ksIBeYHDv6FHAR1h3Vwk0kQ6REhdo1STqDHXMzu/yn/VN/XzgOor2IUjewG6paoA7IgxlIPZoOU/PD78PC6HTg==}
@@ -902,10 +915,10 @@ packages:
       react: ^0.13.0 || ^0.14.0 || ^15.0.1 || ^16.0.0 || ^17.0.0 || ^18.0.0 || ^19.0.0
       react-dom: ^0.13.0 || ^0.14.0 || ^15.0.1 || ^16.0.0 || ^17.0.0 || ^18.0.0 || ^19.0.0
 
-  react-dom@19.1.0:
-    resolution: {integrity: sha512-Xs1hdnE+DyKgeHJeJznQmYMIBG3TKIHJJT95Q58nHLSrElKlGQqDTR2HQ9fx5CN/Gk6Vh/kupBTDLU11/nDk/g==}
+  react-dom@19.3.1:
+    resolution: {integrity: sha512-Y0bARz53lhEC1NMCASs0/j+faB/zqt3R8hpvg1e8+61ZVJ4UL0UdC4cBbXfZMcIuhrfgeILTLe+ZeBCavQPtKQ==}
     peerDependencies:
-      react: ^19.1.0
+      react: ^19.3.1
 
   react-i18next@15.7.4:
     resolution: {integrity: sha512-nyU8iKNrI5uDJch0z9+Y5XEr34b0wkyYj3Rp+tfbahxtlswxSCjcUL9H0nqXo9IR3/t5Y5PKIA3fx3MfUyR9Xw==}
@@ -936,8 +949,8 @@ packages:
       react-dom: '>=19.0.0'
       tailwind-merge: '>=3.0.0'
 
-  react@19.1.0:
-    resolution: {integrity: sha512-FS+XFBNvn3GTAWq26joslQgWNoFu08F4kl0J4CgdNKADkdSGXQyTCnKteIAJy96Br6YbpEU1LSzV5dYtjMkMDg==}
+  react@19.3.1:
+    resolution: {integrity: sha512-QNhWdt7nrgVWWQG58QuGsAR3jv3Hbe4mb4vz7w2csnHavciZJgda1CPNaldF6eVxv90ud3jUXpKlHL69gO38yw==}
     engines: {node: '>=0.10.0'}
 
   remeda@2.62.4:
@@ -961,8 +974,8 @@ packages:
   safer-buffer@2.1.2:
     resolution: {integrity: sha512-YZo3K82SD7Riyi0E1EQPojLz7kpepnSQI9IyPbHHg1XXXevb5dJI7tpyN2ADxGcQbHG7vcyRHk0cbwqcQriUtg==}
 
-  scheduler@0.26.0:
-    resolution: {integrity: sha512-NlHwttCI/l5gCPR3D1nNXtWABUmBwvZpEQiD4IXSbIDq8BzLIK/7Ir5gTFSGZDUu37K5cMNp0hFtzO38sC7gWA==}
+  scheduler@0.28.0:
+    resolution: {integrity: sha512-juorfCmIkIw8tT+p5BXSm6PJjQF/ycEYmKyzURCIt/RaZIhL+PulbQ9Yu2z1HdOJDdqDTlxA1+xKBmHXJsczAw==}
 
   schema-utils@4.8.7:
     resolution: {integrity: sha512-TL0+BLZQMYoG5cSl7jn7SnQKYXMZPrffVBvvQHI47awo/mYo708xdEepGvK6LZ+Y1in9lo7EfcrO7R//OQifZQ==}
@@ -1119,8 +1132,8 @@ packages:
       react:
         optional: true
 
-  zustand@5.1.0:
-    resolution: {integrity: sha512-ciJZlP48M1PTQbVQq81CGVFxHTLpZNrFjKqwjtCU34AWuXTZT/jrF3p9+fI84Cf1eSCMLapxqBy/SNTfwOBuqA==}
+  zustand@5.1.1:
+    resolution: {integrity: sha512-gFaQOZA92bF7cdh3zdiL66Xu3tXPqiSTzCmQBUYqGwwOaEUX+khKyJfY4mSauIOuZ2fJ7f02roWTGBFwa5a0cg==}
     engines: {node: '>=12.20.0'}
     peerDependencies:
       '@types/react': '>=18.0.0'
@@ -1141,27 +1154,27 @@ snapshots:
 
   '@babel/runtime@7.29.20': {}
 
-  '@base-ui/react@1.7.0(@types/react@19.3.4)(date-fns@4.4.0)(react-dom@19.1.0(react@19.1.0))(react@19.1.0)':
+  '@base-ui/react@1.7.0(@types/react@19.3.4)(date-fns@4.4.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@babel/runtime': 7.29.20
-      '@base-ui/utils': 0.3.2(@types/react@19.3.4)(react-dom@19.1.0(react@19.1.0))(react@19.1.0)
-      '@floating-ui/react-dom': 2.1.9(react-dom@19.1.0(react@19.1.0))(react@19.1.0)
+      '@base-ui/utils': 0.3.2(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@floating-ui/react-dom': 2.1.9(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@floating-ui/utils': 0.2.12
-      react: 19.1.0
-      react-dom: 19.1.0(react@19.1.0)
-      use-sync-external-store: 1.7.0(react@19.1.0)
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
+      use-sync-external-store: 1.7.0(react@19.3.1)
     optionalDependencies:
       '@types/react': 19.3.4
       date-fns: 4.4.0
 
-  '@base-ui/utils@0.3.2(@types/react@19.3.4)(react-dom@19.1.0(react@19.1.0))(react@19.1.0)':
+  '@base-ui/utils@0.3.2(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@babel/runtime': 7.29.20
       '@floating-ui/utils': 0.2.12
-      react: 19.1.0
-      react-dom: 19.1.0(react@19.1.0)
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
       reselect: 5.3.0
-      use-sync-external-store: 1.7.0(react@19.1.0)
+      use-sync-external-store: 1.7.0(react@19.3.1)
     optionalDependencies:
       '@types/react': 19.3.4
 
@@ -1176,11 +1189,11 @@ snapshots:
       '@floating-ui/core': 1.8.0
       '@floating-ui/utils': 0.2.12
 
-  '@floating-ui/react-dom@2.1.9(react-dom@19.1.0(react@19.1.0))(react@19.1.0)':
+  '@floating-ui/react-dom@2.1.9(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@floating-ui/dom': 1.8.0
-      react: 19.1.0
-      react-dom: 19.1.0(react@19.1.0)
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
 
   '@floating-ui/utils@0.2.12': {}
 
@@ -1230,11 +1243,11 @@ snapshots:
       ajv-formats: 2.1.1(ajv@8.20.0)
       lodash: 4.18.1
 
-  '@jsonforms/react@3.9.0(@jsonforms/core@3.9.0)(react@19.1.0)':
+  '@jsonforms/react@3.9.0(@jsonforms/core@3.9.0)(react@19.3.1)':
     dependencies:
       '@jsonforms/core': 3.9.0
       lodash: 4.18.1
-      react: 19.1.0
+      react: 19.3.1
 
   '@jsonjoy.com/base64@1.1.2(tslib@2.9.1)':
     dependencies:
@@ -1444,61 +1457,67 @@ snapshots:
     dependencies:
       '@swc/counter': 0.1.3
 
-  '@temporalio/activity@1.23.0':
+  '@temporalio/activity@1.28.0(long@5.3.2)(protobufjs@8.8.1)':
     dependencies:
-      '@temporalio/client': 1.23.0
-      '@temporalio/common': 1.23.0
+      '@temporalio/client': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/common': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
+      long: 5.3.2
+      protobufjs: 8.8.1
 
-  '@temporalio/client@1.23.0':
+  '@temporalio/client@1.28.0(long@5.3.2)(protobufjs@8.8.1)':
     dependencies:
       '@grpc/grpc-js': 1.14.7
-      '@temporalio/common': 1.23.0
-      '@temporalio/proto': 1.23.0
-      abort-controller: 3.0.0
+      '@temporalio/common': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/proto': 1.28.0
       long: 5.3.2
       nexus-rpc: 0.0.3
+      protobufjs: 8.8.1
       uuid: 11.1.1
 
-  '@temporalio/common@1.23.0':
+  '@temporalio/common@1.28.0(long@5.3.2)(protobufjs@8.8.1)':
     dependencies:
-      '@temporalio/proto': 1.23.0
+      '@temporalio/proto': 1.28.0
       long: 5.3.2
-      ms: 3.0.0-canary.1
+      ms: 3.0.0-canary.202508261828
       nexus-rpc: 0.0.3
       protobufjs: 8.8.1
 
-  '@temporalio/core-bridge@1.23.0':
+  '@temporalio/core-bridge@1.28.0(long@5.3.2)(protobufjs@8.8.1)':
     dependencies:
       '@grpc/grpc-js': 1.14.7
-      '@temporalio/common': 1.23.0
+      '@temporalio/common': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
+      long: 5.3.2
+      protobufjs: 8.8.1
 
-  '@temporalio/nexus@1.23.0':
+  '@temporalio/nexus@1.28.0(long@5.3.2)(protobufjs@8.8.1)':
     dependencies:
-      '@temporalio/client': 1.23.0
-      '@temporalio/common': 1.23.0
-      '@temporalio/proto': 1.23.0
+      '@temporalio/client': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/common': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/proto': 1.28.0
       long: 5.3.2
       nexus-rpc: 0.0.3
+      protobufjs: 8.8.1
 
-  '@temporalio/plugin@1.23.0': {}
+  '@temporalio/plugin@1.28.0': {}
 
-  '@temporalio/proto@1.23.0':
+  '@temporalio/proto@1.28.0':
     dependencies:
       long: 5.3.2
       protobufjs: 8.8.1
 
-  '@temporalio/worker@1.23.0':
+  '@temporalio/worker@1.28.0(long@5.3.2)(protobufjs@8.8.1)':
     dependencies:
       '@grpc/grpc-js': 1.14.7
       '@swc/core': 1.16.31
-      '@temporalio/activity': 1.23.0
-      '@temporalio/client': 1.23.0
-      '@temporalio/common': 1.23.0
-      '@temporalio/core-bridge': 1.23.0
-      '@temporalio/nexus': 1.23.0
-      '@temporalio/proto': 1.23.0
-      '@temporalio/workflow': 1.23.0
+      '@temporalio/activity': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/client': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/common': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/core-bridge': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/nexus': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/proto': 1.28.0
+      '@temporalio/workflow': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
       heap-js: 2.7.3
+      long: 5.3.2
       memfs: 4.80.1
       nexus-rpc: 0.0.3
       protobufjs: 8.8.1
@@ -1528,11 +1547,13 @@ snapshots:
       - uglify-js
       - webpack-cli
 
-  '@temporalio/workflow@1.23.0':
+  '@temporalio/workflow@1.28.0(long@5.3.2)(protobufjs@8.8.1)':
     dependencies:
-      '@temporalio/common': 1.23.0
-      '@temporalio/proto': 1.23.0
+      '@temporalio/common': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/proto': 1.28.0
+      long: 5.3.2
       nexus-rpc: 0.0.3
+      protobufjs: 8.8.1
 
   '@types/d3-color@3.1.3': {}
 
@@ -1646,13 +1667,13 @@ snapshots:
       '@webassemblyjs/ast': 1.14.1
       '@xtuc/long': 4.2.2
 
-  '@workflowbuilder/sdk@4.0.0(@types/react@19.3.4)(@xyflow/react@12.10.0(@types/react@19.3.4)(immer@10.2.0)(react-dom@19.1.0(react@19.1.0))(react@19.1.0))(class-variance-authority@0.7.1)(react-dom@19.1.0(react@19.1.0))(react@19.1.0)(tailwind-merge@3.7.3)(typescript@6.0.3)(zustand@5.1.0(@types/react@19.3.4)(immer@10.2.0)(react@19.1.0)(use-sync-external-store@1.7.0(react@19.1.0)))':
+  '@workflowbuilder/sdk@4.0.0(@types/react@19.3.4)(@xyflow/react@12.10.0(@types/react@19.3.4)(immer@10.2.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(class-variance-authority@0.7.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwind-merge@3.7.3)(typescript@6.0.3)(zustand@5.1.1(@types/react@19.3.4)(immer@10.2.0)(react@19.3.1)(use-sync-external-store@1.7.0(react@19.3.1)))':
     dependencies:
-      '@base-ui/react': 1.7.0(@types/react@19.3.4)(date-fns@4.4.0)(react-dom@19.1.0(react@19.1.0))(react@19.1.0)
+      '@base-ui/react': 1.7.0(@types/react@19.3.4)(date-fns@4.4.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@cfworker/json-schema': 4.1.1
       '@jsonforms/core': 3.9.0
-      '@jsonforms/react': 3.9.0(@jsonforms/core@3.9.0)(react@19.1.0)
-      '@xyflow/react': 12.10.0(@types/react@19.3.4)(immer@10.2.0)(react-dom@19.1.0(react@19.1.0))(react@19.1.0)
+      '@jsonforms/react': 3.9.0(@jsonforms/core@3.9.0)(react@19.3.1)
+      '@xyflow/react': 12.10.0(@types/react@19.3.4)(immer@10.2.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       ace-builds: 1.45.2
       ajv: 8.20.0
       clsx: 2.1.1
@@ -1661,14 +1682,14 @@ snapshots:
       i18next: 24.2.3(typescript@6.0.3)
       i18next-browser-languagedetector: 8.3.1
       immer: 10.2.0
-      notistack: 3.0.2(react-dom@19.1.0(react@19.1.0))(react@19.1.0)
-      react: 19.1.0
-      react-ace: 14.1.0(react-dom@19.1.0(react@19.1.0))(react@19.1.0)
-      react-dom: 19.1.0(react@19.1.0)
-      react-i18next: 15.7.4(i18next@24.2.3(typescript@6.0.3))(react-dom@19.1.0(react@19.1.0))(react@19.1.0)(typescript@6.0.3)
-      react-mentions-ts: 5.4.7(class-variance-authority@0.7.1)(clsx@2.1.1)(react-dom@19.1.0(react@19.1.0))(react@19.1.0)(tailwind-merge@3.7.3)
+      notistack: 3.0.2(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      react: 19.3.1
+      react-ace: 14.1.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      react-dom: 19.3.1(react@19.3.1)
+      react-i18next: 15.7.4(i18next@24.2.3(typescript@6.0.3))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@6.0.3)
+      react-mentions-ts: 5.4.7(class-variance-authority@0.7.1)(clsx@2.1.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwind-merge@3.7.3)
       remeda: 2.62.4
-      zustand: 5.1.0(@types/react@19.3.4)(immer@10.2.0)(react@19.1.0)(use-sync-external-store@1.7.0(react@19.1.0))
+      zustand: 5.1.1(@types/react@19.3.4)(immer@10.2.0)(react@19.3.1)(use-sync-external-store@1.7.0(react@19.3.1))
     transitivePeerDependencies:
       - '@date-fns/tz'
       - '@types/react'
@@ -1677,26 +1698,26 @@ snapshots:
       - tailwind-merge
       - typescript
 
-  '@workflowbuilder/temporal@0.4.0(@temporalio/activity@1.23.0)(@temporalio/client@1.23.0)(@temporalio/plugin@1.23.0)(@temporalio/worker@1.23.0)(@temporalio/workflow@1.23.0)':
+  '@workflowbuilder/temporal@0.4.0(@temporalio/activity@1.28.0(long@5.3.2)(protobufjs@8.8.1))(@temporalio/client@1.28.0(long@5.3.2)(protobufjs@8.8.1))(@temporalio/plugin@1.28.0)(@temporalio/worker@1.28.0(long@5.3.2)(protobufjs@8.8.1))(@temporalio/workflow@1.28.0(long@5.3.2)(protobufjs@8.8.1))':
     dependencies:
-      '@temporalio/activity': 1.23.0
-      '@temporalio/client': 1.23.0
-      '@temporalio/plugin': 1.23.0
-      '@temporalio/workflow': 1.23.0
+      '@temporalio/activity': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/client': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/plugin': 1.28.0
+      '@temporalio/workflow': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
     optionalDependencies:
-      '@temporalio/worker': 1.23.0
+      '@temporalio/worker': 1.28.0(long@5.3.2)(protobufjs@8.8.1)
 
   '@xtuc/ieee754@1.2.0': {}
 
   '@xtuc/long@4.2.2': {}
 
-  '@xyflow/react@12.10.0(@types/react@19.3.4)(immer@10.2.0)(react-dom@19.1.0(react@19.1.0))(react@19.1.0)':
+  '@xyflow/react@12.10.0(@types/react@19.3.4)(immer@10.2.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@xyflow/system': 0.0.74
       classcat: 5.0.5
-      react: 19.1.0
-      react-dom: 19.1.0(react@19.1.0)
-      zustand: 4.5.7(@types/react@19.3.4)(immer@10.2.0)(react@19.1.0)
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
+      zustand: 4.5.7(@types/react@19.3.4)(immer@10.2.0)(react@19.3.1)
     transitivePeerDependencies:
       - '@types/react'
       - immer
@@ -1712,10 +1733,6 @@ snapshots:
       d3-interpolate: 3.0.2
       d3-selection: 3.0.1
       d3-zoom: 3.0.1
-
-  abort-controller@3.0.0:
-    dependencies:
-      event-target-shim: 5.0.1
 
   ace-builds@1.45.2: {}
 
@@ -1844,8 +1861,6 @@ snapshots:
 
   escalade@3.2.0: {}
 
-  event-target-shim@5.0.1: {}
-
   events@3.3.0: {}
 
   fast-deep-equal@3.1.3: {}
@@ -1946,19 +1961,19 @@ snapshots:
     optionalDependencies:
       '@swc/core': 1.16.31
 
-  ms@3.0.0-canary.1: {}
+  ms@3.0.0-canary.202508261828: {}
 
   nexus-rpc@0.0.3: {}
 
   node-releases@2.0.69: {}
 
-  notistack@3.0.2(react-dom@19.1.0(react@19.1.0))(react@19.1.0):
+  notistack@3.0.2(react-dom@19.3.1(react@19.3.1))(react@19.3.1):
     dependencies:
       clsx: 1.2.1
       csstype: 3.2.4
       goober: 2.2.0(csstype@3.2.4)
-      react: 19.1.0
-      react-dom: 19.1.0(react@19.1.0)
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
 
   object-assign@4.1.1: {}
 
@@ -1988,41 +2003,41 @@ snapshots:
     dependencies:
       long: 5.3.2
 
-  react-ace@14.1.0(react-dom@19.1.0(react@19.1.0))(react@19.1.0):
+  react-ace@14.1.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1):
     dependencies:
       ace-builds: 1.45.2
       diff-match-patch: 1.0.5
       fast-equals: 5.4.8
       prop-types: 15.8.1
-      react: 19.1.0
-      react-dom: 19.1.0(react@19.1.0)
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
 
-  react-dom@19.1.0(react@19.1.0):
+  react-dom@19.3.1(react@19.3.1):
     dependencies:
-      react: 19.1.0
-      scheduler: 0.26.0
+      react: 19.3.1
+      scheduler: 0.28.0
 
-  react-i18next@15.7.4(i18next@24.2.3(typescript@6.0.3))(react-dom@19.1.0(react@19.1.0))(react@19.1.0)(typescript@6.0.3):
+  react-i18next@15.7.4(i18next@24.2.3(typescript@6.0.3))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@6.0.3):
     dependencies:
       '@babel/runtime': 7.29.20
       html-parse-stringify: 3.1.0
       i18next: 24.2.3(typescript@6.0.3)
-      react: 19.1.0
+      react: 19.3.1
     optionalDependencies:
-      react-dom: 19.1.0(react@19.1.0)
+      react-dom: 19.3.1(react@19.3.1)
       typescript: 6.0.3
 
   react-is@16.13.1: {}
 
-  react-mentions-ts@5.4.7(class-variance-authority@0.7.1)(clsx@2.1.1)(react-dom@19.1.0(react@19.1.0))(react@19.1.0)(tailwind-merge@3.7.3):
+  react-mentions-ts@5.4.7(class-variance-authority@0.7.1)(clsx@2.1.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwind-merge@3.7.3):
     dependencies:
       class-variance-authority: 0.7.1
       clsx: 2.1.1
-      react: 19.1.0
-      react-dom: 19.1.0(react@19.1.0)
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
       tailwind-merge: 3.7.3
 
-  react@19.1.0: {}
+  react@19.3.1: {}
 
   remeda@2.62.4: {}
 
@@ -2038,7 +2053,7 @@ snapshots:
 
   safer-buffer@2.1.2: {}
 
-  scheduler@0.26.0: {}
+  scheduler@0.28.0: {}
 
   schema-utils@4.8.7(webpack@5.114.0(@swc/core@1.16.31)):
     dependencies:
@@ -2121,9 +2136,9 @@ snapshots:
       escalade: 3.2.0
       picocolors: 1.1.1
 
-  use-sync-external-store@1.7.0(react@19.1.0):
+  use-sync-external-store@1.7.0(react@19.3.1):
     dependencies:
-      react: 19.1.0
+      react: 19.3.1
 
   uuid@11.1.1: {}
 
@@ -2191,17 +2206,17 @@ snapshots:
       y18n: 5.0.8
       yargs-parser: 21.1.1
 
-  zustand@4.5.7(@types/react@19.3.4)(immer@10.2.0)(react@19.1.0):
+  zustand@4.5.7(@types/react@19.3.4)(immer@10.2.0)(react@19.3.1):
     dependencies:
-      use-sync-external-store: 1.7.0(react@19.1.0)
+      use-sync-external-store: 1.7.0(react@19.3.1)
     optionalDependencies:
       '@types/react': 19.3.4
       immer: 10.2.0
-      react: 19.1.0
+      react: 19.3.1
 
-  zustand@5.1.0(@types/react@19.3.4)(immer@10.2.0)(react@19.1.0)(use-sync-external-store@1.7.0(react@19.1.0)):
+  zustand@5.1.1(@types/react@19.3.4)(immer@10.2.0)(react@19.3.1)(use-sync-external-store@1.7.0(react@19.3.1)):
     optionalDependencies:
       '@types/react': 19.3.4
       immer: 10.2.0
-      react: 19.1.0
-      use-sync-external-store: 1.7.0(react@19.1.0)
+      react: 19.3.1
+      use-sync-external-store: 1.7.0(react@19.3.1)

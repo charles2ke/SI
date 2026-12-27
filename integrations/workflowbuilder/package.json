@@ -58,19 +58,19 @@
   },
   "devDependencies": {
     "@iconify-icons/ph": "^2.0.0",
-    "@temporalio/activity": "1.23.0",
-    "@temporalio/client": "1.23.0",
-    "@temporalio/plugin": "1.23.0",
-    "@temporalio/worker": "1.23.0",
-    "@temporalio/workflow": "1.23.0",
+    "@temporalio/activity": "1.28.0",
+    "@temporalio/client": "1.28.0",
+    "@temporalio/plugin": "1.28.0",
+    "@temporalio/worker": "1.28.0",
+    "@temporalio/workflow": "1.28.0",
     "@types/node": "^22.20.8",
     "@types/react": "^19.3.4",
     "@workflowbuilder/sdk": "4.0.0",
     "@workflowbuilder/temporal": "0.4.0",
     "@xyflow/react": "12.10.0",
-    "react": "19.1.0",
-    "react-dom": "19.1.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "typescript": "^6.0.3",
-    "zustand": "^5.1.0"
+    "zustand": "^5.1.1"
   }
 }

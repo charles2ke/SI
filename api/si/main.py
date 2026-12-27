@@ -965,7 +965,7 @@ def analytics(session: DB, key: Key, days: Annotated[int, Query(ge=1, le=365)] =
     since = now() - timedelta(days=days)
     in_window = (Span.project_id == key.project_id, Span.created_at >= since,
                  Span.kind.in_(("gateway", "embedding")))
-    by_model = [
+    by_model: list[dict[str, Any]] = [
         {"kind": kind, "model": name, "calls": calls, "tokens": int(tokens or 0),
          "cost": float(cost or 0), "avg_latency_ms": round(float(latency or 0), 1)}
         for kind, name, calls, tokens, cost, latency in session.execute(
