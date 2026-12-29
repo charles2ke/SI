@@ -21,7 +21,8 @@ def test_me_reports_the_calling_key(client):
     me = client.get("/v1/me", headers={"x-api-key": "viewer"})
     assert me.status_code == 200
     assert me.json() == {"id": "viewer-key", "name": "viewer", "role": "viewer",
-                         "project_id": "test-one", "project_name": "One", "expires_at": None}
+                         "project_id": "test-one", "project_name": "One", "expires_at": None,
+                         "user": None, "projects": []}
     assert client.get("/v1/me", headers={"x-api-key": "other"}).json()["project_name"] == "Two"
     assert client.get("/v1/me", headers={"x-api-key": "invalid"}).status_code == 401
 

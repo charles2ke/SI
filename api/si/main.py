@@ -30,7 +30,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.types import Scope
 
 from alembic import command
-from si import automation, events, otel, releases, sso, stats
+from si import automation, bundle, events, members, otel, releases, sso, stats
 from si.auth import audit, bootstrap, hash_key, issue_key, require_admin, require_key
 from si.browser import BrowserClient, BrowserError, BrowserSessionNotFound
 from si.browser import parse_actions as parse_browser_actions
@@ -55,6 +55,7 @@ from si.db import (
     Experiment,
     ExperimentExposure,
     Feedback,
+    Membership,
     Memory,
     OnlineEvalClaim,
     OnlineEvalRule,
@@ -63,6 +64,7 @@ from si.db import (
     PromptVersion,
     Run,
     Span,
+    User,
     Webhook,
     WebhookDelivery,
     engine,
@@ -99,6 +101,8 @@ from si.schemas import (
     ExposureOutcome,
     FeedbackCreate,
     KeyCreate,
+    MemberCreate,
+    MemberPatch,
     MemoryCreate,
     OnlineEvalCreate,
     OnlineEvalPatch,
@@ -145,7 +149,8 @@ UPLOAD_LIMIT = 11 * 1024 * 1024
 
 
 def request_body_limit(scope: Scope) -> int:
-    if scope["method"] == "POST" and UPLOAD_PATH.fullmatch(scope["path"]):
+    if scope["method"] == "POST" and (
+            UPLOAD_PATH.fullmatch(scope["path"]) or scope["path"] == "/v1/project/import"):
         return UPLOAD_LIMIT
     return settings.max_request_bytes
 
@@ -226,8 +231,14 @@ def keys(session: DB, key: Admin):
 def create_key(body: KeyCreate, session: DB, key: Admin):
     raw = issue_key()
     expires_at = now() + timedelta(days=body.expires_in_days) if body.expires_in_days else None
+    role: str = body.role
+    if body.user_id:
+        member = members.lock_membership(session, key.project_id, body.user_id)
+        if member is None or not member.active:
+            raise HTTPException(404, "Member not found")
+        role = member.role
     item = APIKey(project_id=key.project_id, key_hash=hash_key(raw), name=body.name,
-                  role=body.role, expires_at=expires_at)
+                  role=role, expires_at=expires_at, user_id=body.user_id)
     session.add(item)
     session.flush()
     audit(session, key, "api_key.create", item.id)
@@ -244,11 +255,97 @@ def revoke_key(key_id: str, session: DB, key: Admin):
     session.commit()
 
 
+# Members: people with a role in this project. Their keys follow the membership.
+
+def member_view(member: Membership, user: User) -> dict[str, Any]:
+    return {**serialize(member), "email": user.email,
+            "last_login_at": jsonable_encoder(user.last_login_at)}
+
+
+@app.get("/v1/members")
+def list_members(session: DB, key: Admin):
+    rows = session.execute(select(Membership, User).join(User, User.id == Membership.user_id)
+                           .where(Membership.project_id == key.project_id).order_by(User.email))
+    return [member_view(member, user) for member, user in rows]
+
+
+@app.post("/v1/members", status_code=201)
+def add_member(body: MemberCreate, session: DB, key: Admin):
+    """Add a person, or restore a removed one. Their earlier keys stay revoked."""
+    user = members.ensure_user(session, body.email)
+    member = members.set_member(session, key.project_id, user, body.role)
+    session.flush()
+    audit(session, key, "member.add", member.id)
+    session.commit()
+    return member_view(member, user)
+
+
+@app.patch("/v1/members/{member_id}")
+def update_member(member_id: str, body: MemberPatch, session: DB, key: Admin):
+    member = owned(session, Membership, member_id, key.project_id)
+    user = session.get_one(User, member.user_id)
+    if not member.active:
+        raise HTTPException(409, "This member was removed; add them again first")
+    member = members.set_member(session, key.project_id, user, body.role)
+    audit(session, key, "member.update", member.id)
+    session.commit()
+    return member_view(member, user)
+
+
+@app.delete("/v1/members/{member_id}", status_code=204)
+def delete_member(member_id: str, session: DB, key: Admin):
+    """Remove a person and revoke every key they hold in this project."""
+    member = owned(session, Membership, member_id, key.project_id)
+    members.remove_member(session, member)
+    audit(session, key, "member.remove", member.id)
+    session.commit()
+
+
+# A portable copy of the project's definitions, without keys, secrets or documents.
+
+@app.get("/v1/project/export")
+def export_project(session: DB, key: Admin):
+    result = bundle.export(session, session.get_one(Project, key.project_id))
+    audit(session, key, "project.export", key.project_id)
+    session.commit()
+    return result
+
+
+@app.post("/v1/project/import")
+def import_project(body: bundle.Bundle, session: DB, key: Admin,
+                   on_conflict: Literal["fail", "skip"] = "fail", dry_run: bool = False):
+    """Create everything in the bundle, or nothing. ``skip`` keeps existing same-named items."""
+    for agent in body.agents:
+        for tools in (agent.config.tools, *(release.config.tools for release in agent.releases)):
+            check_tools(tools)
+    # Serialize with prompt versioning and other imports.
+    session.execute(select(Project).where(Project.id == key.project_id).with_for_update())
+    try:
+        result = bundle.load(session, key.project_id, body, skip=on_conflict == "skip")
+    except bundle.Conflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if dry_run:
+        session.rollback()
+        return {"dry_run": True, **result}
+    audit(session, key, "project.import", key.project_id)
+    session.commit()
+    return {"dry_run": False, **result}
+
+
 @app.get("/v1/me")
 def me(session: DB, key: Key):
     project = session.get(Project, key.project_id)
+    user = session.get(User, key.user_id) if key.user_id else None
+    memberships = members.projects(session, user.id) if user else []
+    names = {row.id: row.name for row in session.execute(select(Project.id, Project.name).where(
+        Project.id.in_([member.project_id for member in memberships])))}
     return {"id": key.id, "name": key.name, "role": key.role, "project_id": key.project_id,
             "project_name": project.name if project else None,
+            "user": {"id": user.id, "email": user.email} if user else None,
+            "projects": [{"id": member.project_id, "name": names[member.project_id],
+                          "role": member.role} for member in memberships],
             "expires_at": jsonable_encoder(key.expires_at)}
 
 
@@ -2233,11 +2330,12 @@ def sso_status():
 
 
 @app.get("/v1/auth/sso/login")
-async def sso_login(redis: RedisDep):
+async def sso_login(redis: RedisDep,
+                    project: Annotated[str | None, Query(max_length=36)] = None):
     if not settings.oidc_enabled:
         raise HTTPException(404, "Single sign-on is not configured")
     try:
-        url, binding = await sso.login_url(redis)
+        url, binding = await sso.login_url(redis, project)
     except (sso.SSOError, httpx2.HTTPError) as exc:
         raise HTTPException(502, "Identity provider unavailable") from exc
     response = RedirectResponse(url, status_code=302)
@@ -2268,16 +2366,21 @@ async def sso_callback(request: Request, session: DB, redis: RedisDep,
     if error or not code or not state:
         return console_redirect({"si_error": "Sign-in was cancelled or rejected"})
     try:
-        email, role = await sso.complete(redis, code, state, request.cookies.get(sso.COOKIE))
+        email, project = await sso.complete(redis, code, state, request.cookies.get(sso.COOKIE))
     except sso.SSOError as exc:
         return console_redirect({"si_error": str(exc)})
     except httpx2.HTTPError:
         return console_redirect({"si_error": "Identity provider unavailable"})
     if session.get(Project, settings.oidc_project) is None:
         return console_redirect({"si_error": "SSO project does not exist"})
+    try:
+        user, member = members.admit(session, email, settings.oidc_project, project)
+    except sso.SSOError as exc:
+        session.rollback()
+        return console_redirect({"si_error": str(exc)})
     raw = issue_key()
-    key = APIKey(project_id=settings.oidc_project, name=f"SSO: {email}"[:200], role=role,
-                 key_hash=hash_key(raw),
+    key = APIKey(project_id=member.project_id, name=f"SSO: {email}"[:200], role=member.role,
+                 key_hash=hash_key(raw), user_id=user.id,
                  expires_at=now() + timedelta(hours=settings.oidc_session_hours))
     session.add(key)
     session.flush()

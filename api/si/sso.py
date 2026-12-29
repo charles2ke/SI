@@ -68,11 +68,12 @@ def _binding(state: str) -> str:
     return hashlib.sha256(f"si-sso:{state}".encode()).hexdigest()
 
 
-async def login_url(redis: Any) -> tuple[str, str]:
+async def login_url(redis: Any, project: str | None = None) -> tuple[str, str]:
     """The provider's sign-in URL, and the cookie value that binds it to this browser."""
     document = await discover()
     state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
-    await redis.set(f"si:sso:{state}", json.dumps({"nonce": nonce, "verifier": verifier}),
+    await redis.set(f"si:sso:{state}", json.dumps(
+        {"nonce": nonce, "verifier": verifier, "project": project}),
                     ex=STATE_TTL)
     query = urlencode({
         "response_type": "code", "client_id": settings.oidc_client_id,
@@ -121,17 +122,22 @@ def check_claims(claims: dict[str, Any], nonce: str) -> str:
     return email
 
 
+def is_admin(email: str) -> bool:
+    return email in settings.oidc_admin_emails
+
+
 def role_for(email: str) -> str:
     """The SI role for an email, or raise when the account may not sign in."""
-    if email in settings.oidc_admin_emails:
+    if is_admin(email):
         return "admin"
     if email.rpartition("@")[2] in settings.oidc_allowed_domains:
         return settings.oidc_role
     raise SSOError("This account is not allowed to sign in")
 
 
-async def complete(redis: Any, code: str, state: str, binding: str | None) -> tuple[str, str]:
-    """Exchange the authorization code; return the signed-in email and its role."""
+async def complete(redis: Any, code: str, state: str, binding: str | None,
+                   ) -> tuple[str, str | None]:
+    """Exchange the authorization code; return the verified email and the requested project."""
     if not binding or not secrets.compare_digest(binding, _binding(state)):
         raise SSOError("Sign-in must finish in the browser that started it; start again")
     raw = await redis.getdel(f"si:sso:{state}")
@@ -151,4 +157,4 @@ async def complete(redis: Any, code: str, state: str, binding: str | None) -> tu
     if not isinstance(token, str):
         raise SSOError("Identity provider returned no ID token")
     email = check_claims(decode_claims(token), pending["nonce"])
-    return email, role_for(email)
+    return email, pending.get("project")

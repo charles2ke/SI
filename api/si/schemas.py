@@ -17,6 +17,17 @@ class KeyCreate(Input):
     role: Literal["admin", "developer", "viewer"] = "developer"
     # None issues a key that never expires.
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+    # A member the key belongs to; it then has their role and ends with their membership.
+    user_id: str | None = Field(default=None, max_length=36)
+
+
+class MemberCreate(Input):
+    email: str = Field(min_length=3, max_length=320, pattern=r"^[^@\s]+@[^@\s]+$")
+    role: Literal["admin", "developer", "viewer"] = "developer"
+
+
+class MemberPatch(Input):
+    role: Literal["admin", "developer", "viewer"]
 
 
 class CollectionCreate(Input):

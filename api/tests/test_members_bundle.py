@@ -1,0 +1,208 @@
+from dataclasses import replace
+
+import pytest
+from sqlalchemy import func, select
+from test_platform import idp, sign_in  # noqa: F401 - fixture
+
+from si import projects, sso
+from si.db import Agent, AgentRelease, APIKey, Audit, Collection, Membership, Project, PromptVersion
+
+VIEWER = {"x-api-key": "viewer"}
+OTHER = {"x-api-key": "other"}
+
+
+def me(client, key):
+    return client.get("/v1/me", headers={"x-api-key": key})
+
+
+def add(client, email, role="developer", **headers):
+    return client.post("/v1/members", json={"email": email, "role": role}, headers=headers)
+
+
+def test_member_keys_follow_the_membership(client):
+    assert client.get("/v1/members", headers={"x-api-key": "developer"}).status_code == 403
+    assert add(client, "not-an-email").status_code == 422
+    member = add(client, " Ada@Example.com ".strip()).json()
+    assert member["email"] == "ada@example.com" and member["active"] is True
+    # The key takes the member's role, whatever role was asked for.
+    issued = client.post("/v1/api-keys", json={
+        "name": "Laptop", "role": "admin", "user_id": member["user_id"]}).json()
+    assert issued["role"] == "developer"
+    profile = me(client, issued["key"]).json()
+    assert profile["user"]["email"] == "ada@example.com"
+    assert profile["projects"] == [{"id": "test-one", "name": "One", "role": "developer"}]
+
+    path = f"/v1/members/{member['id']}"
+    assert client.patch(path, json={"role": "viewer"}, headers=OTHER).status_code == 404
+    client.patch(path, json={"role": "viewer"})
+    assert me(client, issued["key"]).json()["role"] == "viewer"
+    assert client.post("/v1/agents", json={"name": "x"},
+                       headers={"x-api-key": issued["key"]}).status_code == 403
+
+    assert client.delete(path).status_code == 204
+    assert me(client, issued["key"]).status_code == 401
+    assert client.patch(path, json={"role": "admin"}).status_code == 409
+    assert client.post("/v1/api-keys", json={
+        "name": "Again", "user_id": member["user_id"]}).status_code == 404
+    # Adding them again does not revive revoked keys.
+    assert add(client, "ada@example.com").json()["id"] == member["id"]
+    assert me(client, issued["key"]).status_code == 401
+    # Service keys have no user, and behave as before.
+    assert me(client, "admin").json()["user"] is None
+
+
+def test_members_are_per_project(client):
+    member = add(client, "ada@example.com", "admin").json()
+    assert client.get("/v1/members", headers=OTHER).json() == []
+    assert client.post("/v1/api-keys", json={"name": "x", "user_id": member["user_id"]},
+                       headers=OTHER).status_code == 404
+    second = add(client, "ada@example.com", "viewer", **OTHER).json()
+    assert second["user_id"] == member["user_id"] and second["role"] == "viewer"
+    assert client.get("/v1/members").json()[0]["role"] == "admin"
+
+
+def test_sso_roles_and_removal(client, idp):  # noqa: F811
+    _, fragment, _ = sign_in(client, idp)
+    key = fragment["si_key"]
+    member = client.get("/v1/members").json()[0]
+    assert (member["source"], member["role"]) == ("sso", "viewer") and member["last_login_at"]
+    client.patch(f"/v1/members/{member['id']}", json={"role": "developer"})
+    assert me(client, key).json()["role"] == "developer"
+    # An admin's choice survives the next sign-in.
+    _, fragment, _ = sign_in(client, idp)
+    assert me(client, fragment["si_key"]).json()["role"] == "developer"
+
+    client.delete(f"/v1/members/{member['id']}")
+    assert me(client, fragment["si_key"]).status_code == 401
+    _, fragment, _ = sign_in(client, idp)
+    assert "removed" in fragment["si_error"]
+    # A removed member with access elsewhere is taken there instead.
+    add(client, "ada@example.com", "viewer", **OTHER)
+    _, fragment, _ = sign_in(client, idp)
+    assert me(client, fragment["si_key"]).json()["project_id"] == "test-two"
+
+
+def test_losing_configured_access_takes_effect_at_the_next_sign_in(
+        client, idp, monkeypatch):  # noqa: F811
+    sign_in(client, idp, email="boss@example.com")
+    assert client.get("/v1/members").json()[0]["role"] == "admin"
+    monkeypatch.setattr(sso, "settings", replace(sso.settings, oidc_admin_emails=()))
+    _, fragment, _ = sign_in(client, idp, email="boss@example.com")
+    assert me(client, fragment["si_key"]).json()["role"] == "viewer"
+    monkeypatch.setattr(sso, "settings", replace(sso.settings, oidc_allowed_domains=("x.test",)))
+    _, fragment, _ = sign_in(client, idp, email="boss@example.com")
+    assert "not allowed" in fragment["si_error"]
+
+
+def test_invited_people_reach_only_their_projects(client, idp):  # noqa: F811
+    # Outside the allowed domain, but invited to the other project.
+    add(client, "guest@partner.test", "developer", **OTHER)
+    _, fragment, _ = sign_in(client, idp, email="guest@partner.test")
+    profile = me(client, fragment["si_key"]).json()
+    assert (profile["project_id"], profile["role"]) == ("test-two", "developer")
+
+    def sign_in_to(project, email):
+        original = client.get
+
+        def get(url, **kwargs):
+            if url == "/v1/auth/sso/login":
+                kwargs["params"] = {"project": project}
+            return original(url, **kwargs)
+
+        client.get = get
+        try:
+            return sign_in(client, idp, email=email)[1]
+        finally:
+            client.get = original
+
+    assert "not allowed" in sign_in_to("test-one", "guest@partner.test")["si_error"]
+    # Neither the domain rule nor the admin list opens any other project.
+    assert "not a member" in sign_in_to("test-two", "ada@example.com")["si_error"]
+    assert "not a member" in sign_in_to("test-two", "boss@example.com")["si_error"]
+
+
+def test_projects_command(database, monkeypatch, capsys):
+    monkeypatch.setattr(projects, "SessionLocal", database)
+    projects.main(["create", "Third", "--admin-email", "ada@example.com"])
+    assert '"name": "Third"' in capsys.readouterr().out
+    with database() as session:
+        project = session.scalar(select(Project).where(Project.name == "Third"))
+        assert session.scalar(select(Membership.role).where(
+            Membership.project_id == project.id)) == "admin"
+    projects.main(["list"])
+    assert "Third" in capsys.readouterr().out
+
+
+@pytest.fixture
+def exported(client):
+    collection = client.post("/v1/collections", json={"name": "Docs"}).json()
+    client.post(f"/v1/collections/{collection['id']}/documents",
+                files={"file": ("guide.txt", b"SECRET-CONTENT refunds take five days")})
+    agent = client.post("/v1/agents", json={
+        "name": "Support", "tools": ["rag_search"], "collection_ids": [collection["id"]]}).json()
+    client.post(f"/v1/agents/{agent['id']}/releases", json={"notes": "first"})
+    client.post(f"/v1/agents/{agent['id']}/labels", json={"label": "production", "version": 1})
+    for template in ("one {input}", "two {input}"):
+        client.post("/v1/prompts", json={"name": "greet", "template": template})
+    client.post("/v1/prompts/greet/labels", json={"label": "production", "version": 1})
+    client.post("/v1/datasets", json={"name": "Cases", "items": [{"input": "a", "expected": {"b": 1}}]})
+    client.post("/v1/webhooks", json={"url": "https://hooks.example/x", "events": ["*"]})
+    assert client.get("/v1/project/export", headers={"x-api-key": "developer"}).status_code == 403
+    response = client.get("/v1/project/export")
+    assert "SECRET-CONTENT" not in response.text and "hooks.example" not in response.text
+    return response.json()
+
+
+def test_bundle_moves_a_project(client, database, exported):
+    preview = client.post("/v1/project/import", params={"dry_run": True}, json=exported,
+                          headers=OTHER).json()
+    assert preview["dry_run"] is True and preview["created"]["agents"] == 1
+    with database() as session:
+        assert session.scalar(select(func.count()).select_from(Agent).where(
+            Agent.project_id == "test-two")) == 0
+    result = client.post("/v1/project/import", json=exported, headers=OTHER).json()
+    assert result["created"] == {"collections": 1, "agents": 1, "prompts": 1, "datasets": 1}
+    assert result["documents_to_upload"][0]["documents"] == ["guide.txt"]
+
+    copy = client.get("/v1/project/export", headers=OTHER).json()
+    new_id = copy["collections"][0]["id"]
+    assert new_id != exported["collections"][0]["id"]
+    assert copy["agents"][0]["config"]["collection_ids"] == [new_id]
+    assert copy["agents"][0]["releases"][0]["config"]["collection_ids"] == [new_id]
+    assert copy["agents"][0]["labels"] == exported["agents"][0]["labels"]
+    for part in ("prompts", "prompt_labels", "datasets"):
+        assert copy[part] == exported[part]
+    with database() as session:
+        assert "project.import" in session.scalars(
+            select(Audit.action).where(Audit.project_id == "test-two")).all()
+
+
+def test_bundle_conflicts_fail_or_skip(client, database, exported):
+    conflict = client.post("/v1/project/import", json=exported)
+    assert conflict.status_code == 409 and "Support" in conflict.text
+    exported["agents"].append({"config": {
+        **exported["agents"][0]["config"], "name": "New"}, "releases": [], "labels": []})
+    result = client.post("/v1/project/import", params={"on_conflict": "skip"}, json=exported).json()
+    assert result["created"] == {"collections": 0, "agents": 1, "prompts": 0, "datasets": 0}
+    agents = {item["name"]: item for item in client.get("/v1/agents").json()}
+    # The new agent uses the collection that was already there.
+    assert agents["New"]["collection_ids"] == agents["Support"]["collection_ids"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda b: b.update(version=2),
+    lambda b: b.update(api_keys=[]),
+    lambda b: b["agents"][0]["config"].update(tools=["nope"]),
+    lambda b: b.update(collections=[]),
+    lambda b: b["agents"][0]["labels"].append({"label": "canary", "version": 7}),
+    lambda b: b["prompts"].append(b["prompts"][0]),
+    lambda b: b["prompt_labels"].append({"name": "greet", "label": "x", "version": 9}),
+])
+def test_invalid_bundles_import_nothing(client, database, exported, change):
+    change(exported)
+    assert client.post("/v1/project/import", json=exported, headers=OTHER).status_code == 422
+    with database() as session:
+        for model in (Agent, AgentRelease, Collection, PromptVersion):
+            assert session.scalar(select(func.count()).select_from(model).where(
+                model.project_id == "test-two")) == 0
+        assert session.scalar(select(func.count()).select_from(APIKey)) == 4
