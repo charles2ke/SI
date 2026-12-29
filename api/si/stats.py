@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import combinations
 from statistics import NormalDist
@@ -120,7 +120,7 @@ def compare(baseline: Sample, other: Sample, comparisons: int) -> dict[str, Any]
             "p_value": float(f"{p_value:.4g}"), "significant": p_value < 1 - CONFIDENCE}
 
 
-def analyze(scores: dict[str, Sequence[float]], *, min_samples: int = MIN_SAMPLES,
+def analyze(scores: Mapping[str, Sequence[float]], *, min_samples: int = MIN_SAMPLES,
             minimum_effect: float = 0.05) -> dict[str, Any]:
     """Compare every pair of variants and name a winner only when the data supports one.
 

@@ -77,6 +77,29 @@ class Agent(Base, Scoped):
     max_steps: Mapped[int] = mapped_column(Integer, default=8)
 
 
+class AgentRelease(Base, Scoped):
+    """An immutable copy of an agent's configuration; labels point at one of these."""
+
+    __tablename__ = "agent_releases"
+    __table_args__ = (UniqueConstraint("agent_id", "version"),)
+    agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id", ondelete="CASCADE"))
+    version: Mapped[int] = mapped_column(Integer)
+    config: Mapped[dict[str, Any]] = mapped_column(JSON)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class AgentLabel(Base, Scoped):
+    """A movable name such as ``production`` for one release of an agent."""
+
+    __tablename__ = "agent_labels"
+    __table_args__ = (UniqueConstraint("agent_id", "label"),)
+    agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id", ondelete="CASCADE"))
+    label: Mapped[str] = mapped_column(String(50))
+    version: Mapped[int] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class Collection(Base, Scoped):
     __tablename__ = "collections"
     name: Mapped[str] = mapped_column(String(200))
@@ -128,6 +151,8 @@ class Run(Base, Scoped):
     session_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
     # Browser session the computer tool drives; empty uses a session named after the run.
     browser_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The agent release this run uses; empty uses the agent's current draft.
+    release_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     input: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(30), default="queued")
     output: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -234,6 +259,8 @@ class OnlineEvalRule(Base, Scoped):
     name: Mapped[str] = mapped_column(String(200))
     scorer: Mapped[str] = mapped_column(String(30))
     expected: Mapped[Any] = mapped_column(JSON, nullable=True)
+    # The evaluator template this rule was created from, if any.
+    template: Mapped[str | None] = mapped_column(String(50), nullable=True)
     model: Mapped[str | None] = mapped_column(String(200), nullable=True)
     sample_rate: Mapped[float] = mapped_column(Float, default=1.0)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -253,6 +280,39 @@ class OnlineEvalClaim(Base):
     token: Mapped[str] = mapped_column(String(36))
     claimed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     completed: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class AutomationRule(Base, Scoped):
+    """Sends failed or low-scoring runs to an annotation queue or dataset."""
+
+    __tablename__ = "automation_rules"
+    name: Mapped[str] = mapped_column(String(200))
+    # Empty applies the rule to every agent in the project.
+    agent_id: Mapped[str | None] = mapped_column(
+        ForeignKey("agents.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    trigger: Mapped[str] = mapped_column(String(20))
+    threshold: Mapped[float] = mapped_column(Float, default=0.5)
+    action: Mapped[str] = mapped_column(String(20))
+    # An annotation queue or dataset ID, depending on the action.
+    target_id: Mapped[str] = mapped_column(String(36), index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class AutomationMatch(Base):
+    """A run a rule has already handled, so it is never routed twice."""
+
+    __tablename__ = "automation_matches"
+    rule_id: Mapped[str] = mapped_column(
+        ForeignKey("automation_rules.id", ondelete="CASCADE"), primary_key=True
+    )
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    # "added", "present" (already in the queue) or "full" (the dataset is at its limit).
+    outcome: Mapped[str] = mapped_column(String(20))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
 class Experiment(Base, Scoped):

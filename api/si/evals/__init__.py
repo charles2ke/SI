@@ -12,6 +12,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 from sqlalchemy import select
 
+from si.evals.templates import TEMPLATES, expected_for
 from si.models import ChatRequest, Message
 
 SCORERS = {"exact_match", "contains", "regex", "json_schema", "llm_judge"}
@@ -165,6 +166,8 @@ async def evaluate(
     model: str = "mock",
     redis: Any = None,
     metadata: dict[str, Any] | None = None,
+    template: str | None = None,
+    release_version: int | None = None,
 ) -> Any:
     from si.agents import AgentExecutor
     from si.db import Agent, EvalRun, PromptVersion, Run
@@ -176,6 +179,11 @@ async def evaluate(
             session, project_id, gateway=gateway, executor_factory=executor_factory,
             before_call=before_call, after_call=after_call, redis=redis, **options,
         )
+    evaluator = TEMPLATES[template] if template else None
+    if evaluator:
+        scorer = evaluator.scorer
+        if evaluator.uses_context and not agent_id:
+            raise ValueError("This evaluator needs an agent that retrieves context")
     if scorer not in SCORERS or not 0 <= threshold <= 1 or not 1 <= len(dataset) <= 1000:
         raise ValueError("Invalid scorer, threshold, or dataset size")
     if agent_id and prompt_name:
@@ -204,6 +212,8 @@ async def evaluate(
         project_id=project_id, status="running", results=[], score=0,
         config={
             "scorer": scorer,
+            **({"template": template} if template else {}),
+            **({"release_version": release_version} if release_version else {}),
             "threshold": threshold,
             "model": model,
             "agent_id": agent_id,
@@ -220,13 +230,15 @@ async def evaluate(
     for index, item in enumerate(dataset):
         item = item.model_dump() if hasattr(item, "model_dump") else item
         result: dict[str, Any] = {"index": index, "input": item.get("input", "")}
+        messages: list[dict[str, Any]] = []
         try:
             if len(str(item.get("input", ""))) > 100_000:
                 raise ValueError("Dataset input exceeds limits")
             if "output" in item:
                 actual = item["output"]
             elif agent_id:
-                run = Run(project_id=project_id, agent_id=agent_id, input=item["input"])
+                run = Run(project_id=project_id, agent_id=agent_id, input=item["input"],
+                          release_version=release_version)
                 session.add(run)
                 session.commit()
                 executor = (
@@ -240,6 +252,7 @@ async def evaluate(
                 if run.status != "completed":
                     raise ValueError(f"Agent evaluation did not complete: {run.status}")
                 actual = run.output
+                messages = run.messages
             else:
                 content = _render(prompt.template, {"input": item["input"]}) if prompt else item["input"]
                 request = ChatRequest(model=model, messages=[Message(role="user", content=content)])
@@ -253,8 +266,11 @@ async def evaluate(
                 if after_call:
                     await after_call(reservation, response)
                 actual = response.content
+            target = expected_for(
+                evaluator, question=item["input"], reference=item["expected"], messages=messages,
+            ) if evaluator else item["expected"]
             value = await score(
-                scorer, actual, item["expected"], gateway=gateway, model=model,
+                scorer, actual, target, gateway=gateway, model=model,
                 before_call=before_call, after_call=after_call, project_id=project_id,
             )
             result.update(output=actual, expected=item["expected"], score=value, passed=value >= threshold)

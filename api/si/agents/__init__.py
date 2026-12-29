@@ -470,14 +470,12 @@ class AgentExecutor:
             return await self._execute(run)
 
     async def _execute(self, run: Any) -> Any:
-        from si.db import Agent
         from si.rag import RAGService
+        from si.releases import effective_agent
 
         run_id = run.id
         try:
-            agent = self.session.scalar(
-                select(Agent).where(Agent.id == run.agent_id, Agent.project_id == run.project_id)
-            )
+            agent = effective_agent(self.session, run)
             if agent is None:
                 raise ValueError("Agent not found in project")
             RAGService(self.session, self.gateway)._collections(run.project_id, agent.collection_ids)

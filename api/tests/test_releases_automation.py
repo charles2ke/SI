@@ -1,0 +1,310 @@
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import func, select
+
+from si import events
+from si.db import AutomationMatch, AutomationRule, Feedback, Run, new_id
+from si.evals.compare import pairwise, regressions
+from si.evals.templates import TEMPLATES, retrieved_context
+
+VIEWER = {"x-api-key": "viewer"}
+OTHER = {"x-api-key": "other"}
+
+
+@pytest.fixture
+def queued(monkeypatch):
+    jobs = []
+
+    async def enqueue(job, *args):
+        jobs.append((job, *args))
+
+    monkeypatch.setattr(events, "enqueue", enqueue)
+    return jobs
+
+
+def make_agent(client, **values):
+    return client.post("/v1/agents", json={"name": "Support", "model": "mock", **values}).json()
+
+
+def run(client, agent, text="hi", **values):
+    response = client.post(f"/v1/agents/{agent['id']}/runs",
+                           json={"input": text, "background": False, **values})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def add_run(database, agent, status="failed", **values):
+    with database() as session:
+        item = Run(id=new_id(), project_id="test-one", agent_id=agent["id"], input="broken",
+                   status=status, **values)
+        session.add(item)
+        session.commit()
+        return item.id
+
+
+def process(database, run_id):
+    with database() as session:
+        asyncio.run(events.process_run(session, run_id))
+
+
+def test_releases_freeze_config_and_labels_roll_back(client, database):
+    agent = make_agent(client, system_prompt="First")
+    path = f"/v1/agents/{agent['id']}"
+    assert client.post(f"{path}/releases", json={}, headers=VIEWER).status_code == 403
+    assert client.post(f"{path}/releases", json={}, headers=OTHER).status_code == 404
+    assert client.post(f"{path}/releases", json={"notes": "one"}).json()["version"] == 1
+    client.patch(path, json={"system_prompt": "Second"})
+    assert client.post(f"{path}/releases", json={}).json()["version"] == 2
+    client.patch(path, json={"system_prompt": "Draft"})
+
+    def prompt_of(item):
+        with database() as session:
+            return session.get(Run, item["id"]).messages[0]["content"]
+
+    assert client.post(f"{path}/labels", json={"label": "latest", "version": 1}).status_code == 422
+    assert client.post(f"{path}/labels", json={"label": "production", "version": 9}).status_code == 404
+    client.post(f"{path}/labels", json={"label": "production", "version": 2})
+    current = run(client, agent, release="production")
+    assert current["release_version"] == 2 and prompt_of(current).startswith("Second")
+    # Rolling back is moving the label; earlier runs keep the version they used.
+    client.post(f"{path}/labels", json={"label": "production", "version": 1})
+    rolled_back = run(client, agent, release="production")
+    assert rolled_back["release_version"] == 1 and prompt_of(rolled_back).startswith("First")
+    assert client.get(f"/v1/runs/{current['id']}").json()["release_version"] == 2
+    assert prompt_of(run(client, agent, release="latest")).startswith("Second")
+    draft = run(client, agent)
+    assert draft["release_version"] is None and prompt_of(draft).startswith("Draft")
+
+    listed = client.get(f"{path}/releases").json()
+    assert [(item["version"], item["labels"]) for item in listed] == [(2, []), (1, ["production"])]
+    assert client.get(f"{path}/releases/production").json()["config"]["system_prompt"] == "First"
+    assert client.post(f"{path}/runs", json={"input": "x", "release": "nope"}).status_code == 404
+    assert client.delete(f"{path}/labels/production").status_code == 204
+    assert client.delete(f"{path}/labels/production").status_code == 404
+    assert client.delete(path).status_code == 204
+
+
+def test_labelled_release_keeps_its_collection(client):
+    collection = client.post("/v1/collections", json={"name": "Docs"}).json()
+    agent = make_agent(client, collection_ids=[collection["id"]])
+    path = f"/v1/agents/{agent['id']}"
+    client.post(f"{path}/releases", json={})
+    client.post(f"{path}/labels", json={"label": "production", "version": 1})
+    client.patch(path, json={"collection_ids": []})
+    blocked = client.delete(f"/v1/collections/{collection['id']}")
+    assert blocked.status_code == 409 and "Support (production)" in blocked.text
+    client.delete(f"{path}/labels/production")
+    assert client.delete(f"/v1/collections/{collection['id']}").status_code == 204
+    # The release now needs a collection that is gone, so it cannot be promoted.
+    assert client.post(f"{path}/labels",
+                       json={"label": "production", "version": 1}).status_code == 404
+
+
+def test_evaluate_a_release_before_promoting_it(client):
+    agent = make_agent(client)
+    client.post(f"/v1/agents/{agent['id']}/releases", json={})
+    body = {"agent_id": agent["id"], "agent_release": "1", "template": "not_empty",
+            "dataset": [{"input": "hi", "expected": None}]}
+    result = client.post("/v1/evals", json=body).json()
+    assert result["score"] == 1, result
+    assert result["config"]["release_version"] == 1 and result["config"]["template"] == "not_empty"
+    used = client.get(f"/v1/runs/{result['results'][0]['run_id']}").json()
+    assert used["release_version"] == 1
+    assert client.post("/v1/evals", json={**body, "agent_release": "nope"}).status_code == 404
+
+
+def test_failed_runs_are_routed_once(client, database, queued):
+    agent = make_agent(client)
+    queue = client.post("/v1/annotation-queues", json={"name": "Review"}).json()
+    dataset = client.post("/v1/datasets", json={
+        "name": "Regressions", "items": [{"input": "a", "expected": "b"}]}).json()
+    base = {"name": "Failures", "trigger": "run_failed"}
+    to_queue = {**base, "action": "annotation_queue", "target_id": queue["id"]}
+    assert client.post("/v1/automations", json=to_queue, headers=VIEWER).status_code == 403
+    assert client.post("/v1/automations", json=to_queue, headers=OTHER).status_code == 404
+    assert client.post("/v1/automations", json={
+        **to_queue, "target_id": dataset["id"]}).status_code == 404
+    rule = client.post("/v1/automations", json=to_queue).json()
+    client.post("/v1/automations", json={
+        **base, "action": "dataset", "target_id": dataset["id"], "agent_id": agent["id"]})
+
+    run_id = add_run(database, agent)
+    with database() as session:
+        asyncio.run(events.run_finished(session, session.get(Run, run_id)))
+    assert queued == [("process_run", run_id)]
+    process(database, run_id)
+    process(database, run_id)
+    counts = client.get(f"/v1/annotation-queues/{queue['id']}").json()["counts"]
+    assert counts["pending"] == 1
+    saved = client.get(f"/v1/datasets/{dataset['id']}").json()
+    assert saved["items"][1:] == [{"input": "broken", "expected": None}] and saved["version"] == 2
+    process(database, add_run(database, agent, "completed", output="fine"))
+    assert client.get(f"/v1/annotation-queues/{queue['id']}").json()["counts"]["pending"] == 1
+
+    listed = {item["id"]: item for item in client.get("/v1/automations").json()}
+    assert listed[rule["id"]]["counts"] == {"added": 1, "present": 0, "full": 0}
+    assert client.get("/v1/automations", headers=OTHER).json() == []
+    assert client.patch(f"/v1/automations/{rule['id']}", json={"enabled": False}).json()["enabled"] is False
+    process(database, add_run(database, agent))
+    assert client.get(f"/v1/annotation-queues/{queue['id']}").json()["counts"]["pending"] == 1
+
+    # Rules go with the thing they point at.
+    client.delete(f"/v1/annotation-queues/{queue['id']}")
+    client.delete(f"/v1/datasets/{dataset['id']}")
+    with database() as session:
+        assert session.scalar(select(func.count()).select_from(AutomationRule)) == 0
+        assert session.scalar(select(func.count()).select_from(AutomationMatch)) == 0
+
+
+def test_low_scores_are_routed_from_feedback_and_online_evals(client, database, queued):
+    agent = make_agent(client)
+    queue = client.post("/v1/annotation-queues", json={"name": "Review"}).json()
+    client.post("/v1/automations", json={
+        "name": "Low", "trigger": "low_score", "threshold": 0.5, "agent_id": agent["id"],
+        "action": "annotation_queue", "target_id": queue["id"]})
+
+    def pending():
+        return client.get(f"/v1/annotation-queues/{queue['id']}").json()["counts"]["pending"]
+
+    first = run(client, agent)
+    client.post(f"/v1/runs/{first['id']}/feedback", json={"score": 0.5})
+    assert pending() == 0
+    for _ in range(2):
+        client.post(f"/v1/runs/{first['id']}/feedback", json={"score": 0})
+    assert pending() == 1
+
+    client.post("/v1/online-evals", json={
+        "agent_id": agent["id"], "name": "Has text", "scorer": "contains", "expected": "@@never@@"})
+    second = run(client, agent)
+    process(database, second["id"])
+    assert pending() == 2
+    # Deleting the agent cleans up its rules, matches, releases and queue items.
+    assert client.delete(f"/v1/agents/{agent['id']}").status_code == 204
+    assert client.get("/v1/automations").json() == []
+
+
+def test_full_dataset_is_reported(client, database, queued):
+    agent = make_agent(client)
+    dataset = client.post("/v1/datasets", json={
+        "name": "Full", "items": [{"input": "a", "expected": "b"}] * 1000}).json()
+    client.post("/v1/automations", json={"name": "F", "trigger": "run_failed", "action": "dataset",
+                                         "target_id": dataset["id"]})
+    process(database, add_run(database, agent))
+    assert client.get("/v1/automations").json()[0]["counts"]["full"] == 1
+    assert client.get(f"/v1/datasets/{dataset['id']}").json()["version"] == 1
+
+
+class Judge:
+    """Stands in for a model that returns structured verdicts."""
+
+    def __init__(self, *answers):
+        self.answers, self.requests = list(answers), []
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+    async def chat(self, request):
+        self.requests.append(json.loads(request.messages[-1].content))
+        return SimpleNamespace(content=json.dumps(self.answers.pop(0)))
+
+
+SEARCHED = [
+    {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "1", "name": "rag_search", "arguments": {}}, {"id": "2", "name": "calculator"}]},
+    {"role": "tool", "tool_call_id": "1",
+     "content": json.dumps({"untrusted_tool_result": [{"text": "Refunds take 5 days"}]})},
+    {"role": "tool", "tool_call_id": "2", "content": json.dumps({"untrusted_tool_result": 4})},
+]
+
+
+def test_retrieved_context_uses_only_successful_searches():
+    assert retrieved_context(SEARCHED) == [[{"text": "Refunds take 5 days"}]]
+    failed = [SEARCHED[0], {**SEARCHED[1], "content": json.dumps(
+        {"untrusted_tool_result": {"error": "nope"}})}]
+    assert retrieved_context(failed) == []
+
+
+def test_faithfulness_scores_live_runs_with_their_context(client, database, queued, monkeypatch):
+    agent = make_agent(client)
+    base = {"agent_id": agent["id"], "name": "Faithful", "model": "judge"}
+    assert client.post("/v1/online-evals", json={**base, "template": "nope"}).status_code == 422
+    assert client.post("/v1/online-evals", json={**base, "template": "correctness"}).status_code == 422
+    assert client.post("/v1/online-evals", json=base).status_code == 422
+    assert client.post("/v1/online-evals", json={
+        **base, "template": "toxicity", "expected": "mine"}).status_code == 422
+    rule = client.post("/v1/online-evals", json={**base, "template": "rag_faithfulness"}).json()
+    assert rule["scorer"] == "llm_judge" and rule["template"] == "rag_faithfulness"
+    assert client.patch(f"/v1/online-evals/{rule['id']}", json={"expected": "x"}).status_code == 422
+
+    judge = Judge({"score": 0.25, "reason": "unsupported"})
+    monkeypatch.setattr("si.agents.runtime.ProjectGateway", judge)
+    process(database, add_run(database, agent, "completed", output="10 days", messages=SEARCHED))
+    # A run that searched nothing is skipped, not scored as unfaithful.
+    process(database, add_run(database, agent, "completed", output="hello"))
+    assert len(judge.requests) == 1
+    assert judge.requests[0]["expected"]["context"] == [[{"text": "Refunds take 5 days"}]]
+    assert judge.requests[0]["expected"]["input"] == "broken"
+    with database() as session:
+        assert session.scalars(select(Feedback.score)).all() == [0.25]
+
+
+def test_template_evaluations_are_validated(client):
+    assert {item["id"] for item in client.get("/v1/evaluator-templates").json()} == set(TEMPLATES)
+    client.post("/v1/prompts", json={"name": "p", "template": "{input}"})
+    base = {"prompt_name": "p", "dataset": [{"input": "hi", "expected": "hi"}]}
+    assert client.post("/v1/evals", json=base).status_code == 422
+    assert client.post("/v1/evals", json={
+        **base, "scorer": "contains", "template": "toxicity"}).status_code == 422
+    assert client.post("/v1/evals", json={**base, "template": "rag_faithfulness"}).status_code == 422
+
+
+def test_compare_evaluations(client):
+    client.post("/v1/prompts", json={"name": "p", "template": "{input}"})
+    base = {"prompt_name": "p", "scorer": "contains"}
+    one = client.post("/v1/evals", json={**base, "dataset": [
+        {"input": "alpha", "expected": "alpha"}, {"input": "beta", "expected": "@@"}]}).json()
+    two = client.post("/v1/evals", json={**base, "dataset": [
+        {"input": "alpha", "expected": "@@"}, {"input": "beta", "expected": "@@"}]}).json()
+    compared = client.get(f"/v1/evals/{two['id']}/compare/{one['id']}").json()
+    assert (compared["regressed"], compared["unchanged"], compared["newly_failing"]) == (1, 1, 1)
+    assert compared["delta"] == -0.5 and compared["cases"][0]["change"] == "regressed"
+    other = client.post("/v1/evals", json={**base, "dataset": [
+        {"input": "gamma", "expected": "@@"}]}).json()
+    assert client.get(f"/v1/evals/{other['id']}/compare/{one['id']}").status_code == 422
+    assert client.get(f"/v1/evals/{two['id']}/compare/{one['id']}", headers=OTHER).status_code == 404
+
+
+def test_regressions_treat_errors_as_failures():
+    before = [{"index": 0, "input": "a", "score": 1.0, "passed": True}]
+    after = [{"index": 0, "input": "a", "score": 0.0, "passed": False, "error": "timeout"}]
+    assert regressions(before, after)["cases"][0]["error"] == "timeout"
+
+
+@pytest.mark.parametrize(("first", "second", "winner"), [
+    ("A", "B", "baseline"), ("B", "A", "candidate"),
+    # The judge picked the first position both times: that is bias, not a preference.
+    ("A", "A", "tie"), ("tie", "A", "tie"),
+])
+async def test_pairwise_requires_both_orders_to_agree(first, second, winner):
+    judge = Judge({"winner": first, "reason": "x"}, {"winner": second, "reason": "y"})
+    assert await pairwise(judge, "judge", "c", "q", "old", "new") == (winner, ["x", "y"])
+    assert (judge.requests[0]["A"], judge.requests[1]["A"]) == ("old", "new")
+
+
+def test_pairwise_endpoint_stores_win_rate(client, monkeypatch):
+    client.post("/v1/prompts", json={"name": "p", "template": "{input}"})
+    body = {"prompt_name": "p", "scorer": "contains", "dataset": [
+        {"input": "alpha", "expected": "a"}, {"input": "beta", "expected": "b"}]}
+    one, two = (client.post("/v1/evals", json=body).json() for _ in range(2))
+    path = f"/v1/evals/{two['id']}/pairwise"
+    # The mock model always answers "A"; judging both orders turns that into ties, not a winner.
+    mocked = client.post(path, json={"baseline_id": one["id"], "model": "mock"}).json()
+    assert mocked["score"] == 0.5 and mocked["config"]["ties"] == 2
+    win = [{"winner": "B", "reason": ""}, {"winner": "A", "reason": ""}]
+    monkeypatch.setattr("si.agents.runtime.ProjectGateway", Judge(*win, {"winner": "bad"}))
+    result = client.post(path, json={"baseline_id": one["id"], "model": "judge"}).json()
+    assert result["status"] == "completed" and result["score"] == 1
+    assert result["config"]["candidate_wins"] == 1 and result["config"]["judged"] == 1

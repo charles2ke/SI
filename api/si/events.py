@@ -27,6 +27,7 @@ from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from si import automation
 from si.config import settings
 from si.db import (
     AlertRule,
@@ -359,6 +360,9 @@ def run_event(run: Run) -> tuple[str, str]:
 def _has_followup(session: Session, run: Run) -> bool:
     if subscribed(session, run.project_id, run_event(run)[0]):
         return True
+    if run.status in FAILED and any(
+            rule.trigger == "run_failed" for rule in automation.rules_for(session, run)):
+        return True
     return run.status == "completed" and session.scalar(select(OnlineEvalRule.id).where(
         OnlineEvalRule.project_id == run.project_id, OnlineEvalRule.agent_id == run.agent_id,
         OnlineEvalRule.enabled.is_(True)).limit(1)) is not None
@@ -379,6 +383,7 @@ async def run_finished(session: Session, run: Any) -> None:
         try:
             queue_event(session, run.project_id, event, run_payload(run),
                         event_id=event_id, run_id=run.id)
+            automation.apply(session, run)
             session.commit()
         except Exception:  # noqa: BLE001 - as above
             session.rollback()
@@ -395,6 +400,7 @@ async def online_evaluate(session: Session, run: Run, redis: Any = None,
     """Score a completed run with every enabled, sampling rule; store scores as feedback."""
     from si.agents.runtime import ProjectGateway
     from si.evals import score
+    from si.evals.templates import TEMPLATES, expected_for
 
     rules = session.scalars(select(OnlineEvalRule).where(
         OnlineEvalRule.project_id == run.project_id, OnlineEvalRule.agent_id == run.agent_id,
@@ -404,6 +410,16 @@ async def online_evaluate(session: Session, run: Run, redis: Any = None,
         source = f"online:{rule.id}"
         if not sampled(rule.id, run.id, rule.sample_rate):
             continue
+        expected = rule.expected
+        if rule.template in TEMPLATES:
+            try:
+                expected = expected_for(TEMPLATES[rule.template], question=run.input,
+                                        messages=run.messages)
+            except ValueError:
+                # For example a RAG evaluator on a run that searched nothing: leave it unscored.
+                continue
+        elif rule.scorer == "llm_judge":
+            expected = {"input": run.input, "criteria": rule.expected}
         token = new_id()
         try:
             with session.begin_nested():
@@ -421,9 +437,6 @@ async def online_evaluate(session: Session, run: Run, redis: Any = None,
                 continue
         # Gateway calls may commit their own spans, so reserve the pair durably first.
         session.commit()
-        expected = rule.expected
-        if rule.scorer == "llm_judge":
-            expected = {"input": run.input, "criteria": rule.expected}
         try:
             async with asyncio.timeout(ONLINE_TIMEOUT):
                 value = await score(
@@ -460,6 +473,13 @@ async def process_run(session: Session, run_id: str, redis: Any = None) -> None:
     data = run_payload(run)
     if run.status == "completed":
         data["online_scores"] = await online_evaluate(session, run, redis)
+        # Read the stored scores: a repeated job skips rules that already scored this run.
+        scores = list(session.scalars(select(Feedback.score).where(
+            Feedback.run_id == run.id, Feedback.source.startswith("online:"))))
+        automation.apply(session, run, scores)
+    else:
+        automation.apply(session, run)
+    session.commit()
     event, event_id = run_event(run)
     await dispatch(session, run.project_id, event, data, event_id=event_id, run_id=run.id)
 
