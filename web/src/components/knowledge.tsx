@@ -26,6 +26,7 @@ export function Knowledge({ api }: { api: Api }) {
   const selectedRef = useRef(selected);
   useEffect(() => { selectedRef.current = selected; }, [selected]);
   const collection = collections.rows.find(row => String(row.id) === selected);
+  const stale = Number(collection?.stale_chunks) || 0;
   const base = `/v1/collections/${segment(selected)}`;
   const documents = useResource(api, selected ? `${base}/documents` : null);
   const tracked = documents.rows.reduce((total, row) => total + (Number(row.chunks) || 0), 0);
@@ -85,6 +86,22 @@ export function Knowledge({ api }: { api: Api }) {
       return `Removed ${clip(document.name, 80)}.`;
     });
   }
+  /** The API embeds a limited number of chunks per call, so repeat until none are left. */
+  function reembed() {
+    const target = selected;
+    void action.perform(async () => {
+      let total = 0, remaining = 0;
+      try {
+        do {
+          const batch = await api.request(`${base}/reembed`, { method: "POST" }) as Row;
+          remaining = Number(batch.remaining) || 0;
+          if (!Number(batch.reembedded)) break;
+          total += Number(batch.reembedded);
+        } while (remaining > 0);
+      } finally { await refreshAfter(target); }
+      return `Re-embedded ${plural(total, "chunk")}.${remaining ? ` ${plural(remaining, "chunk")} left; try again.` : ""}`;
+    });
+  }
   function search() {
     const target = selected;
     const request = ++searchRequest.current;
@@ -131,6 +148,11 @@ export function Knowledge({ api }: { api: Api }) {
       <ErrorBox error={action.error} /><Notice notice={action.notice} />
       {selected ? <>
         <p className="muted">{chunks(collection) ? `${[documentCount(collection), chunks(collection)].filter(Boolean).join(", ")} indexed. ` : ""}Add documents or web pages, then search for relevant passages. Collections used by agents can’t be deleted.</p>
+        {stale > 0 && <div className="actions" role="group" aria-label="Outdated embeddings">
+          <span className="badge warn">{plural(stale, "chunk")} outdated</span>
+          <span className="muted">Indexed with another embedding model, so only keyword search finds {stale === 1 ? "it" : "them"}.</span>
+          <button type="button" disabled={action.busy} onClick={reembed}>{action.busy ? "Working…" : "Re-embed"}</button>
+        </div>}
         <form onSubmit={e => { e.preventDefault(); upload(e.currentTarget); }}>
           <label>Document<input type="file" name="file" required /></label>
           <button disabled={action.busy}>Upload document ↑</button>

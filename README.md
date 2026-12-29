@@ -120,6 +120,17 @@ uv run --project sdk/python si prompt label greeting production 3  # pin a versi
 uv run --project sdk/python si prompt render greeting production --var name=Ada  # by label or latest
 uv run --project sdk/python si dataset create "Regression" --file examples/eval.json  # or list, get, add, delete
 uv run --project sdk/python si eval run --dataset-id DATASET_ID --prompt greeting --label production
+uv run --project sdk/python si eval templates          # ready-made evaluators for `eval run --template`
+uv run --project sdk/python si eval compare NEW_EVAL_ID BASELINE_EVAL_ID  # exit 1 if a case regressed
+uv run --project sdk/python si agent release AGENT_ID --notes "Shorter answers"
+uv run --project sdk/python si agent label AGENT_ID production 2  # an earlier version rolls back
+uv run --project sdk/python si agent run AGENT_ID "Hello" --release production
+uv run --project sdk/python si automation create "Failures" --trigger run_failed --queue QUEUE_ID
+uv run --project sdk/python si experiment results EXPERIMENT_ID  # averages and significance
+uv run --project sdk/python si webhook deliveries --status dead  # then: si webhook replay DELIVERY_ID
+uv run --project sdk/python si collection reembed COLLECTION_ID  # after changing EMBEDDING_MODEL
+uv run --project sdk/python si member add ada@example.com --role developer  # or list, role, remove
+uv run --project sdk/python si project export bundle.json  # then, with another project's key: import
 ```
 
 `si --help` and `si COMMAND --help` list every command, including `get`/`delete`
@@ -133,6 +144,11 @@ for project-authorized approval via `/v1/runs/{id}/approve`. `GET /v1/runs` list
 runs (filter by `agent_id`, `status` or `session_id`); `POST /v1/runs/{id}/cancel`
 stops a run and `POST /v1/runs/{id}/resume` requeues an interrupted one. See the
 [run lifecycle](docs/architecture.md#run-lifecycle).
+
+### TypeScript SDK
+
+[`sdk/typescript`](sdk/typescript/README.md) is a client for Node.js and Next.js servers, typed from
+the API's OpenAPI document. It isn't published to npm; build it and install it by path.
 
 ### Computer use
 
@@ -207,8 +223,26 @@ traces leave screenshots out.
   labels by weight. `POST /v1/experiments/{id}/render {subject, variables}` assigns the
   subject (for example a user id) to a variant deterministically, renders that prompt and
   records an exposure; report outcomes with `POST .../exposures/{exposure_id}/outcome` and
-  compare variants with `GET .../results`. The results show counts and averages only; SI
-  does not compute statistical significance.
+  compare variants with `GET .../results`. The results give each average's confidence interval,
+  and whether differences are statistically significant, with the method, sample sizes and
+  caveats. No winner is named until every variant has at least `min_samples` scored outcomes
+  (30 at the lowest). The results also suggest how many samples would detect a difference of
+  `minimum_effect` (default 0.05). Decide the sample size before you start: checking repeatedly
+  and stopping at the first significant result produces false winners.
+- **Agent releases.** `POST /v1/agents/{id}/releases` freezes an agent's definition as a numbered
+  version. Point a label such as `production` at it with `POST /v1/agents/{id}/labels`, and start
+  runs with `release: "production"`. Move the label back to roll back. Runs without `release`
+  use the current, editable definition. Releases keep collection references, not documents.
+- **Automations.** `/v1/automations` sends runs that failed, or that scored below a threshold in
+  user feedback or an online evaluation, to an annotation queue or a dataset. A rule routes each
+  run once. Dataset cases get an empty `expected` for a person to fill in.
+- **Evaluator templates.** `GET /v1/evaluator-templates` lists ready-made evaluators (RAG
+  faithfulness and context relevance, answer relevance, correctness, toxicity, format) to use as
+  `template` in an evaluation or online rule. Most need a real judge model: the mock model can't
+  grade. The RAG context templates need an agent that searched a collection.
+  `GET /v1/evals/{id}/compare/{baseline_id}` lists the cases that regressed, and
+  `POST /v1/evals/{id}/pairwise` has a model pick the better answer per case, asking in both
+  orders and calling it a tie if the answers disagree.
 - **Dataset versioning.** Every change to a saved dataset's cases creates a new version.
   `GET /v1/datasets/{id}/versions` lists them, `POST .../versions/{v}/restore` makes an old
   one current again (as a new version), and `POST /v1/evals` accepts `dataset_version`
@@ -218,8 +252,13 @@ traces leave screenshots out.
   and are signed: `X-SI-Signature` is `sha256=` + hex HMAC-SHA256 of
   `"<X-SI-Timestamp>.<body>"` with the secret shown once at creation
   (`si_sdk.verify_webhook` checks it). Receiver hosts must be in `HTTP_ALLOWED_HOSTS`
-  and resolve to public addresses. Each event is attempted once; the last status is shown
-  on the webhook, and `POST /v1/webhooks/{id}/test` sends a test event. Run payloads
+  and resolve to public addresses. Failed deliveries are retried after about 30 seconds, 2, 8 and
+  32 minutes and so on, up to 6 hours apart, until `SI_WEBHOOK_MAX_ATTEMPTS` (default 6); then
+  they are dead. List them with `GET /v1/webhook-deliveries?status=dead` or in **Settings**, and
+  send one again with `POST /v1/webhook-deliveries/{id}/replay`. Delivery is at least once and
+  unordered: every attempt and replay carries the same `X-SI-Event-Id`, so receivers can ignore
+  repeats. Disabling a webhook makes its waiting deliveries dead.
+  `POST /v1/webhooks/{id}/test` sends a test event. Run payloads
   include input and output only when `SI_TRACE_CONTENT` is on.
 - **Alerts.** `/v1/alerts` watches `error_rate` or `negative_feedback_rate` (score below
   0.5) for the project or one agent, or project-wide `cost` or `avg_latency_ms` of model
@@ -229,9 +268,12 @@ traces leave screenshots out.
   Set `SI_OTLP_ENDPOINT` (and optionally `SI_OTLP_HEADERS`, `k=v,k2=v2`) for the worker to
   push new spans every minute to any OTLP collector (Jaeger, Tempo, Honeycomb, Datadog…).
   Export is at least once: a crash after collector acceptance can cause duplicates. The first
-  push after upgrading replays retained spans, including those previously covered by the old
-  Redis cursor. Permanently rejected batches are skipped; transient failures are retried.
-  Spans of one run share a trace id; spans are flat, without parent links.
+  push after upgrading replays retained spans. Permanently rejected batches are skipped; transient failures are retried.
+  Spans of one run share a trace id; SI's own spans are flat, without parent links.
+- **Tracing other frameworks.** `POST /v1/otel/traces` accepts OTLP/HTTP JSON (not protobuf), so
+  LangChain, LangGraph, LlamaIndex and Vercel AI SDK applications can send their spans to
+  **Traces**; see [`examples/tracing`](examples/tracing/README.md). Received spans keep their
+  parent links and token counts, but have no cost and don't count against budgets.
 - **Single sign-on.** Set the `SI_OIDC_*` variables to let people sign in to the console
   with any OpenID Connect provider (Okta, Entra ID, Google, Keycloak…). Sign-in uses the
   authorization code flow with PKCE and issues a short-lived API key named `SSO: <email>`
@@ -239,8 +281,13 @@ traces leave screenshots out.
   `SI_OIDC_ADMIN_EMAILS` (admin) or `SI_OIDC_ALLOWED_DOMAINS` (`SI_OIDC_ROLE`) may sign in.
   The ID token comes straight from the provider's token endpoint over TLS, so SI validates
   its claims (issuer, audience, expiry, nonce) but not its signature, as OpenID Connect
-  Core 1.0 §3.1.3.7 permits. SSO keys belong to one project (`SI_OIDC_PROJECT`); there is
-  no per-user account model beyond the key name.
+  Core 1.0 §3.1.3.7 permits. SSO keys belong to `SI_OIDC_PROJECT`, or to the project in
+  `/v1/auth/sso/login?project=ID` if the person is a member of it.
+- **Users and memberships.** A person has one user account and a role in each project they belong
+  to. Admins manage a project's people with `/v1/members`; members sign in through SSO, and admins
+  can also issue keys for them (`user_id` on `POST /v1/api-keys`). Changing a role changes the
+  person's keys too, and removing them revokes those keys. Service keys belong to no one.
+  Create more projects on the server: `docker compose exec api python -m si.projects create NAME`.
 
 ### Workflow Builder integration
 
@@ -266,10 +313,14 @@ summarises SI's coverage. It is not a detailed per-product comparison.
 | Audit log, RBAC, expiring keys, retention | Yes |
 | Annotation queues, multi-reviewer labelling | Yes (Annotations tab) |
 | Online evaluation of live traffic | Yes (sampled, per agent) |
-| Prompt A/B experiments and dataset versioning | Yes (no significance testing) |
-| Webhooks and alerts | Yes (signed webhooks; single attempt, no retries) |
-| OpenTelemetry export | Yes (OTLP/HTTP JSON pull and push) |
-| SSO and per-user identity | SSO with OpenID Connect; identity is per short-lived key |
+| Prompt A/B experiments and dataset versioning | Yes (with significance tests and minimum samples) |
+| Webhooks and alerts | Yes (signed; retries, dead letters and replay) |
+| OpenTelemetry | Yes (OTLP/HTTP JSON: pull, push and receive; no span tree view) |
+| Python and TypeScript SDKs | Yes (TypeScript isn't on npm) |
+| Agent releases with labels and rollback | Yes (API, SDKs) |
+| Trace automation rules, evaluator templates, pairwise comparison | Yes (API, SDKs) |
+| Project export and import | Yes (API, Python SDK) |
+| SSO and per-user identity | OpenID Connect, with users and a role per project |
 | Visual workflow builder | Through the open-source [Workflow Builder](https://github.com/synergycodes/workflowbuilder); see [integrations/workflowbuilder](integrations/workflowbuilder/README.md). SI has no built-in editor |
 
 ## Layers
@@ -277,7 +328,7 @@ summarises SI's coverage. It is not a detailed per-product comparison.
 | Layer | Location | MVP implementation |
 |---|---|---|
 | Models | `api/si/models` | Mock, OpenAI, Anthropic, Gemini, Amazon Ergo, OpenAI-compatible REST adapters; policies, retries/fallback, tool calls, schemas, usage |
-| Context | `api/si/rag` | txt/md/pdf/html ingestion tracked per document, overlapping chunks, 64-dimensional embeddings, vector + full-text RRF, URL connector, reranker seam |
+| Context | `api/si/rag` | txt/md/pdf/html ingestion tracked per document, overlapping chunks, embeddings of any configured model, vector + full-text RRF, URL connector, reranker seam |
 | Agents | `api/si/agents` | Persisted definitions, tool catalog, bounded tool loop, session/long-term memory, approvals, cancel/resume, MCP client, ARQ jobs |
 | Developer tools | `sdk/python`, `web` | SDK/CLI, streaming playground with options, agent editor and run controls with feedback, knowledge upload/URL import/search/document management, memory browser, settings (usage, expiring keys, audit log), prompt versions and labels, usage analytics, filtered and paged traces, evals with saved datasets |
 | Observability | `api/si/tracing`, `api/si/evals` | Persisted spans/results, request IDs, JSON request logs, usage analytics, run feedback, exact/contains/regex/schema/LLM-judge scorers |
@@ -302,7 +353,9 @@ changing the env value does not revoke previously issued keys.
 | `ANTHROPIC_BASE_URL` | Anthropic Messages API base URL, including `/v1` (default `https://api.anthropic.com/v1`); see [AWS AI Factory](#aws-ai-factory-and-on-premises-deployments) for Bedrock |
 | `OPENAI_COMPATIBLE_BASE_URL`, `OPENAI_COMPATIBLE_API_KEY` | Ollama/vLLM or another compatible service |
 | `ERGO_API_KEY`, `ERGO_BASE_URL`, `ERGO_MODEL`, `ERGO_REASONING_EFFORT` | Optional [Amazon Ergo](#amazon-ergo) through Bedrock or a self-hosted server |
-| `EMBEDDING_MODEL` | Optional OpenAI/compatible embedding model; must support 64-dimensional vectors |
+| `EMBEDDING_MODEL` | Embedding model for semantic search, for example `openai:text-embedding-3-small`; empty uses mock vectors |
+| `EMBEDDING_DIMENSIONS` | Optional shorter vectors, for models that support it; empty uses the model's own size |
+| `SI_WEBHOOK_MAX_ATTEMPTS` | Attempts per webhook delivery before it is dead (default 6) |
 | `SI_ALLOWED_PROVIDERS` | Comma-separated providers SI may call (`openai`, `anthropic`, `gemini`, `ergo`, `compatible`); empty allows every configured one. Unknown names stop startup |
 | `SI_RATE_LIMIT` | Requests/minute per project (default 120) |
 | `SI_MONTHLY_TOKENS`, `SI_MONTHLY_COST` | Monthly project budgets (default 1,000,000 tokens / 100 USD) |
@@ -326,7 +379,7 @@ changing the env value does not revoke previously issued keys.
 
 Embeddings default to deterministic 64-dimensional mock vectors, even if chat
 provider keys are configured. They support the demo, not semantic search quality.
-Changing the embedding model/dimension requires re-ingestion and a schema migration.
+For semantic search, set `EMBEDDING_MODEL`. See [Changing the embedding model](#changing-the-embedding-model).
 The public chat API buffers a completion before sending SSE chunks so post-generation
 guardrails and accounting finish before emission; the gateway also exposes upstream
 streaming for integrations that can safely apply incremental policies.
@@ -424,23 +477,30 @@ can't stop an allowed provider's base URL from pointing outside the factory. Rem
 provider keys too, and enforce egress in the network (below).
 
 **Embeddings.** The `anthropic` provider has no embeddings, and SI calls only an
-OpenAI-compatible `/embeddings` API that returns 64-dimensional vectors (`dimensions: 64`).
+OpenAI-compatible `/embeddings` API.
 Bedrock's public documentation lists embedding models such as Titan Text Embeddings V2
 (256, 512 or 1,024 dimensions) through Bedrock's own APIs, not its OpenAI-compatible
 endpoint, so SI can't use them as is. Whether a factory's Bedrock offers embeddings at all
 is undocumented. Instead, serve an embedding model on factory GPUs behind an
-OpenAI-compatible API (for example vLLM) that honours `dimensions: 64`, which needs a
-model trained to be truncated (Matryoshka representation learning) to 64 dimensions, then
-set `OPENAI_COMPATIBLE_BASE_URL` to it, `EMBEDDING_MODEL=compatible:<served model name>`
+OpenAI-compatible API (for example vLLM), then set `OPENAI_COMPATIBLE_BASE_URL` to it, `EMBEDDING_MODEL=compatible:<served model name>`
 and include `compatible` in `SI_ALLOWED_PROVIDERS`. This hasn't been tested with a real
 model. The `compatible` provider has a single base URL, so chat through `compatible` would
 go to the same server. Leaving `EMBEDDING_MODEL` empty keeps the local mock vectors, which
 leave nothing but are not semantic.
 
-Another dimension isn't a setting. It needs code changes (the `Vector(64)` column in
-`api/si/db.py` and the 64-dimension checks in the gateway and `api/si/rag`), an Alembic
-migration of `chunks.embedding`, and re-ingesting every document, because stored vectors
-can't be converted.
+#### Changing the embedding model
+
+Vectors of any size are stored with the model that made them, so changing `EMBEDDING_MODEL` or
+`EMBEDDING_DIMENSIONS` needs no migration. After restarting, embed the stored text again:
+
+```sh
+docker compose exec worker python -m si.reembed   # every project; --project ID for one
+```
+
+You can also use **Knowledge**, or `si collection reembed`. Calls count against project budgets.
+Until a passage is re-embedded, only keyword search finds it. If you already used an
+`EMBEDDING_MODEL` before this version, its vectors have 64 dimensions: re-embed, or set
+`EMBEDDING_DIMENSIONS=64`.
 
 **Credentials.** SI reads static keys from the environment, which is fixed when a
 container starts. Bedrock also issues short-term API keys (up to 12 hours, e.g. from
@@ -532,11 +592,13 @@ deployment without reissuing keys, set `SI_KEY_HASH_SECRET` to the current
   and rotated logs (3 × 10 MB). Postgres and Redis get `no-new-privileges` and log rotation.
 - **Scaling.** Each API container runs one Uvicorn process. Replicas take turns at startup
   through a Postgres advisory lock, so one migrates and bootstraps while the rest wait;
-  run as many as you need behind a load balancer. Run a single worker (see the
-  [run lifecycle](docs/architecture.md#run-lifecycle)). Each process opens up to
+  run as many as you need behind a load balancer. Run as many workers as you need too, for
+  example `docker compose up -d --scale worker=3`: they claim work in Postgres, so each run,
+  alert check and delivery has one owner (see the
+  [run lifecycle](docs/architecture.md#run-lifecycle)). Keep the hosts' clocks in sync. Each process opens up to
   `SI_DB_POOL_SIZE` + `SI_DB_MAX_OVERFLOW` Postgres connections (15 by default), so size
   Postgres `max_connections` for every replica.
-- **Still yours to run:** backups of Postgres and Redis, secret rotation, TLS, egress
+- **Still yours to run:** scheduling [backups](docs/backup.md), secret rotation, TLS, egress
   controls, and monitoring and alerting on the JSON logs.
 
 ## Extension points
@@ -573,6 +635,11 @@ uv sync --frozen
 uv run ruff check .
 uv run mypy src
 uv run pytest -q
+
+cd ../typescript              # needs the api environment above
+pnpm install --frozen-lockfile
+pnpm generate                 # after changing the API; CI fails if src/openapi.ts is stale
+pnpm typecheck && pnpm build && pnpm test
 
 cd ../../web
 pnpm install --frozen-lockfile

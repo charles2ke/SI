@@ -860,3 +860,85 @@ def test_cli_browser_commands(monkeypatch, capsys, tmp_path):
         ("DELETE", "/v1/browser-sessions/b1", {}, None),
         ("POST", "/v1/agents/a1/runs", {}, {"input": "go", "background": True, "browser_session_id": "b1"}),
     ]
+
+
+def test_cli_release_automation_member_and_project_commands(monkeypatch, capsys, tmp_path):
+    requests = []
+    left = iter([3, 0])
+
+    def handler(request):
+        body = json.loads(request.content) if request.content else None
+        requests.append((request.method, request.url.raw_path.decode(), body))
+        if request.url.path.endswith("/reembed"):
+            return httpx.Response(200, json={"reembedded": 256, "remaining": next(left)})
+        if "/compare/" in request.url.path:
+            return httpx.Response(200, json={"regressed": 1})
+        return httpx.Response(204) if request.method == "DELETE" else httpx.Response(
+            200, json={"version": 1})
+
+    bundle = tmp_path / "bundle.json"
+    commands = [
+        (["agent", "releases", "a"], ("GET", "/v1/agents/a/releases", None)),
+        (["agent", "release", "a", "--notes", "n"], ("POST", "/v1/agents/a/releases", {"notes": "n"})),
+        (["agent", "label", "a", "production", "2"],
+         ("POST", "/v1/agents/a/labels", {"label": "production", "version": 2})),
+        (["agent", "unlabel", "a", "production"], ("DELETE", "/v1/agents/a/labels/production", None)),
+        (["automation", "create", "Failures", "--trigger", "run_failed", "--queue", "q"],
+         ("POST", "/v1/automations", {"name": "Failures", "trigger": "run_failed",
+                                      "action": "annotation_queue", "target_id": "q"})),
+        (["automation", "create", "Low", "--trigger", "low_score", "--threshold", "0.3",
+          "--dataset", "d", "--disabled"],
+         ("POST", "/v1/automations", {"name": "Low", "trigger": "low_score", "action": "dataset",
+                                      "target_id": "d", "threshold": 0.3, "enabled": False})),
+        (["automation", "update", "r", "--enable"], ("PATCH", "/v1/automations/r", {"enabled": True})),
+        (["automation", "delete", "r"], ("DELETE", "/v1/automations/r", None)),
+        (["member", "add", "a@example.com"],
+         ("POST", "/v1/members", {"email": "a@example.com", "role": "developer"})),
+        (["member", "role", "m", "viewer"], ("PATCH", "/v1/members/m", {"role": "viewer"})),
+        (["member", "remove", "m"], ("DELETE", "/v1/members/m", None)),
+        (["webhook", "deliveries", "w", "--status", "dead"],
+         ("GET", "/v1/webhook-deliveries?webhook_id=w&status=dead&limit=50", None)),
+        (["webhook", "replay", "d"], ("POST", "/v1/webhook-deliveries/d/replay", None)),
+        (["experiment", "results", "e", "--min-samples", "50"],
+         ("GET", "/v1/experiments/e/results?min_samples=50", None)),
+        (["eval", "templates"], ("GET", "/v1/evaluator-templates", None)),
+        (["eval", "pairwise", "e2", "e1", "--model", "m"],
+         ("POST", "/v1/evals/e2/pairwise", {"baseline_id": "e1", "model": "m"})),
+        (["project", "export", str(bundle)], ("GET", "/v1/project/export", None)),
+        (["project", "import", str(bundle), "--skip-existing", "--dry-run"],
+         ("POST", "/v1/project/import?on_conflict=skip&dry_run=true", {"version": 1})),
+    ]
+    for argv, expected in commands:
+        code, _ = run_cli(monkeypatch, capsys, handler, *argv)
+        assert (code, requests.pop()) == (0, expected)
+    # A regression fails the command, so it can gate a deployment.
+    assert run_cli(monkeypatch, capsys, handler, "eval", "compare", "e2", "e1")[0] == 1
+    code, output = run_cli(monkeypatch, capsys, handler, "collection", "reembed", "c")
+    assert code == 0 and output.err.splitlines() == ["3 chunks left", "0 chunks left"]
+
+
+def test_templates_replace_the_default_scorer_and_releases_are_sent():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(201, json={"id": "r", "status": "queued"})
+
+    with client(handler) as sdk:
+        sdk.evaluate([], agent_id="a", template="rag_faithfulness", agent_release="production")
+        sdk.evaluate([], agent_id="a")
+        sdk.run_agent("a", "hi", release=2, wait=False)
+    assert bodies == [
+        {"dataset": [], "agent_id": "a", "template": "rag_faithfulness",
+         "agent_release": "production"},
+        {"dataset": [], "agent_id": "a", "scorer": "exact_match"},
+        {"input": "hi", "background": True, "release": "2"},
+    ]
+
+
+def test_reembedding_that_makes_no_progress_stops():
+    with (
+        client(lambda _: httpx.Response(200, json={"reembedded": 0, "remaining": 4})) as sdk,
+        pytest.raises(SIError, match="4 chunks left"),
+    ):
+        list(sdk.reembed_collection("c"))

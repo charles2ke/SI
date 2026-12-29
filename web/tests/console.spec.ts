@@ -1575,6 +1575,7 @@ test("prompt experiments split traffic between versions and compare outcomes", a
   }];
   const created: Body[] = [];
   const patched: Body[] = [];
+  let enough = false;
   const deleted: string[] = [];
   await mock(page, (path, method, body) => {
     if (path === "/v1/prompts") return { data: [{ id: "p1", name: "greeting", version: 1, template: "Hi {input}", labels: ["production"] }, { id: "p2", name: "greeting", version: 2, template: "Hello there, {input}! Lovely to see you.", labels: [] }] };
@@ -1589,7 +1590,16 @@ test("prompt experiments split traffic between versions and compare outcomes", a
     if (path === "/v1/experiments/exp-1" && method === "DELETE") { deleted.push(path); experiments = experiments.filter(item => item.id !== "exp-1"); return new Reply(204); }
     if (path === "/v1/experiments/exp-1/results") return {
       experiment: experiments.find(item => item.id === "exp-1"),
-      variants: [{ name: "control", ref: "production", weight: 1, exposures: 120, scored: 96, average_score: 0.7125 }, { name: "warm", ref: "2", weight: 1, exposures: 118, scored: 90, average_score: 0.8333 }],
+      variants: [
+        { name: "control", ref: "production", weight: 1, exposures: 120, scored: 99, scored_subjects: enough ? 96 : 12, average_score: 0.7125, confidence_interval: [0.6821, 0.7429] },
+        { name: "warm", ref: "2", weight: 1, exposures: 118, scored: 90, scored_subjects: enough ? 90 : 11, average_score: 0.8333, confidence_interval: [0.8049, 0.8617] },
+      ],
+      significance: {
+        method: "Welch's t-test (two-sided) with Bonferroni correction", confidence_level: 0.95, min_samples: 30, minimum_effect: 0.05, recommended_samples: 134,
+        status: enough ? "significant" : "insufficient_data", winner: enough ? "warm" : null,
+        comparisons: [{ baseline: "control", variant: "warm", difference: 0.1208, confidence_interval: [0.0796, 0.162], p_value: 0.00000004, significant: enough }],
+        caveats: enough ? ["Decide the sample size before starting."] : ["Not enough data to name a winner: every variant needs at least 30 scored subjects (control has 12, warm has 11)."],
+      },
     };
   });
   await connect(page); await go(page, "Prompts");
@@ -1598,9 +1608,21 @@ test("prompt experiments split traffic between versions and compare outcomes", a
   await expect(rows.nth(1)).toContainText(/Warmer greeting\s*exp-1\s*greeting\s*control → production · warm → v2\s*running/);
   await panel.getByRole("button", { name: "Show results for Warmer greeting" }).click();
   const results = panel.getByRole("region", { name: "Results for Warmer greeting" });
-  await expect(results.getByRole("row")).toHaveCount(3);
-  await expect(results.getByRole("row").nth(1)).toContainText(/control\s*production\s*1\s*120\s*96\s*0\.71/);
-  await expect(results.getByRole("row").nth(2)).toContainText(/warm Leading\s*v2\s*1\s*118\s*90\s*0\.83/);
+  await expect(results.getByRole("row")).toHaveCount(5);
+  // The better average is not called a winner before there is enough data.
+  await expect(results.getByRole("row").nth(1)).toContainText(/control\s*production\s*1\s*120\s*12\s*0\.71\s*0\.68 to 0\.74/);
+  await expect(results.getByRole("row").nth(2)).toContainText(/warm\s*v2\s*1\s*118\s*11\s*0\.83/);
+  await expect(results.getByText("Winner", { exact: true })).toHaveCount(0);
+  await expect(results).toContainText("Not enough data to name a winner.");
+  await expect(results).toContainText("control has 12, warm has 11");
+  await results.screenshot({ path: testInfo.outputPath("experiment-insufficient-data.png") });
+  enough = true;
+  await panel.getByRole("button", { name: "Hide results for Warmer greeting" }).click();
+  await panel.getByRole("button", { name: "Show results for Warmer greeting" }).click();
+  await expect(results.getByRole("row").nth(2)).toContainText(/warm Winner\s*v2/);
+  await expect(results.getByRole("row").nth(4)).toContainText(/warm vs control\s*\+0\.12\s*\+0\.08 to \+0\.16\s*< 0\.001\s*Yes/);
+  await expect(results).toContainText("Welch's t-test (two-sided) with Bonferroni correction. Needs at least 30 scored subjects per variant; about 134 to detect a difference of 0.05.");
+  await results.screenshot({ path: testInfo.outputPath("experiment-significance.png") });
 
   await panel.getByLabel("Experiment name").fill("Short vs long");
   await expect(panel.getByRole("combobox", { name: "Prompt to test" })).toHaveValue("greeting");
@@ -1735,6 +1757,59 @@ test("admins manage signed webhooks, and anyone can manage alerts", async ({ pag
     { path: "/v1/alerts/al-2", method: "DELETE", body: null },
     { path: "/v1/webhooks/wh-2", method: "DELETE", body: null },
   ]);
+});
+
+test("webhook deliveries show retries and dead letters, and dead ones can be replayed", async ({ page }, testInfo) => {
+  let deliveries: Record<string, unknown>[] = [
+    { id: "d-3", webhook_id: "wh-1", event_id: "evt-3", event: "run.failed", run_id: "run-3", status: "pending", attempts: 2, max_attempts: 8, next_attempt_at: "2025-01-02T10:04:00", last_attempt_at: "2025-01-02T10:02:00", last_status: 503, last_error: "Receiver returned HTTP 503", created_at: "2025-01-02T10:01:00" },
+    { id: "d-2", webhook_id: "wh-1", event_id: "evt-2", event: "alert.triggered", run_id: null, status: "dead", attempts: 8, max_attempts: 8, next_attempt_at: null, last_attempt_at: "2025-01-01T22:00:00", last_status: null, last_error: "Connection refused", created_at: "2025-01-01T09:00:00" },
+    { id: "d-1", webhook_id: "wh-1", event_id: "evt-1", event: "run.completed", run_id: "run-1", status: "delivered", attempts: 1, max_attempts: 8, next_attempt_at: null, last_attempt_at: "2025-01-01T08:00:00", last_status: 200, last_error: null, created_at: "2025-01-01T08:00:00" },
+  ];
+  const replayed: string[] = [];
+  await mock(page, (path, method, _body, query) => {
+    if (path === "/v1/me") return { id: "key-admin", name: "Local admin", role: "admin", project_id: "project-1", project_name: "Default project" };
+    if (path === "/v1/usage") return USAGE;
+    if (path === "/v1/webhooks") return [{ id: "wh-1", url: "https://hooks.example.com/si", events: ["*"], enabled: true, last_status: 503, last_error: "Receiver returned HTTP 503", last_delivery_at: "2025-01-02T10:02:00", created_at: "2025-01-01T07:00:00" }];
+    if (path === "/v1/webhook-deliveries") return deliveries.filter(item => !query.get("status") || item.status === query.get("status"));
+    if (path === "/v1/webhook-deliveries/d-2/replay" && method === "POST") {
+      replayed.push(path);
+      deliveries = deliveries.map(item => item.id === "d-2" ? { ...item, status: "pending", attempts: 0, next_attempt_at: "2025-01-02T10:05:00" } : item);
+      return deliveries[1];
+    }
+  });
+  await connect(page); await go(page, "Settings");
+  const panel = page.getByRole("region", { name: "Webhook deliveries" });
+  const rows = panel.getByRole("row");
+  await expect(rows).toHaveCount(4);
+  await expect(rows.nth(1)).toContainText(/run\.failed\s*https:\/\/hooks\.example\.com\/si\s*evt-3\s*pending\s*next .*2 of 8\s*HTTP 503/);
+  await expect(rows.nth(1).getByRole("button")).toHaveCount(0);
+  await expect(rows.nth(3)).toContainText(/run\.completed.*delivered.*1 of 8\s*HTTP 200/);
+  await panel.screenshot({ path: testInfo.outputPath("webhook-deliveries.png") });
+  await panel.getByRole("combobox", { name: "Show" }).selectOption("dead");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(1)).toContainText(/alert\.triggered.*dead.*8 of 8\s*Connection refused/);
+  await panel.getByRole("button", { name: "Replay alert.triggered evt-2" }).click();
+  await expect(panel.getByRole("status").filter({ hasNotText: "Loading" })).toHaveText("Queued alert.triggered for another delivery.");
+  expect(replayed).toEqual(["/v1/webhook-deliveries/d-2/replay"]);
+  await expect(panel).toContainText("No deliveries.");
+  await panel.getByRole("combobox", { name: "Show" }).selectOption("");
+  await expect(rows.nth(2)).toContainText(/evt-2\s*pending/);
+  await fitsMobile(page);
+});
+
+test("collections flag outdated embeddings and re-embed them in batches", async ({ page }, testInfo) => {
+  let stale = 300;
+  await mock(page, (path, method) => {
+    if (path === "/v1/collections") return [{ id: "c1", name: "Handbook", chunks: 320, documents: 4, stale_chunks: stale }];
+    if (path === "/v1/collections/c1/reembed" && method === "POST") { const done = Math.min(256, stale); stale -= done; return { reembedded: done, remaining: stale }; }
+  });
+  await connect(page); await go(page, "Knowledge");
+  const notice = page.getByRole("group", { name: "Outdated embeddings" });
+  await expect(notice).toContainText("300 chunks outdated");
+  await page.screenshot({ path: testInfo.outputPath("knowledge-outdated-embeddings.png"), fullPage: true });
+  await notice.getByRole("button", { name: "Re-embed" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Re-embedded" })).toHaveText("Re-embedded 300 chunks.");
+  await expect(notice).toHaveCount(0);
 });
 
 test("single sign-on link appears only when the API enables it", async ({ page }, testInfo) => {

@@ -1561,7 +1561,11 @@ export interface paths {
          */
         get: operations["otlp_traces_v1_otel_traces_get"];
         put?: never;
-        post?: never;
+        /**
+         * Receive Otlp Traces
+         * @description Record spans from another application's OTLP/HTTP exporter (JSON encoding only).
+         */
+        post: operations["receive_otlp_traces_v1_otel_traces_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2839,6 +2843,13 @@ export interface components {
             scored: number;
             /** Average Score */
             average_score: number | null;
+        };
+        /** OtlpAccepted */
+        OtlpAccepted: {
+            /** Partialsuccess */
+            partialSuccess: {
+                [key: string]: unknown;
+            };
         };
         /** PairwiseCreate */
         PairwiseCreate: {
@@ -7029,6 +7040,32 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    receive_otlp_traces_v1_otel_traces_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    resourceSpans: Record<string, never>[];
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OtlpAccepted"];
                 };
             };
         };

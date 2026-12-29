@@ -12,6 +12,7 @@ import httpx
 
 from .client import Client, SIError
 
+ROLES = ["admin", "developer", "viewer"]
 SCORERS = ["exact_match", "contains", "regex", "json_schema", "llm_judge"]
 RUN_STATUSES = [
     "queued", "running", "waiting_approval", "cancelling",
@@ -99,6 +100,8 @@ def parser() -> argparse.ArgumentParser:
     remove = collections.add_parser("delete-document", help="Remove a document and its chunks")
     remove.add_argument("collection_id")
     remove.add_argument("document_id")
+    collections.add_parser(
+        "reembed", help="Embed chunks made by another model again").add_argument("collection_id")
     ingest_url = collections.add_parser(
         "ingest-url", help="Fetch a URL on the server's HTTP_ALLOWED_HOSTS into a collection")
     ingest_url.add_argument("collection_id")
@@ -120,11 +123,24 @@ def parser() -> argparse.ArgumentParser:
     update.add_argument("agent_id")
     update.add_argument("--name")
     agent_options(update)
+    agents.add_parser("releases", help="Released versions, newest first").add_argument("agent_id")
+    release = agents.add_parser("release", help="Freeze the current definition as a version")
+    release.add_argument("agent_id")
+    release.add_argument("--notes", default="")
+    promote = agents.add_parser(
+        "label", help="Point a label such as production at a release; an earlier one rolls back")
+    promote.add_argument("agent_id")
+    promote.add_argument("label")
+    promote.add_argument("version", type=int)
+    demote = agents.add_parser("unlabel")
+    demote.add_argument("agent_id")
+    demote.add_argument("label")
     run = agents.add_parser("run")
     run.add_argument("agent_id")
     run.add_argument("input")
     run.add_argument("--session")
     run.add_argument("--browser", help="Browser session for the computer tool")
+    run.add_argument("--release", help="Version or label to run instead of the current definition")
     run.add_argument("--no-wait", action="store_true")
     run.add_argument("--timeout", type=float, default=120)
 
@@ -192,7 +208,7 @@ def parser() -> argparse.ArgumentParser:
     key.add_parser("list")
     issue = key.add_parser("create", help="Issue a key; it is printed only once")
     issue.add_argument("name")
-    issue.add_argument("--role", choices=["admin", "developer", "viewer"], default="developer")
+    issue.add_argument("--role", choices=ROLES, default="developer")
     issue.add_argument("--expires-in-days", type=int, metavar="DAYS",
                        help="Expire the key after this many days (1-3650); default never")
     key.add_parser("revoke").add_argument("key_id")
@@ -269,7 +285,9 @@ def parser() -> argparse.ArgumentParser:
     rule = online_evals.add_parser("create")
     rule.add_argument("agent_id")
     rule.add_argument("name")
-    rule.add_argument("--scorer", required=True, choices=SCORERS)
+    judged = rule.add_mutually_exclusive_group(required=True)
+    judged.add_argument("--scorer", choices=SCORERS)
+    judged.add_argument("--template", help="See: si eval templates")
     expected_option(rule)
     rule.add_argument("--model", help="LLM-judge model")
     rule.add_argument("--sample-rate", type=float, help="Fraction of runs to score (0-1)")
@@ -286,11 +304,35 @@ def parser() -> argparse.ArgumentParser:
     scores.add_argument("rule_id")
     scores.add_argument("--limit", type=int, default=100)
 
+    automations = commands.add_parser(
+        "automation", help="Route failed or low-scoring runs to a queue or dataset")
+    automation = automations.add_subparsers(dest="action", required=True)
+    automation.add_parser("list")
+    route = automation.add_parser("create")
+    route.add_argument("name")
+    route.add_argument("--trigger", required=True, choices=["run_failed", "low_score"])
+    route.add_argument("--threshold", type=float, help="Scores below this match low_score")
+    route.add_argument("--agent", help="Only this agent's runs")
+    destination = route.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--queue", help="Annotation queue to add runs to")
+    destination.add_argument("--dataset", help="Dataset to add run inputs to")
+    route.add_argument("--disabled", action="store_true")
+    reroute = automation.add_parser("update", help="Change only the given fields")
+    reroute.add_argument("rule_id")
+    reroute.add_argument("--name")
+    reroute.add_argument("--threshold", type=float)
+    enabled_option(reroute)
+    automation.add_parser("delete").add_argument("rule_id")
+
     experiments = commands.add_parser("experiment", help="A/B test prompt versions")
     experiment = experiments.add_subparsers(dest="action", required=True)
     experiment.add_parser("list")
-    for action in ("get", "start", "stop", "delete", "results"):
+    for action in ("get", "start", "stop", "delete"):
         experiment.add_parser(action).add_argument("experiment_id")
+    results = experiment.add_parser("results", help="Averages and their statistical significance")
+    results.add_argument("experiment_id")
+    results.add_argument("--min-samples", type=int, help="Outcomes per variant before a winner")
+    results.add_argument("--minimum-effect", type=float, help="Smallest difference worth finding")
     trial = experiment.add_parser("create")
     trial.add_argument("name")
     trial.add_argument("--prompt", required=True)
@@ -320,6 +362,34 @@ def parser() -> argparse.ArgumentParser:
     for action in ("delete", "test"):
         hook.add_parser(action).add_argument("webhook_id")
 
+    deliveries = hook.add_parser("deliveries", help="Deliveries, newest first")
+    deliveries.add_argument("webhook_id", nargs="?")
+    deliveries.add_argument("--status", choices=["pending", "delivered", "dead"])
+    deliveries.add_argument("--before", help="Delivery id to page from")
+    deliveries.add_argument("--limit", type=int, default=50)
+    hook.add_parser("replay", help="Send a finished delivery again").add_argument("delivery_id")
+
+    members = commands.add_parser("member", help="People with access to the project (admin keys)")
+    member = members.add_subparsers(dest="action", required=True)
+    member.add_parser("list")
+    join = member.add_parser("add")
+    join.add_argument("email")
+    join.add_argument("--role", default="developer", choices=ROLES)
+    role = member.add_parser("role", help="Change a member's role and that of their keys")
+    role.add_argument("member_id")
+    role.add_argument("role", choices=ROLES)
+    member.add_parser("remove", help="Remove a member and revoke their keys").add_argument(
+        "member_id")
+
+    projects = commands.add_parser("project", help="Move a project's setup (admin keys)")
+    project = projects.add_subparsers(dest="action", required=True)
+    project.add_parser("export", help="Agents, prompts, datasets and collection names").add_argument(
+        "file", type=Path, nargs="?")
+    load = project.add_parser("import", help="Add an exported bundle to this project")
+    load.add_argument("file", type=Path)
+    load.add_argument("--skip-existing", action="store_true", help="Keep items whose name exists")
+    load.add_argument("--dry-run", action="store_true")
+
     alerts = commands.add_parser("alert", help="Threshold alerts on run and cost metrics")
     alert = alerts.add_subparsers(dest="action", required=True)
     alert.add_parser("list")
@@ -344,6 +414,15 @@ def parser() -> argparse.ArgumentParser:
     evaluations = commands.add_parser("eval").add_subparsers(dest="action", required=True)
     evaluations.add_parser("list")
     evaluations.add_parser("get").add_argument("eval_id")
+    evaluations.add_parser("templates", help="Ready-made evaluators")
+    compare = evaluations.add_parser("compare", help="Exit 1 if any case regressed")
+    compare.add_argument("eval_id")
+    compare.add_argument("baseline_id")
+    pairwise = evaluations.add_parser("pairwise", help="Judge two evaluations side by side")
+    pairwise.add_argument("eval_id")
+    pairwise.add_argument("baseline_id")
+    pairwise.add_argument("--model", required=True)
+    pairwise.add_argument("--criteria")
     evaluate = evaluations.add_parser("run")
     evaluate.add_argument("dataset", type=Path, nargs="?", help="JSON cases; or use --dataset-id")
     evaluate.add_argument("--dataset-id", help="Evaluate a saved dataset")
@@ -356,7 +435,10 @@ def parser() -> argparse.ArgumentParser:
     pinned.add_argument("--version", type=int, help="Prompt version; defaults to the latest")
     pinned.add_argument("--label", help="Prompt label, e.g. production")
     evaluate.add_argument("--model", default="mock", help="Prompt evaluation and LLM-judge model")
-    evaluate.add_argument("--scorer", default="exact_match", choices=SCORERS)
+    evaluate.add_argument("--release", help="Agent version or label; defaults to the draft")
+    judged = evaluate.add_mutually_exclusive_group()
+    judged.add_argument("--scorer", choices=SCORERS, help="Defaults to exact_match")
+    judged.add_argument("--template", help="See: si eval templates")
     evaluate.add_argument("--threshold", type=float, default=1)
     return root
 
@@ -472,6 +554,10 @@ def evaluate(client: Client, args: argparse.Namespace) -> int:
         target["prompt_version"] = args.version
     if args.label:
         target["prompt_label"] = args.label
+    if args.release:
+        target["agent_release"] = args.release
+    if args.template:
+        target["template"] = args.template
     result = client.evaluate(dataset, args.scorer, model=args.model, threshold=args.threshold,
                              **target)
     show(result)
@@ -503,6 +589,10 @@ def execute(client: Client, args: argparse.Namespace) -> int:
         ("agent", "list"): client.agents,
         ("agent", "get"): lambda: client.get_agent(args.agent_id),
         ("agent", "create"): lambda: client.create_agent(**agent_fields(args)),
+        ("agent", "releases"): lambda: client.agent_releases(args.agent_id),
+        ("agent", "release"): lambda: client.release_agent(args.agent_id, args.notes),
+        ("agent", "label"): lambda: client.set_agent_label(args.agent_id, args.label,
+                                                           args.version),
         ("agent", "update"): lambda: client.update_agent(args.agent_id, **agent_fields(args)),
         ("run", "list"): lambda: client.runs(agent_id=args.agent, status=args.status,
                                              session_id=args.session, limit=args.limit),
@@ -536,6 +626,9 @@ def execute(client: Client, args: argparse.Namespace) -> int:
         ("dataset", "restore"): lambda: client.restore_dataset_version(args.dataset_id,
                                                                       args.version),
         ("eval", "list"): client.evals,
+        ("eval", "templates"): client.evaluator_templates,
+        ("eval", "pairwise"): lambda: client.pairwise_eval(
+            args.eval_id, args.baseline_id, args.model, args.criteria),
         ("eval", "get"): lambda: client.get_eval(args.eval_id),
         ("annotation", "list"): client.annotation_queues,
         ("annotation", "get"): lambda: client.get_annotation_queue(args.queue_id),
@@ -550,12 +643,20 @@ def execute(client: Client, args: argparse.Namespace) -> int:
         ("online-eval", "list"): lambda: client.online_evals(args.agent),
         ("online-eval", "create"): lambda: client.create_online_eval(
             args.agent_id, args.name, args.scorer, **expected(args),
-            **given(model=args.model, sample_rate=args.sample_rate,
+            **given(template=args.template, model=args.model, sample_rate=args.sample_rate,
                     enabled=False if args.disabled else None)),
         ("online-eval", "update"): lambda: client.update_online_eval(args.rule_id, **changes(
             name=args.name, model=args.model, sample_rate=args.sample_rate, enabled=args.enabled,
             **expected(args))),
         ("online-eval", "results"): lambda: client.online_eval_results(args.rule_id, args.limit),
+        ("automation", "list"): client.automations,
+        ("automation", "create"): lambda: client.create_automation(
+            args.name, args.trigger, "annotation_queue" if args.queue else "dataset",
+            args.queue or args.dataset, **given(
+                agent_id=args.agent, threshold=args.threshold,
+                enabled=False if args.disabled else None)),
+        ("automation", "update"): lambda: client.update_automation(args.rule_id, **changes(
+            name=args.name, threshold=args.threshold, enabled=args.enabled)),
         ("experiment", "list"): client.experiments,
         ("experiment", "get"): lambda: client.get_experiment(args.experiment_id),
         ("experiment", "create"): lambda: client.create_experiment(
@@ -566,10 +667,20 @@ def execute(client: Client, args: argparse.Namespace) -> int:
             args.experiment_id, args.subject, variables(args.var)),
         ("experiment", "outcome"): lambda: client.record_experiment_outcome(
             args.experiment_id, args.exposure_id, args.score),
-        ("experiment", "results"): lambda: client.experiment_results(args.experiment_id),
+        ("experiment", "results"): lambda: client.experiment_results(
+            args.experiment_id, min_samples=args.min_samples, minimum_effect=args.minimum_effect),
         ("webhook", "list"): client.webhooks,
         ("webhook", "update"): lambda: client.update_webhook(args.webhook_id, **changes(
             url=args.url, events=args.events, enabled=args.enabled)),
+        ("webhook", "deliveries"): lambda: client.webhook_deliveries(
+            args.webhook_id, args.status, before=args.before, limit=args.limit),
+        ("webhook", "replay"): lambda: client.replay_delivery(args.delivery_id),
+        ("member", "list"): client.members,
+        ("member", "add"): lambda: client.add_member(args.email, args.role),
+        ("member", "role"): lambda: client.update_member(args.member_id, args.role),
+        ("project", "import"): lambda: client.import_project(
+            json.loads(args.file.read_text()), dry_run=args.dry_run,
+            on_conflict="skip" if args.skip_existing else "fail"),
         ("alert", "list"): client.alerts,
         ("alert", "create"): lambda: client.create_alert(
             args.name, args.metric, args.threshold, **given(
@@ -584,6 +695,8 @@ def execute(client: Client, args: argparse.Namespace) -> int:
     deleted: dict[tuple[str, str | None], tuple[Callable[[str], None], str, str]] = {
         ("annotation", "delete"): (client.delete_annotation_queue, "annotation queue", "queue_id"),
         ("online-eval", "delete"): (client.delete_online_eval, "online eval", "rule_id"),
+        ("automation", "delete"): (client.delete_automation, "automation", "rule_id"),
+        ("member", "remove"): (client.remove_member, "member", "member_id"),
         ("experiment", "delete"): (client.delete_experiment, "experiment", "experiment_id"),
         ("webhook", "delete"): (client.delete_webhook, "webhook", "webhook_id"),
         ("alert", "delete"): (client.delete_alert, "alert", "alert_id"),
@@ -621,6 +734,24 @@ def execute(client: Client, args: argparse.Namespace) -> int:
     elif command == ("feedback", "delete"):
         client.delete_feedback(args.feedback_id)
         print(f"Deleted feedback {args.feedback_id}", file=sys.stderr)
+    elif command == ("collection", "reembed"):
+        for batch in client.reembed_collection(args.collection_id):
+            print(f"{batch['remaining']} chunks left", file=sys.stderr)
+    elif command == ("agent", "unlabel"):
+        client.delete_agent_label(args.agent_id, args.label)
+        print(f"Removed label {args.label} from {args.agent_id}", file=sys.stderr)
+    elif command == ("project", "export"):
+        bundle = client.export_project()
+        if args.file is None:
+            show(bundle)
+        else:
+            args.file.write_text(json.dumps(bundle, indent=2, ensure_ascii=False) + "\n",
+                                 encoding="utf-8")
+            print(f"Wrote {args.file}", file=sys.stderr)
+    elif command == ("eval", "compare"):
+        comparison = client.compare_evals(args.eval_id, args.baseline_id)
+        show(comparison)
+        return 1 if comparison["regressed"] else 0
     elif command == ("prompt", "unlabel"):
         client.delete_prompt_label(args.name, args.label)
         print(f"Removed label {args.label} from {args.name}", file=sys.stderr)
@@ -641,7 +772,7 @@ def execute(client: Client, args: argparse.Namespace) -> int:
         print(f"Deleted agent {args.agent_id}", file=sys.stderr)
     elif command == ("agent", "run"):
         return report_run(client.run_agent(args.agent_id, args.input, session_id=args.session,
-                                           browser_session_id=args.browser,
+                                           browser_session_id=args.browser, release=args.release,
                                            wait=not args.no_wait, timeout=args.timeout))
     elif command == ("browser", "list"):
         show(client.browser_sessions())

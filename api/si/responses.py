@@ -273,6 +273,15 @@ WebhookDelivery = _record("WebhookDelivery", db.WebhookDelivery, omit=("body",),
                           status=Literal["pending", "delivered", "dead"],
                           next_attempt_at=datetime | None)
 
+class OtlpAccepted(BaseModel):
+    partialSuccess: dict[str, Any]
+
+
+OTLP_REQUEST: dict[str, Any] = {"requestBody": {"required": True, "content": {
+    "application/json": {"schema": {
+        "type": "object", "required": ["resourceSpans"],
+        "properties": {"resourceSpans": {"type": "array", "items": {"type": "object"}}}}}}}}
+
 # The handler parses the body itself because it accepts OpenAI's shapes, so describe it here.
 CHAT_REQUEST: Mapping[str, Any] = {"requestBody": {"required": True, "content": {
     "application/json": {"schema": {

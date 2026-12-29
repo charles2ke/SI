@@ -55,6 +55,8 @@ def _attribute(key: str, value: Any) -> dict[str, Any]:
 
 def trace_id(span: Span) -> str:
     """Spans of one run share a trace; other spans are their own trace."""
+    if span.kind == "external":
+        return str(span.inputs["trace_id"])
     return hashlib.md5((span.run_id or span.id).encode(), usedforsecurity=False).hexdigest()
 
 
@@ -90,6 +92,11 @@ def to_otlp_span(span: Span) -> dict[str, Any]:
         "status": {"code": 2, "message": str(span.outputs["error"])[:500]} if failed
         else {"code": 1},
     }
+    if span.kind == "external":
+        # Received spans keep the identity and parent their application gave them.
+        otlp.update(spanId=span.inputs["span_id"], name=span.name)
+        if span.inputs["parent_span_id"]:
+            otlp["parentSpanId"] = span.inputs["parent_span_id"]
     return otlp
 
 

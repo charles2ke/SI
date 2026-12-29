@@ -3,7 +3,7 @@
 ```mermaid
 flowchart TD
     UI[Next.js console] --> API[FastAPI / OpenAI-compatible API]
-    SDK[Python SDK + si CLI] --> API
+    SDK[Python and TypeScript SDKs + si CLI] --> API
     API --> AUTH[Project keys + roles + audit]
     AUTH --> REDIS[Redis: quotas / budgets / cache / ARQ]
     API --> GUARD[Pre/post guardrails]
@@ -67,7 +67,8 @@ newest-first listings and retention. Migration `0006` adds run feedback, prompt
 labels and saved evaluation datasets. Each upload or URL import is a
 document that owns its chunks, so removing a document removes its passages; chunks
 ingested before migration `0004` have no document and are deleted with their
-collection. Chunks store 64-dimensional vectors; Postgres combines cosine similarity
+collection. Chunks store vectors of any size with the model that made them, and searches only compare
+vectors of the current model; Postgres combines cosine similarity
 and native full-text ranking through reciprocal-rank fusion. SQLite is a fast
 unit-test/local-development fallback, not the deployment retrieval engine.
 Collection and memory boundaries remain explicit.
@@ -134,11 +135,12 @@ stateDiagram-v2
   harmless; cancelling a `completed` or `failed` run returns 409.
 - **Interrupted** runs are never replayed automatically, because a tool may already
   have run. A cancelled or timed-out worker job marks its run `interrupted`; a
-  starting worker does the same to `running` runs, finishes `cancelling` runs as
-  `cancelled`, and requeues `queued` ones. A starting worker can't tell orphaned
-  runs from live ones, so it also interrupts runs the API is executing inline
-  (`background: false` runs and resumes, approvals, agent evals) and, with several
-  workers, runs another worker is executing. Run a single worker.
+  worker that crashes leaves a lease that expires.
+- **Leases.** An executor holds a 120-second lease on its run and renews it every 20 seconds. On
+  starting and once a minute, each worker looks for expired leases: it marks those `running`
+  runs `interrupted`, finishes `cancelling` ones as `cancelled`, and requeues stranded `queued`
+  ones. Live runs are left alone, whether another worker or the API is executing them, so any
+  number of workers can run. Hosts' clocks must agree to well within the lease.
 - **Ownership.** Each claim stamps the run with a new token. An executor writes the
   run only while it holds the latest token and the run is `running`, or `cancelling`
   when recording the result of a call already in flight. It checks as it commits,
@@ -160,7 +162,7 @@ stateDiagram-v2
 whether each is available on this server and why not, and the configured MCP server
 prefixes. Agent definitions that name unknown tools are rejected with 422.
 `GET /v1/traces` accepts `run_id` and `kind` filters (`model`, `tool`, `gateway`,
-`embedding`, `retrieval`, `ingestion`, `request`) and returns spans newest first, up to
+`embedding`, `retrieval`, `ingestion`, `request`, `external`) and returns spans newest first, up to
 `limit` (default and maximum 500); pass the last span's id as `before` for older ones.
 Every authenticated API call records a `request` span with its request ID.
 
@@ -175,18 +177,24 @@ dataset edits do not change past results; list them with
 on the overall score lives in the CLI, which sends its `--threshold` so both agree.
 LLM-judge scores are model-dependent, so deterministic scorers are preferred for
 regression gates. Traces are database records; `GET /v1/otel/traces` exports them as
-OTLP/HTTP JSON, and with `SI_OTLP_ENDPOINT` set the worker pushes new spans to a
-collector every minute, advancing a Redis cursor only after the collector accepts a batch.
+OTLP/HTTP JSON, and with `SI_OTLP_ENDPOINT` set one worker at a time pushes new spans to a
+collector every minute, marking them exported only after the collector accepts a batch.
+`POST /v1/otel/traces` stores other applications' spans as kind `external`. Their IDs derive from
+the project, trace and span IDs, so an exporter's retry adds nothing, and they are never pushed on.
 Saved datasets keep every version of their cases (`dataset_versions`); evals can pin one.
 
 ## Follow-up work after a run
 
 When a run completes or fails, the API or worker queues a `process_run` job only if the
-project has a matching webhook or an enabled online evaluation rule for the agent. That
+project has a matching webhook, an enabled automation rule or an enabled online evaluation rule
+for the agent. That
 job scores a deterministic sample of completed runs (`sha256(rule id, run id)` against the
 rule's `sample_rate`), stores each score as feedback once, then delivers `run.completed`
-or `run.failed` webhooks. Webhook deliveries use the same public-host allowlist and
-DNS checks as HTTP tools, are signed with a per-webhook secret, and are attempted once.
+or `run.failed` webhooks. An event is first stored as one `webhook_deliveries` row per receiver,
+with an ID derived from the event, so repeating the job adds nothing. Workers lease due rows, send
+them, and either finish them, schedule the next attempt or, after the last one, mark them `dead`.
+Deliveries use the same public-host allowlist and DNS checks as HTTP tools, and every attempt is
+signed afresh with a per-webhook secret.
 An `alert` cron checks alert rules every 5 minutes. Prompt experiments assign subjects
 to variants with `sha256(experiment id, subject)`, so assignment is stable without
 storing a lookup table; exposures and outcomes are stored per subject and variant.
@@ -204,9 +212,13 @@ which browsers do not send to servers.
 
 - No fine-tuning or hosted GPU provisioning. SI has no built-in visual workflow editor;
   it integrates with the open-source Workflow Builder instead (`integrations/workflowbuilder`).
-- SSO issues project-scoped API keys; there are no per-user accounts, SCIM or SAML.
+- Users belong to projects, and SSO issues them project-scoped API keys; there is no SCIM or SAML.
   ID-token signatures are not verified (the token comes directly from the provider over TLS).
-- Webhooks are attempted once, without retries or a delivery log.
+- Webhook delivery is at least once and unordered. A worker that dies between finishing a run
+  and queueing `process_run` loses that run's webhooks and scores.
+- SI's own spans have no parent links, and the console lists received spans without a tree.
+- Releases, automations, evaluator templates, comparisons, members and bundles have no console pages.
+- The gateway handles text and images as input; there is no audio or image generation.
 - Mock vectors are repeatable but not meaningful semantic embeddings.
 - Prices/token estimates require operator verification against provider billing.
 - No distributed workflow exactly-once guarantee; persisted observations and
@@ -217,8 +229,8 @@ which browsers do not send to servers.
   restarts. Its host checks cannot stop DNS rebinding between check and connection,
   and WebSocket traffic is not inspected, so it runs on its own networks.
 - Regex PII and injection heuristics are incomplete. Do not ingest secrets.
-- Bootstrap provisions a local project; enterprise tenant provisioning is a future
-  control-plane extension. Operators still own backups, TLS termination, secret
+- Bootstrap provisions a local project and `python -m si.projects` adds more; tenant
+  provisioning is a future control-plane extension. Operators still own scheduling backups, TLS termination, secret
   rotation, monitoring and, at large volumes, table partitioning.
 
 Provider, tool, guardrail, connector, reranker, scorer and trace modules are separate

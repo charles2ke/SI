@@ -30,7 +30,18 @@ from starlette.concurrency import run_in_threadpool
 from starlette.types import Scope
 
 from alembic import command
-from si import automation, bundle, events, members, otel, releases, responses, sso, stats
+from si import (
+    automation,
+    bundle,
+    events,
+    members,
+    otel,
+    otel_ingest,
+    releases,
+    responses,
+    sso,
+    stats,
+)
 from si.auth import audit, bootstrap, hash_key, issue_key, require_admin, require_key
 from si.browser import BrowserClient, BrowserError, BrowserSessionNotFound
 from si.browser import parse_actions as parse_browser_actions
@@ -2348,6 +2359,23 @@ def otlp_traces(session: DB, key: Key, run_id: str | None = None,
     spans = list(session.scalars(statement.order_by(Span.created_at.desc(), Span.id.desc())
                                  .limit(limit)))
     return otel.to_otlp(reversed(spans))
+
+
+@app.post("/v1/otel/traces", responses=responses.returns(responses.OtlpAccepted),
+          openapi_extra=responses.OTLP_REQUEST)
+async def receive_otlp_traces(request: Request, session: DB, key: Key):
+    """Record spans from another application's OTLP/HTTP exporter (JSON encoding only)."""
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(415, "Send OTLP as JSON; protobuf is not supported")
+    if request.headers.get("content-encoding", "identity").lower() != "identity":
+        raise HTTPException(415, "Turn off the exporter's compression")
+    try:
+        rejected = otel_ingest.ingest(session, key.project_id, json.loads(await request.body()))
+    except (ValueError, RecursionError) as exc:
+        detail = str(exc) if type(exc) is ValueError else "Request body is not valid JSON"
+        raise HTTPException(400, detail) from exc
+    return {"partialSuccess": {
+        "rejectedSpans": rejected, "errorMessage": "Some spans were malformed"} if rejected else {}}
 
 
 # Single sign-on (OpenID Connect).

@@ -66,8 +66,9 @@ infrastructure, such as an AWS AI Factory, see
 transport tests; live paid-provider behavior requires credentials and a separate
 smoke test.
 
-Keep embeddings fixed for each collection. The default mock embedding is suitable
-only for this deterministic demo. Re-ingest after changing the embedding backend.
+The default mock embedding is suitable only for this deterministic demo; set `EMBEDDING_MODEL`
+for semantic search. After changing it, [re-embed](../README.md#changing-the-embedding-model) the
+stored documents.
 
 ## Knowledge documents
 
@@ -214,7 +215,7 @@ approval. This MVP does not launch stdio servers or implement OAuth discovery.
 - Project API keys are returned once; admins revoke them through the API, the
   console's **Settings** tab, or `si key revoke`.
 - Redis quotas/cache/jobs and Postgres application records have separate persistent
-  volumes. Back up both for durable run state; Redis data is not the audit source.
+  volumes. See [Backup and restore](backup.md).
 - Changing Postgres credentials after initialization also requires rotating them
   inside Postgres. Environment changes alone do not change the existing DB user.
 - CORS permits the configured console origin and exposes `Retry-After` and

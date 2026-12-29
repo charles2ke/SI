@@ -271,6 +271,55 @@ function Webhooks({ api }: { api: Api }) {
         </div></td>
       </tr>; })}</tbody>
     </table></div>}
+    <Deliveries api={api} hooks={hooks.rows} />
+  </section>;
+}
+
+const DELIVERY = { pending: "warn", delivered: "status-completed", dead: "status-failed" } as const;
+
+/** The outbox: what was sent, what will be retried, and what SI gave up on. */
+function Deliveries({ api, hooks }: { api: Api; hooks: Row[] }) {
+  const [status, setStatus] = useState("");
+  const deliveries = useResource(api, `/v1/webhook-deliveries?limit=${PAGE}${status ? `&status=${status}` : ""}`);
+  const [older, setOlder] = useState<Row[]>([]);
+  const [more, setMore] = useState(true);
+  const action = useAction();
+  const urls = new Map(hooks.map(hook => [String(hook.id), String(hook.url)]));
+  const all = [...deliveries.rows, ...older];
+  function restart() { setOlder([]); setMore(true); }
+  async function reload() { restart(); await deliveries.refresh(); }
+  function next() {
+    void action.perform(async () => {
+      const page = list(await api.request(`/v1/webhook-deliveries?limit=${PAGE}${status ? `&status=${status}` : ""}&before=${segment(all[all.length - 1].id)}`));
+      setOlder([...older, ...page]); setMore(page.length === PAGE);
+    });
+  }
+  function replay(delivery: Row) {
+    void action.perform(async () => {
+      await api.request(`/v1/webhook-deliveries/${segment(delivery.id)}/replay`, { method: "POST" });
+      await reload();
+      return `Queued ${String(delivery.event)} for another delivery.`;
+    });
+  }
+  return <section className="run-section" aria-label="Webhook deliveries">
+    <div className="section-heading"><h3>Deliveries</h3><button type="button" disabled={deliveries.loading} onClick={() => void reload()}>Refresh ↻</button></div>
+    <p className="muted">Failed deliveries are retried with growing delays. After the last attempt they are dead until you replay them. A replay keeps its event ID, so receivers can discard duplicates.</p>
+    <label>Show<select value={status} disabled={action.busy} onChange={e => { restart(); setStatus(e.target.value); }}>
+      <option value="">All deliveries</option><option value="pending">Pending</option><option value="delivered">Delivered</option><option value="dead">Dead</option>
+    </select></label>
+    <ResourceStatus {...deliveries} /><ErrorBox error={action.error} /><Notice notice={action.notice} />
+    {!deliveries.loading && !deliveries.error && !all.length && <p className="muted">No deliveries.</p>}
+    {all.length > 0 && <div className="table-wrap run-section"><table>
+      <thead><tr><th>Event</th><th className="fit">State</th><th className="fit">Attempts</th><th>Last response</th><th className="fit"><span className="sr-only">Actions</span></th></tr></thead>
+      <tbody>{all.map(item => { const state = String(item.status) as keyof typeof DELIVERY; return <tr key={String(item.id)}>
+        <td className="words">{String(item.event)}<small>{urls.get(String(item.webhook_id)) ?? String(item.webhook_id)}</small><small><code>{String(item.event_id)}</code></small></td>
+        <td className="fit"><span className={`badge ${DELIVERY[state] ?? ""}`}>{state}</span><small>{state === "pending" ? `next ${time(item.next_attempt_at)}` : time(item.last_attempt_at)}</small></td>
+        <td className="fit">{String(item.attempts)} of {String(item.max_attempts)}</td>
+        <td>{item.last_status ? `HTTP ${String(item.last_status)}` : item.last_error ? "" : <span className="muted">None yet</span>}{typeof item.last_error === "string" && item.last_error && <small className="run-error">{clip(item.last_error, 160)}</small>}</td>
+        <td className="fit">{state !== "pending" && <button type="button" aria-label={`Replay ${String(item.event)} ${String(item.event_id)}`} disabled={action.busy} onClick={() => replay(item)}>Replay</button>}</td>
+      </tr>; })}</tbody>
+    </table></div>}
+    {more && deliveries.rows.length === PAGE && <button type="button" disabled={action.busy} onClick={next}>Load older</button>}
   </section>;
 }
 
