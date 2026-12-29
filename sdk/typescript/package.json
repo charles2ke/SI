@@ -1,0 +1,33 @@
+{
+  "name": "@si/sdk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Typed SI client for Node, Next.js servers and other fetch runtimes.",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "generate": "uv run --frozen --directory ../../api python -c 'import json; from si.main import app; print(json.dumps(app.openapi()))' > openapi.json && openapi-typescript openapi.json --default-non-nullable=false -o src/openapi.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "openapi-typescript": "7.13.0",
+    "typescript": "^6.0.3"
+  }
+}

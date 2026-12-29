@@ -168,6 +168,8 @@ def test_prompt_experiments_assign_deterministically(client):
     experiment = client.post("/v1/experiments", json=body)
     assert experiment.status_code == 201, experiment.text
     experiment = experiment.json()
+    assert [item["id"] for item in client.get("/v1/experiments").json()] == [experiment["id"]]
+    assert client.get(f"/v1/experiments/{experiment['id']}").json()["variants"] == experiment["variants"]
     render = f"/v1/experiments/{experiment['id']}/render"
 
     seen = {}

@@ -1,0 +1,78 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { SiClient, SiError } from '../src/index.ts';
+
+function client(handler: (url: URL, init: RequestInit) => Response | Promise<Response>, timeoutMs?: number) {
+  return new SiClient({
+    baseUrl: 'http://si.test', apiKey: 'secret-key', timeoutMs,
+    fetch: async (input, init) => handler(new URL(String(input)), init ?? {}),
+  });
+}
+
+/** Never answers, but fails like fetch when aborted. */
+const hang = (_: URL, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+  init.signal!.addEventListener('abort', () => reject(init.signal!.reason));
+});
+
+function chunked(parts: Uint8Array[]): Response {
+  return new Response(new ReadableStream({
+    start(controller) {
+      for (const part of parts) controller.enqueue(part);
+      controller.close();
+    },
+  }));
+}
+
+test('parses streams split at any byte', async () => {
+  const bytes = new TextEncoder().encode(
+    'data: {"choices":[{"delta":{"content":"hé"}}]}\r\n\r\n: heartbeat\n\n' +
+    'data: {"choices":[{"delta":{"content":"llo"}}]}\n\ndata: [DONE]\n\n');
+  const si = client(() => chunked(Array.from(bytes, (_, index) => bytes.slice(index, index + 1))));
+  let text = '';
+  for await (const part of si.stream('x')) text += part;
+  assert.equal(text, 'héllo');
+});
+
+test('a stream that ends early or reports an error rejects', async () => {
+  const consume = async (body: string) => {
+    for await (const _ of client(() => new Response(body)).stream('x')) { /* read */ }
+  };
+  await assert.rejects(consume('data: {"choices":[]}\n\n'), /before it was complete/);
+  await assert.rejects(consume('data: {"error":"failed"}\n\n'), /failed/);
+});
+
+test('errors carry the status and Retry-After but not the key', async () => {
+  const si = client(() => new Response('{"detail":"Rate limit"}', {
+    status: 429, headers: { 'retry-after': '30' },
+  }));
+  await assert.rejects(si.me(), (error: SiError) => {
+    assert.equal(error.status, 429);
+    assert.equal(error.retryAfter, 30);
+    assert.doesNotMatch(error.message + JSON.stringify(si), /secret-key/);
+    return true;
+  });
+  await assert.rejects(client(() => { throw new TypeError('offline'); }).me(), /offline/);
+});
+
+test('times out and honours the caller\'s signal', async () => {
+  await assert.rejects(client(hang, 10).me(), /within 10 ms/);
+  const controller = new AbortController();
+  const call = client(hang).getRun('r', { signal: controller.signal });
+  controller.abort(new Error('user left'));
+  await assert.rejects(call, /user left/);
+});
+
+test('path values stay one segment and unset filters are omitted', async () => {
+  const urls: string[] = [];
+  const si = client((url) => { urls.push(url.pathname + url.search); return Response.json([]); });
+  await si.promptVersions('a/b?c');
+  await si.runs({ agent_id: undefined, limit: 5 });
+  assert.deepEqual(urls, ['/v1/prompts/a%2Fb%3Fc/versions', '/v1/runs?limit=5']);
+});
+
+test('runAgent rejects failed runs and waitForRun times out', async () => {
+  const run = (status: string) => client(() => Response.json({ id: 'r1', status, error: 'boom' }));
+  await assert.rejects(run('failed').runAgent('a', 'x'), /Run r1 failed: boom/);
+  await assert.rejects(run('running').waitForRun('r1', { waitMs: 0 }), /still running/);
+});

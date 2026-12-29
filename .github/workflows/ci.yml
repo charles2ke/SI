@@ -84,6 +84,28 @@ jobs:
             web/test-results
           retention-days: 14
 
+  typescript-sdk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - run: pip install uv==0.13.10 && npm install -g pnpm@12.23.0
+      - run: uv sync --frozen
+        working-directory: api
+      - run: pnpm install --frozen-lockfile
+      # Fails when the API changed without `pnpm generate`.
+      - run: pnpm generate && git diff --exit-code src/openapi.ts
+      - run: pnpm typecheck && pnpm build
+      - run: pnpm test
+
   docker:
     runs-on: ubuntu-latest
     steps:
