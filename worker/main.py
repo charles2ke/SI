@@ -2,11 +2,10 @@ import asyncio
 
 from arq.connections import RedisSettings
 from arq.cron import cron
-from sqlalchemy import select
 
-from si.agents import append_event, mark_cancelled
+from si.agents import recover_runs, release_browser, run_finished
 from si.config import settings
-from si.db import Run, SessionLocal
+from si.db import Run, SessionLocal, new_id
 from si.quotas import get_redis
 from si.retention import purge
 
@@ -44,6 +43,12 @@ async def deliver_event(ctx, project_id: str, event: str, data: dict):
         return await dispatch(session, project_id, event, data)
 
 
+async def deliver_webhooks(ctx):
+    from si.events import deliver_due
+
+    return await deliver_due(SessionLocal)
+
+
 async def check_alerts(ctx):
     from si.events import check_alerts as check
 
@@ -58,24 +63,22 @@ async def push_otlp(ctx):
         return await push(session, get_redis())
 
 
+async def recover(ctx):
+    """Settle runs abandoned by dead workers and re-enqueue queued runs whose job was lost."""
+    with SessionLocal() as session:
+        settled, queued = recover_runs(session)
+        for run_id in queued:
+            # arq ignores a job ID it has seen recently, so each recovery needs its own.
+            await ctx["redis"].enqueue_job("execute_agent", run_id,
+                                           _job_id=f"recover:{run_id}:{new_id()}")
+        for run in settled:
+            await release_browser(run)
+            await run_finished(session, run)
+
+
 async def startup(ctx):
     settings.validate()
-    with SessionLocal() as session:
-        runs = session.scalars(
-            select(Run).where(Run.status.in_(["queued", "running", "cancelling"]))
-        ).all()
-        for run in runs:
-            if run.status == "running":
-                # Never blindly replay a tool which might have executed before a worker crash.
-                run.status = "interrupted"
-                run.error = "Worker interrupted; inspect persisted events before retrying"
-                append_event(run, "interrupted", run.error)
-            elif run.status == "cancelling":
-                mark_cancelled(run, "running")
-            else:
-                await ctx["redis"].enqueue_job("execute_agent", run.id,
-                                                _job_id=f"recover:{run.id}")
-        session.commit()
+    await recover(ctx)
 
 
 async def shutdown(ctx):
@@ -83,9 +86,12 @@ async def shutdown(ctx):
 
 
 class WorkerSettings:
-    functions = [execute_agent, process_run, deliver_event]
-    # arq's unique cron jobs run once even with several workers.
+    functions = [execute_agent, process_run, deliver_event, deliver_webhooks]
+    # arq's unique cron jobs run once even with several workers. The jobs also claim their work
+    # in the database, so an overlap or a retry never duplicates it.
     cron_jobs = [
+        cron(recover, second=15),
+        cron(deliver_webhooks, second=set(range(0, 60, 15))),
         # Hourly.
         *([cron(purge_expired, minute=7)]
           if settings.retention_days or settings.audit_retention_days else []),

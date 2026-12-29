@@ -59,10 +59,11 @@ def test_purge_removes_only_expired_records(database, monkeypatch):
         ])
         session.commit()
     assert purge(replace(settings, retention_days=0, audit_retention_days=0), database) == {
-        "spans": 0, "runs": 0, "memories": 0, "audits": 0}
+        "spans": 0, "runs": 0, "memories": 0, "audits": 0, "webhook_deliveries": 0}
     monkeypatch.setattr("si.retention.BATCH", 1)
     counts = purge(replace(settings, retention_days=30, audit_retention_days=365), database)
-    assert counts == {"spans": 2, "runs": 1, "memories": 1, "audits": 1}
+    assert counts == {"spans": 2, "runs": 1, "memories": 1, "audits": 1,
+                      "webhook_deliveries": 0}
     with database() as session:
         assert set(session.scalars(select(Run.id))) == {"old-waiting", "new-done"}
         assert set(session.scalars(select(Span.id))) == {"new-span"}

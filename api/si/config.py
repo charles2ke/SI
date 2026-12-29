@@ -64,6 +64,9 @@ class Settings:
     # Push spans to an OpenTelemetry collector (OTLP/HTTP JSON); empty disables pushing.
     otlp_endpoint: str = field(default_factory=lambda: _env("SI_OTLP_ENDPOINT"))
     otlp_headers: str = field(default_factory=lambda: _env("SI_OTLP_HEADERS"))
+    # Delivery attempts per webhook event, including the first, before it is marked dead.
+    webhook_max_attempts: int = field(default_factory=lambda: int(_env(
+        "SI_WEBHOOK_MAX_ATTEMPTS", "6")))
     # Single sign-on with any OpenID Connect provider; empty issuer disables it.
     oidc_issuer: str = field(default_factory=lambda: _env("SI_OIDC_ISSUER").rstrip("/"))
     oidc_client_id: str = field(default_factory=lambda: _env("SI_OIDC_CLIENT_ID"))
@@ -106,6 +109,8 @@ class Settings:
                                 ("SI_OIDC_SESSION_HOURS", self.oidc_session_hours))
             if value < 0
         ]
+        if not 1 <= self.webhook_max_attempts <= 20:
+            found.append("SI_WEBHOOK_MAX_ATTEMPTS must be between 1 and 20")
         if unknown := sorted(set(self.allowed_providers) - set(PROVIDERS)):
             found.append(f"SI_ALLOWED_PROVIDERS names unknown providers: {', '.join(unknown)}; "
                          f"use {', '.join(PROVIDERS)}")

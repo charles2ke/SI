@@ -130,6 +130,10 @@ class Run(Base, Scoped):
     pending_tool: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     # Token of the latest executor claim; only that executor may update the run.
     claim_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # The executor renews this while it works; once it passes, any worker may recover the run.
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
@@ -282,6 +286,36 @@ class Webhook(Base, Scoped):
     last_delivery_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class WebhookDelivery(Base, Scoped):
+    """One event for one webhook: retried until it is delivered or dead."""
+
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (
+        UniqueConstraint("webhook_id", "event_id"),
+        Index("ix_webhook_deliveries_due", "status", "next_attempt_at"),
+        Index("ix_webhook_deliveries_project_created", "project_id", "created_at"),
+    )
+    webhook_id: Mapped[str] = mapped_column(ForeignKey("webhooks.id", ondelete="CASCADE"))
+    # Sent as the payload's "id" on every attempt, so receivers can discard duplicates.
+    event_id: Mapped[str] = mapped_column(String(36))
+    event: Mapped[str] = mapped_column(String(40))
+    # The exact bytes sent; it can hold run content, so the API never returns it.
+    body: Mapped[str] = mapped_column(Text)
+    # Payloads describe their run, so they are deleted with it.
+    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer)
+    # When the next attempt is due, or when the current attempt's claim expires.
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 

@@ -4,9 +4,10 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import func, select
 
-from si.agents import AgentExecutor, cancel_run, resume_run
+from si import agents
+from si.agents import AgentExecutor, cancel_run, recover_runs, resume_run
 from si.agents.tools import RegisteredTool
-from si.db import Agent, Audit, Memory, Run, Span
+from si.db import Agent, Audit, Memory, Run, Span, as_utc, now
 from si.models import ChatResponse, ToolCall, ToolSpec
 
 
@@ -61,6 +62,13 @@ class Blocked:
         if isinstance(self.result, Exception):
             raise self.result
         return self.result
+
+
+def expire_lease(database, run_id):
+    """What the database looks like once a run's executor stopped renewing its lease."""
+    with database() as session:
+        session.get(Run, run_id).lease_expires_at = now() - timedelta(seconds=1)
+        session.commit()
 
 
 class Queue:
@@ -149,7 +157,8 @@ async def test_stale_executor_leaves_reclaimed_run_alone(database, monkeypatch, 
     with database() as first, database() as second:
         old = asyncio.create_task(AgentExecutor(first, stale, tools=tools).run(run_id))
         await stale.entered.wait()
-        # A worker restart interrupts the run the API is executing inline; a user resumes it.
+        # Its lease expires, so a worker interrupts the run; a user resumes it.
+        expire_lease(database, run_id)
         await startup({"redis": Queue()})
         with database() as session:
             resume_run(session, run_id)
@@ -178,6 +187,7 @@ async def test_interrupted_executor_keeps_late_result_out_of_run(database, monke
     with database() as session:
         task = asyncio.create_task(AgentExecutor(session, gateway).run(run_id))
         await gateway.entered.wait()
+        expire_lease(database, run_id)
         await startup({"redis": Queue()})
         gateway.release.set()
         await task
@@ -200,6 +210,7 @@ async def test_deleted_run_drops_late_trace_and_settlement(client, database, mon
     with database() as session:
         task = asyncio.create_task(AgentExecutor(session, gateway).run(run_id))
         await gateway.entered.wait()
+        expire_lease(database, run_id)
         await startup({"redis": Queue()})
         deleted = client.delete(f"/v1/agents/{agent_id}")
         assert deleted.status_code == 204, deleted.text
@@ -383,16 +394,118 @@ async def test_worker_startup_recovers_each_status(database, monkeypatch):
     agent_id = make_agent(database)
     running = make_run(database, agent_id, status="running")
     cancelling = make_run(database, agent_id, status="cancelling")
-    queued = make_run(database, agent_id, status="queued")
+    queued = make_run(database, agent_id, status="queued",
+                      created_at=now() - timedelta(minutes=2))
+    make_run(database, agent_id, status="queued")  # Its queue job has not had time to start.
     waiting = make_run(database, agent_id, status="waiting_approval")
 
     queue = Queue()
     monkeypatch.setattr("worker.main.SessionLocal", database)
     await startup({"redis": queue})
-    assert queue.jobs == [("execute_agent", queued, {"_job_id": f"recover:{queued}"})]
+    assert [job[:2] for job in queue.jobs] == [("execute_agent", queued)]
+    assert queue.jobs[0][2]["_job_id"].startswith(f"recover:{queued}:")
+    # The job is not sent again while it may still be waiting in the queue.
+    await startup({"redis": queue})
+    assert len(queue.jobs) == 1
     with database() as session:
         assert session.get(Run, running).status == "interrupted"
         assert session.get(Run, running).events[-1]["type"] == "interrupted"
         assert session.get(Run, cancelling).status == "cancelled"
         assert session.get(Run, queued).status == "queued"
         assert session.get(Run, waiting).status == "waiting_approval"
+
+
+async def test_recovery_leaves_runs_with_a_live_lease_alone(database, monkeypatch):
+    from worker.main import startup
+
+    monkeypatch.setattr("worker.main.SessionLocal", database)
+    run_id = make_run(database, make_agent(database))
+    gateway = Blocked(response("done"))
+    with database() as session:
+        task = asyncio.create_task(AgentExecutor(session, gateway).run(run_id))
+        await gateway.entered.wait()
+        await startup({"redis": Queue()})  # Another worker starts while this one is busy.
+        gateway.release.set()
+        await task
+    with database() as session:
+        run = session.get(Run, run_id)
+        assert (run.status, run.output) == ("completed", "done")
+
+
+async def test_heartbeat_renews_the_lease_until_the_run_changes_owner(database, monkeypatch):
+    monkeypatch.setattr(agents, "HEARTBEAT_SECONDS", 0.01)
+    renewed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    renew = agents.renew_lease
+
+    def spy(*args):
+        result = renew(*args)
+        loop.call_soon_threadsafe(renewed.set)
+        return result
+
+    run_id = make_run(database, make_agent(database))
+    gateway = Blocked(response("done"))
+    with database() as session:
+        task = asyncio.create_task(AgentExecutor(session, gateway).run(run_id))
+        await gateway.entered.wait()
+        expire_lease(database, run_id)
+        monkeypatch.setattr(agents, "renew_lease", spy)
+        await asyncio.wait_for(renewed.wait(), 5)
+        with database() as other:
+            run = other.get(Run, run_id)
+            assert as_utc(run.lease_expires_at) > now()
+            claim = run.claim_id
+            assert renew(database, run_id, "someone-else") is False
+        gateway.release.set()
+        await task
+    assert renew(database, run_id, claim) is False  # Finished runs keep no lease alive.
+
+
+async def test_concurrent_workers_execute_a_run_once(database):
+    with database() as session:
+        if session.get_bind().dialect.name != "postgresql":
+            pytest.skip("Needs independent database connections")
+    agent_id = make_agent(database)
+    run_ids = [make_run(database, agent_id) for _ in range(5)]
+    calls = []
+
+    class Counting:
+        async def chat(self, request):
+            calls.append(request)
+            await asyncio.sleep(0.02)
+            return response("done")
+
+    def worker():
+        async def drain():
+            async def one(run_id):
+                with database() as session:
+                    await AgentExecutor(session, Counting()).run(run_id)
+            await asyncio.gather(*(one(run_id) for run_id in run_ids))
+        asyncio.run(drain())
+
+    await asyncio.gather(*(asyncio.to_thread(worker) for _ in range(4)))
+    assert len(calls) == len(run_ids)
+    with database() as session:
+        for run_id in run_ids:
+            run = session.get(Run, run_id)
+            assert (run.status, run.steps) == ("completed", 1)
+            assert [event["type"] for event in run.events].count("started") == 1
+
+
+async def test_concurrent_recovery_settles_each_run_once(database):
+    with database() as session:
+        if session.get_bind().dialect.name != "postgresql":
+            pytest.skip("Needs independent database connections")
+    agent_id = make_agent(database)
+    abandoned = {make_run(database, agent_id, status="running") for _ in range(10)}
+    old = now() - timedelta(minutes=5)
+    waiting = {make_run(database, agent_id, created_at=old) for _ in range(10)}
+
+    def recover():
+        with database() as session:
+            settled, queued = recover_runs(session)
+            return [run.id for run in settled], queued
+
+    results = await asyncio.gather(*(asyncio.to_thread(recover) for _ in range(4)))
+    assert sorted(item for settled, _ in results for item in settled) == sorted(abandoned)
+    assert sorted(item for _, queued in results for item in queued) == sorted(waiting)

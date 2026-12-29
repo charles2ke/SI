@@ -1,4 +1,4 @@
-"""Delete traces, finished runs, short-term memories and audit records past retention.
+"""Delete traces, finished runs, memories, webhook deliveries and audits past retention.
 
 Runs hourly in the worker when SI_RETENTION_DAYS or SI_AUDIT_RETENTION_DAYS is set, or on
 demand with ``python -m si.retention``. Long-term memories, agents, prompts, documents and
@@ -24,6 +24,7 @@ from si.db import (
     Run,
     SessionLocal,
     Span,
+    WebhookDelivery,
     now,
 )
 
@@ -48,13 +49,14 @@ def _purge(session: Session, model: Any, *conditions: ColumnElement[bool]) -> in
 def _purge_runs(session: Session, *conditions: ColumnElement[bool]) -> tuple[int, int]:
     runs = spans = 0
     while ids := session.scalars(
-        select(Run.id).where(*conditions).limit(BATCH).with_for_update()
+        select(Run.id).where(*conditions).limit(BATCH).with_for_update(skip_locked=True)
     ).all():
         spans += _delete(session, delete(Span).where(Span.run_id.in_(ids)))
         # Feedback describes the run, so it is removed with it.
         _delete(session, delete(Feedback).where(Feedback.run_id.in_(ids)))
         _delete(session, delete(AnnotationItem).where(AnnotationItem.run_id.in_(ids)))
         _delete(session, delete(OnlineEvalClaim).where(OnlineEvalClaim.run_id.in_(ids)))
+        _delete(session, delete(WebhookDelivery).where(WebhookDelivery.run_id.in_(ids)))
         runs += _delete(session, delete(Run).where(Run.id.in_(ids)))
         session.commit()
     return runs, spans
@@ -65,7 +67,8 @@ def purge(config: Settings | None = None, session_factory: Any = SessionLocal) -
     from si.agents import ACTIVE_RUN_STATUSES
 
     config = config or settings
-    counts = {"spans": 0, "runs": 0, "memories": 0, "audits": 0}
+    counts = {"spans": 0, "runs": 0, "memories": 0, "audits": 0,
+              "webhook_deliveries": 0}
     if not config.retention_days and not config.audit_retention_days:
         return counts
     current = now()
@@ -83,6 +86,9 @@ def purge(config: Settings | None = None, session_factory: Any = SessionLocal) -
                 counts["memories"] += _purge(
                     session, Memory, Memory.project_id == project_id,
                     Memory.created_at < cutoff, Memory.long_term.is_(False))
+                counts["webhook_deliveries"] += _purge(
+                    session, WebhookDelivery, WebhookDelivery.project_id == project_id,
+                    WebhookDelivery.created_at < cutoff, WebhookDelivery.status != "pending")
             if config.audit_retention_days:
                 cutoff = current - timedelta(days=config.audit_retention_days)
                 counts["audits"] += _purge(

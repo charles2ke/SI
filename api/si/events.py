@@ -1,7 +1,9 @@
 """Signed webhooks, online evaluation of live runs, and metric alerts.
 
 Work that follows a run (scoring and notifications) is queued as the ``process_run``
-worker job, so API requests never wait on webhook receivers or LLM judges.
+worker job, so API requests never wait on webhook receivers or LLM judges. Events are
+stored as ``webhook_deliveries`` rows in the database before anything is sent, so they
+survive Redis outages and worker crashes and are retried until delivered or dead.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ import json
 import logging
 import secrets
 import time
+import uuid
 from datetime import timedelta
 from functools import lru_cache
 from typing import Any
@@ -27,12 +30,15 @@ from sqlalchemy.orm import Session
 from si.config import settings
 from si.db import (
     AlertRule,
+    Audit,
     Feedback,
     OnlineEvalClaim,
     OnlineEvalRule,
     Run,
+    SessionLocal,
     Span,
     Webhook,
+    WebhookDelivery,
     as_utc,
     new_id,
     now,
@@ -49,6 +55,21 @@ FAILED = ("failed", "interrupted")
 ONLINE_KEY = "online"
 ONLINE_TIMEOUT = 300
 ONLINE_LEASE = timedelta(minutes=10)
+# Audit entries written by the worker rather than an API key.
+WORKER_KEY = "worker"
+RETRY_BASE = timedelta(seconds=30)
+RETRY_FACTOR = 4
+RETRY_CAP = timedelta(hours=6)
+ATTEMPT_TIMEOUT = 30
+# Must exceed ATTEMPT_TIMEOUT: a worker that dies mid-attempt frees the delivery this much later.
+DELIVERY_LEASE = timedelta(minutes=2)
+DELIVERY_BATCH = 50
+DELIVERY_CONCURRENCY = 10
+# Stop starting batches well before the worker's 300 second job timeout.
+DELIVERY_BUDGET = 120
+# Conditions are checked by the database only; sessions re-read what they need.
+UNSYNCED = {"synchronize_session": False}
+EVENT_NAMESPACE = uuid.UUID("6f0c6a3e-4f0e-4f43-9b5e-6f0d9a0b7c11")
 
 
 @lru_cache(maxsize=1)
@@ -96,22 +117,72 @@ SAFE_ERRORS = {message: message for message in (
 )}
 
 
-async def deliver(session: Session, hook: Webhook, event: str, data: dict[str, Any]) -> bool:
-    """POST one signed event and record the outcome on the webhook. Never raises."""
-    body = json.dumps({"id": new_id(), "event": event, "created_at": now().isoformat(),
-                       "project_id": hook.project_id, "data": data},
-                      separators=(",", ":"), default=str).encode()
+def backoff(attempts: int) -> timedelta:
+    """Delay after the given number of failed attempts: 30s, 2m, 8m, 32m, ... up to 6h."""
+    return min(RETRY_BASE * RETRY_FACTOR ** min(attempts - 1, 10), RETRY_CAP)
+
+
+def _body(event_id: str, project_id: str, event: str, data: dict[str, Any]) -> str:
+    return json.dumps({"id": event_id, "event": event, "created_at": now().isoformat(),
+                       "project_id": project_id, "data": data},
+                      separators=(",", ":"), default=str)
+
+
+def _add_delivery(session: Session, hook: Webhook, event: str, event_id: str, body: str,
+                  max_attempts: int, run_id: str | None = None) -> WebhookDelivery | None:
+    """Store one delivery; None when this event is already stored or the webhook is gone."""
+    if session.scalar(select(WebhookDelivery.id).where(
+            WebhookDelivery.webhook_id == hook.id, WebhookDelivery.event_id == event_id)):
+        return None
+    delivery = WebhookDelivery(
+        project_id=hook.project_id, webhook_id=hook.id, event_id=event_id, event=event, body=body,
+        run_id=run_id, max_attempts=max_attempts, next_attempt_at=now())
+    try:
+        with session.begin_nested():
+            session.add(delivery)
+            session.flush()
+    except IntegrityError:
+        return None
+    return delivery
+
+
+def queue_event(session: Session, project_id: str, event: str, data: dict[str, Any], *,
+                event_id: str | None = None, run_id: str | None = None) -> int:
+    """Add a delivery for every subscribed webhook to the caller's transaction."""
+    hooks = subscribed(session, project_id, event)
+    if not hooks:
+        return 0
+    event_id = event_id or new_id()
+    body = _body(event_id, project_id, event, data)
+    return sum(_add_delivery(session, hook, event, event_id, body,
+                             settings.webhook_max_attempts, run_id) is not None
+               for hook in hooks)
+
+
+async def nudge() -> None:
+    """Ask a worker to send stored deliveries now instead of at its next poll."""
+    try:
+        await enqueue("deliver_webhooks")
+    except Exception:  # noqa: BLE001 - the worker also polls, so the delivery is only delayed
+        log.warning(json.dumps({"event": "webhook_nudge_failed"}))
+
+
+async def _send(hook: Webhook, delivery: WebhookDelivery) -> tuple[int | None, str | None]:
+    """POST one signed event; returns the HTTP status and an error. Never raises."""
+    body = delivery.body.encode()
     timestamp = str(int(time.time()))
     headers = {"Content-Type": "application/json", "User-Agent": "SI-Webhooks/1",
-               "X-SI-Event": event, "X-SI-Timestamp": timestamp,
+               "X-SI-Event": delivery.event, "X-SI-Event-Id": delivery.event_id,
+               "X-SI-Delivery-Attempt": str(delivery.attempts), "X-SI-Timestamp": timestamp,
                "X-SI-Signature": sign(hook.secret, timestamp, body)}
     status: int | None = None
     error: str | None = None
     received_status: list[int] = []
     try:
-        await safe_fetch(hook.url, allowed_hosts=allowed_hosts(), method="POST", content=body,
-                         headers=headers, max_bytes=10_000, timeout=10,
-                         response_status=received_status)
+        async with asyncio.timeout(ATTEMPT_TIMEOUT):
+            await safe_fetch(hook.url, allowed_hosts=allowed_hosts(), method="POST", content=body,
+                             headers=headers, max_bytes=10_000, timeout=10,
+                             response_status=received_status)
         status = received_status[0]
     except httpx2.HTTPStatusError as exc:
         status, error = exc.response.status_code, f"Receiver returned HTTP {exc.response.status_code}"
@@ -126,26 +197,147 @@ async def deliver(session: Session, hook: Webhook, event: str, data: dict[str, A
         error = f"Delivery failed: {type(exc).__name__}"
     if received_status and status is None:
         status = received_status[0]
-    hook.last_status, hook.last_error, hook.last_delivery_at = status, error, now()
+    return status, error
+
+
+def _finish(session: Session, delivery: WebhookDelivery, attempts: int, **values: Any) -> bool:
+    """Record an outcome unless another attempt was claimed since; audit dead deliveries."""
+    finished = session.execute(update(WebhookDelivery).where(
+        WebhookDelivery.id == delivery.id, WebhookDelivery.status == "pending",
+        WebhookDelivery.attempts == attempts,
+    ).values(**values).returning(WebhookDelivery.id),
+        execution_options=UNSYNCED).scalar_one_or_none() is not None
+    # Tests are audited when requested and report their result directly.
+    if finished and values.get("status") == "dead" and delivery.event != "webhook.test":
+        session.add(Audit(project_id=delivery.project_id, key_id=WORKER_KEY,
+                          action="webhook.dead", resource_id=delivery.id))
     session.commit()
+    return finished
+
+
+async def attempt_delivery(session: Session, delivery_id: str) -> bool:
+    """Claim a due delivery, send it once and record the outcome; True when delivered.
+
+    The claim is an atomic update, so concurrent workers never send the same attempt twice.
+    A worker that dies after sending leaves the outcome unknown, and the event is sent again
+    with the same event ID once its claim expires (at-least-once delivery).
+    """
+    delivery = session.get(WebhookDelivery, delivery_id, populate_existing=True)
+    current = now()
+    if (delivery is None or delivery.status != "pending"
+            or as_utc(delivery.next_attempt_at) > current):
+        session.rollback()
+        return False
+    seen = delivery.attempts
+    if seen >= delivery.max_attempts:
+        # The worker died during the last attempt, so its outcome was never recorded.
+        _finish(session, delivery, seen, status="dead",
+                last_error="Delivery outcome unknown: the worker stopped")
+        return False
+    claimed = session.execute(update(WebhookDelivery).where(
+        WebhookDelivery.id == delivery_id, WebhookDelivery.status == "pending",
+        WebhookDelivery.attempts == seen, WebhookDelivery.next_attempt_at <= current,
+    ).values(attempts=seen + 1, last_attempt_at=current,
+             next_attempt_at=current + DELIVERY_LEASE).returning(WebhookDelivery.id),
+        execution_options=UNSYNCED)
+    claimed_id = claimed.scalar_one_or_none()
+    session.commit()
+    if claimed_id is None:
+        return False
+    session.refresh(delivery)
+    attempts = seen + 1
+    hook = session.get(Webhook, delivery.webhook_id, populate_existing=True)
+    if hook is None:
+        session.rollback()
+        return False
+    if not hook.enabled and delivery.event != "webhook.test":
+        _finish(session, delivery, attempts, status="dead",
+                last_error="Webhook is disabled; enable it, then replay")
+        return False
+    # End the transaction so no connection is held while waiting for the receiver.
+    session.commit()
+    status, error = await _send(hook, delivery)
+    outcome: dict[str, Any] = {"last_status": status, "last_error": error}
+    if error is None:
+        outcome["status"] = "delivered"
+    elif attempts >= delivery.max_attempts:
+        outcome["status"] = "dead"
+    else:
+        outcome["next_attempt_at"] = now() + backoff(attempts)
+    session.execute(update(Webhook).where(Webhook.id == hook.id).values(
+        last_status=status, last_error=error, last_delivery_at=now()))
+    _finish(session, delivery, attempts, **outcome)
     return error is None
 
 
-async def dispatch(session: Session, project_id: str, event: str, data: dict[str, Any]) -> int:
-    """Deliver an event to every subscribed webhook now; returns successful deliveries."""
+async def deliver_due(factory: Any = SessionLocal) -> int:
+    """Send every due delivery, a bounded number at a time; returns how many were delivered."""
+    gate = asyncio.Semaphore(DELIVERY_CONCURRENCY)
+
+    async def one(delivery_id: str) -> bool:
+        async with gate:
+            with factory() as session:
+                return await attempt_delivery(session, delivery_id)
+
     delivered = 0
-    for hook in subscribed(session, project_id, event):
-        delivered += await deliver(session, hook, event, data)
+    deadline = time.monotonic() + DELIVERY_BUDGET
+    while time.monotonic() < deadline:
+        with factory() as session:
+            due = session.scalars(select(WebhookDelivery.id).where(
+                WebhookDelivery.status == "pending", WebhookDelivery.next_attempt_at <= now(),
+            ).order_by(WebhookDelivery.next_attempt_at).limit(DELIVERY_BATCH)).all()
+        if not due:
+            break
+        results = await asyncio.gather(*(one(item) for item in due), return_exceptions=True)
+        delivered += sum(result is True for result in results)
+        failures = [result for result in results if isinstance(result, BaseException)]
+        if failures:
+            # Database trouble: leave the rest to the next poll instead of spinning.
+            log.warning(json.dumps({"event": "webhook_delivery_error",
+                                    "error": type(failures[0]).__name__, "count": len(failures)}))
+            break
     return delivered
 
 
+async def deliver(session: Session, hook: Webhook, event: str, data: dict[str, Any]) -> bool:
+    """Send one event now, without retries, and record the outcome on the webhook."""
+    event_id = new_id()
+    delivery = _add_delivery(session, hook, event, event_id,
+                             _body(event_id, hook.project_id, event, data), 1)
+    session.commit()
+    if delivery is None:
+        return False
+    delivered = await attempt_delivery(session, delivery.id)
+    session.refresh(hook)
+    return delivered
+
+
+def replay(session: Session, delivery: WebhookDelivery) -> bool:
+    """Queue a finished delivery again with the same event ID and body. The caller commits."""
+    return session.execute(update(WebhookDelivery).where(
+        WebhookDelivery.id == delivery.id, WebhookDelivery.status != "pending",
+    ).values(status="pending", next_attempt_at=now(),
+             max_attempts=WebhookDelivery.attempts + settings.webhook_max_attempts,
+             ).returning(WebhookDelivery.id),
+        execution_options=UNSYNCED).scalar_one_or_none() is not None
+
+
+async def dispatch(session: Session, project_id: str, event: str, data: dict[str, Any], *,
+                   event_id: str | None = None, run_id: str | None = None) -> int:
+    """Store an event for every subscribed webhook and wake a worker to send it."""
+    queued = queue_event(session, project_id, event, data, event_id=event_id, run_id=run_id)
+    session.commit()
+    if queued:
+        await nudge()
+    return queued
+
+
 async def emit(session: Session, project_id: str, event: str, data: dict[str, Any]) -> None:
-    """Queue an event for delivery when any webhook subscribes to it."""
-    if not subscribed(session, project_id, event):
-        return
+    """Like dispatch, but never fails the request that caused the event."""
     try:
-        await enqueue("deliver_event", project_id, event, data)
+        await dispatch(session, project_id, event, data)
     except Exception:  # noqa: BLE001 - notifications must not fail the request
+        session.rollback()
         log.warning(json.dumps({"event": "webhook_enqueue_failed", "type": event}))
 
 
@@ -158,9 +350,14 @@ def run_payload(run: Run) -> dict[str, Any]:
     return data
 
 
-def _has_followup(session: Session, run: Run) -> bool:
+def run_event(run: Run) -> tuple[str, str]:
+    """The run's webhook event and an ID that stays the same if this work is repeated."""
     event = "run.completed" if run.status == "completed" else "run.failed"
-    if subscribed(session, run.project_id, event):
+    return event, str(uuid.uuid5(EVENT_NAMESPACE, f"{event}:{run.id}:{run.claim_id}"))
+
+
+def _has_followup(session: Session, run: Run) -> bool:
+    if subscribed(session, run.project_id, run_event(run)[0]):
         return True
     return run.status == "completed" and session.scalar(select(OnlineEvalRule.id).where(
         OnlineEvalRule.project_id == run.project_id, OnlineEvalRule.agent_id == run.agent_id,
@@ -177,6 +374,14 @@ async def run_finished(session: Session, run: Any) -> None:
     except Exception:  # noqa: BLE001 - follow-up work must not fail the run
         session.rollback()
         log.warning(json.dumps({"event": "run_followup_enqueue_failed", "run_id": run.id}))
+        # Redis is down: skip online evaluation but keep the notification.
+        event, event_id = run_event(run)
+        try:
+            queue_event(session, run.project_id, event, run_payload(run),
+                        event_id=event_id, run_id=run.id)
+            session.commit()
+        except Exception:  # noqa: BLE001 - as above
+            session.rollback()
 
 
 def sampled(rule_id: str, run_id: str, rate: float) -> bool:
@@ -255,9 +460,8 @@ async def process_run(session: Session, run_id: str, redis: Any = None) -> None:
     data = run_payload(run)
     if run.status == "completed":
         data["online_scores"] = await online_evaluate(session, run, redis)
-        await dispatch(session, run.project_id, "run.completed", data)
-    else:
-        await dispatch(session, run.project_id, "run.failed", data)
+    event, event_id = run_event(run)
+    await dispatch(session, run.project_id, event, data, event_id=event_id, run_id=run.id)
 
 
 def measure(session: Session, rule: AlertRule) -> float | None:
@@ -290,7 +494,11 @@ def measure(session: Session, rule: AlertRule) -> float | None:
 
 def evaluate_alert(session: Session, rule: AlertRule, *,
                    enabled_only: bool = False) -> dict[str, Any] | None:
-    """Update the rule's state; return the alert payload when it should fire now."""
+    """Update the rule's state; return the alert payload when it should fire now.
+
+    Firing stores the webhook deliveries in the same transaction as the cooldown, so
+    concurrent checks notify once and a crash loses neither. Callers wake the worker.
+    """
     if session.get_bind().dialect.name == "sqlite":
         # SQLite ignores FOR UPDATE; acquire its write lock before reading the rule.
         session.execute(update(AlertRule).where(AlertRule.id == rule.id)
@@ -307,22 +515,24 @@ def evaluate_alert(session: Session, rule: AlertRule, *,
     cooling = locked_rule.last_triggered_at is not None and (
         current - as_utc(locked_rule.last_triggered_at)
         < timedelta(minutes=locked_rule.cooldown_minutes))
-    fire = breached and not cooling
-    if fire:
+    payload = None
+    if breached and not cooling:
         locked_rule.last_triggered_at = current
-    session.commit()
-    if not fire:
-        return None
-    return {"alert_id": locked_rule.id, "name": locked_rule.name, "metric": locked_rule.metric,
+        payload = {
+            "alert_id": locked_rule.id, "name": locked_rule.name, "metric": locked_rule.metric,
             "agent_id": locked_rule.agent_id, "value": value, "threshold": locked_rule.threshold,
             "window_minutes": locked_rule.window_minutes}
+        queue_event(session, locked_rule.project_id, "alert.triggered", payload)
+    session.commit()
+    return payload
 
 
 async def check_alerts(session: Session) -> int:
-    """Evaluate every enabled alert rule and deliver ``alert.triggered`` for breaches."""
+    """Evaluate every enabled alert rule and queue ``alert.triggered`` for breaches."""
     fired = 0
     for rule in session.scalars(select(AlertRule).where(AlertRule.enabled.is_(True))).all():
-        if payload := evaluate_alert(session, rule, enabled_only=True):
+        if evaluate_alert(session, rule, enabled_only=True):
             fired += 1
-            await dispatch(session, rule.project_id, "alert.triggered", payload)
+    if fired:
+        await nudge()
     return fired

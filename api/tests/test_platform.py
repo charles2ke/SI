@@ -61,6 +61,11 @@ def deliveries(monkeypatch):
     return sent
 
 
+def send_due(database):
+    """Do what the worker's delivery job does."""
+    return asyncio.run(events.deliver_due(database))
+
+
 def run_once(client, agent=None, text="hi"):
     agent = agent or client.post("/v1/agents", json={"name": "Platform"}).json()
     run = client.post(f"/v1/agents/{agent['id']}/runs", json={"input": text, "background": False})
@@ -267,6 +272,10 @@ def test_webhooks_are_admin_only_signed_and_delivered(client, database, deliveri
     assert queued == [("process_run", run["id"])]
     with database() as session:
         asyncio.run(events.process_run(session, run["id"]))
+        # The job may run twice, for example after a worker crash; the event is stored once.
+        asyncio.run(events.process_run(session, run["id"]))
+    assert ("deliver_webhooks",) in queued
+    assert send_due(database) == 1
     payload = json.loads(deliveries[-1]["content"])
     assert payload["event"] == "run.completed" and payload["data"]["run_id"] == run["id"]
     assert payload["data"]["agent_id"] == agent["id"]
@@ -292,12 +301,15 @@ def test_failed_runs_and_evals_emit_events(client, database, deliveries, queued)
         asyncio.run(events.run_finished(session, run))
         asyncio.run(events.process_run(session, run.id))
     assert ("process_run", run.id) in queued
+    assert send_due(database) == 1
     assert json.loads(deliveries[-1]["content"])["event"] == "run.failed"
     client.post("/v1/prompts", json={"name": "echo", "template": "{input}"})
     evaluation = client.post("/v1/evals", json={"dataset": [{"input": "x", "expected": "x"}],
                                                 "prompt_name": "echo", "scorer": "exact_match"})
     assert evaluation.status_code == 201
-    assert queued[-1][0:3] == ("deliver_event", "test-one", "eval.completed")
+    assert queued[-1] == ("deliver_webhooks",)
+    assert send_due(database) == 1
+    assert json.loads(deliveries[-1]["content"])["event"] == "eval.completed"
 
 
 def test_alerts_measure_fire_and_cool_down(client, database, deliveries, queued):
@@ -322,8 +334,9 @@ def test_alerts_measure_fire_and_cool_down(client, database, deliveries, queued)
         session.commit()
     fired = client.post(check).json()
     assert fired["fired"] is True and fired["value"] == 0.5
-    assert queued[-1][0:3] == ("deliver_event", "test-one", "alert.triggered")
-    assert queued[-1][3]["value"] == 0.5
+    assert queued[-1] == ("deliver_webhooks",)
+    assert send_due(database) == 1
+    assert json.loads(deliveries[-1]["content"])["data"]["value"] == 0.5
     # Within the cooldown it does not fire again.
     assert client.post(check).json()["fired"] is False
     with database() as session:
@@ -331,6 +344,7 @@ def test_alerts_measure_fire_and_cool_down(client, database, deliveries, queued)
         stored.last_triggered_at = now() - timedelta(hours=2)
         session.commit()
         assert asyncio.run(events.check_alerts(session)) == 1
+    assert send_due(database) == 1
     assert json.loads(deliveries[-1]["content"])["event"] == "alert.triggered"
 
     cost = client.post("/v1/alerts", json={"name": "Spend", "metric": "cost", "threshold": 1}).json()

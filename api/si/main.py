@@ -60,6 +60,7 @@ from si.db import (
     Run,
     Span,
     Webhook,
+    WebhookDelivery,
     engine,
     get_session,
     new_id,
@@ -172,7 +173,7 @@ def owned(session: Session, model: Any, identity: str, project_id: str):
     return obj
 
 
-INTERNAL_COLUMNS = frozenset({"claim_id"})
+INTERNAL_COLUMNS = frozenset({"claim_id", "lease_expires_at"})
 
 
 def serialize(obj: Any) -> dict[str, Any]:
@@ -601,6 +602,8 @@ def delete_agent(agent_id: str, session: DB, key: Key):
             OnlineEvalRule.agent_id == item.id)),
         OnlineEvalClaim.run_id.in_(select(Run.id).where(Run.agent_id == item.id)))))
     session.execute(delete(OnlineEvalRule).where(OnlineEvalRule.agent_id == item.id))
+    session.execute(delete(WebhookDelivery).where(
+        WebhookDelivery.run_id.in_(select(Run.id).where(Run.agent_id == item.id))))
     session.execute(delete(Run).where(Run.agent_id == item.id))
     session.delete(item)
     audit(session, key, "agent.delete", item.id)
@@ -1737,6 +1740,7 @@ def update_webhook(webhook_id: str, body: WebhookPatch, session: DB, key: Admin)
 @app.delete("/v1/webhooks/{webhook_id}", status_code=204)
 def delete_webhook(webhook_id: str, session: DB, key: Admin):
     hook = owned(session, Webhook, webhook_id, key.project_id)
+    session.execute(delete(WebhookDelivery).where(WebhookDelivery.webhook_id == hook.id))
     session.delete(hook)
     audit(session, key, "webhook.delete", hook.id)
     session.commit()
@@ -1750,6 +1754,54 @@ async def test_webhook(webhook_id: str, session: DB, key: Admin):
     session.commit()
     delivered = await events.deliver(session, hook, "webhook.test", {"webhook_id": hook.id})
     return {"delivered": delivered, "status": hook.last_status, "error": hook.last_error}
+
+
+def delivery_view(delivery: WebhookDelivery) -> dict[str, Any]:
+    view = {name: value for name, value in serialize(delivery).items() if name != "body"}
+    if delivery.status != "pending":
+        view["next_attempt_at"] = None
+    return view
+
+
+@app.get("/v1/webhook-deliveries")
+def webhook_deliveries(
+    session: DB,
+    key: Admin,
+    webhook_id: Annotated[str | None, Query(max_length=36)] = None,
+    status: Literal["pending", "delivered", "dead"] | None = None,
+    before: Annotated[str | None, Query(max_length=36)] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+):
+    """Recent deliveries, newest first; ``status=dead`` lists the ones SI gave up on."""
+    statement = select(WebhookDelivery).where(WebhookDelivery.project_id == key.project_id)
+    if webhook_id:
+        statement = statement.where(WebhookDelivery.webhook_id == webhook_id)
+    if status:
+        statement = statement.where(WebhookDelivery.status == status)
+    if before:
+        cursor = owned(session, WebhookDelivery, before, key.project_id)
+        statement = statement.where(or_(
+            WebhookDelivery.created_at < cursor.created_at,
+            and_(WebhookDelivery.created_at == cursor.created_at,
+                 WebhookDelivery.id < cursor.id)))
+    return [delivery_view(item) for item in session.scalars(statement.order_by(
+        WebhookDelivery.created_at.desc(), WebhookDelivery.id.desc()).limit(limit))]
+
+
+@app.post("/v1/webhook-deliveries/{delivery_id}/replay")
+async def replay_delivery(delivery_id: str, session: DB, key: Admin):
+    """Send a finished delivery again with its original event ID and a fresh set of retries."""
+    delivery = owned(session, WebhookDelivery, delivery_id, key.project_id)
+    hook = session.get(Webhook, delivery.webhook_id)
+    if hook is not None and not hook.enabled:
+        raise HTTPException(409, "Webhook is disabled; enable it before replaying")
+    if not events.replay(session, delivery):
+        raise HTTPException(409, "Delivery is already pending")
+    audit(session, key, "webhook.replay", delivery.id)
+    session.commit()
+    await events.nudge()
+    session.refresh(delivery)
+    return delivery_view(delivery)
 
 
 def check_alert_scope(session: Session, project_id: str, metric: str, agent_id: str | None):
@@ -1809,7 +1861,7 @@ async def check_alert(alert_id: str, session: DB, key: Key):
     rule = owned(session, AlertRule, alert_id, key.project_id)
     payload = events.evaluate_alert(session, rule)
     if payload:
-        await events.emit(session, key.project_id, "alert.triggered", payload)
+        await events.nudge()
     return {"value": rule.last_value, "fired": payload is not None, "alert": serialize(rule)}
 
 
