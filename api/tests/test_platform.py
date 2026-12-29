@@ -189,6 +189,10 @@ def test_prompt_experiments_assign_deterministically(client):
     by_name = {item["name"]: item for item in results["variants"]}
     assert sum(item["exposures"] for item in by_name.values()) == 16
     assert by_name["treatment"]["average_score"] == 1 and by_name["control"]["average_score"] == 0
+    # Sixteen subjects are too few, however large the difference.
+    assert results["significance"]["status"] == "insufficient_data"
+    assert results["significance"]["winner"] is None
+    assert "Welch" in results["significance"]["method"]
     assert client.get(f"/v1/experiments/{experiment['id']}/results", headers=OTHER).status_code == 404
 
     assert client.patch(f"/v1/experiments/{experiment['id']}", json={"status": "stopped"}).json()["status"] == "stopped"

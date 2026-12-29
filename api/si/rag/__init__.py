@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import cast, select
+from sqlalchemy import and_, cast, func, or_, select, update
 
 from .network import allowed_hosts, safe_fetch
 
@@ -79,6 +79,27 @@ def reciprocal_rank_fusion(
     return sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:limit]
 
 
+def _model_name() -> str:
+    from si.models import embedding_model
+
+    return embedding_model()[:200]
+
+
+def stale_condition() -> Any:
+    """Matches chunks that searches by meaning skip because another model embedded them."""
+    from si.db import LOCAL_DIMENSIONS, Chunk
+    from si.models import embedding_dimensions
+
+    dimensions = embedding_dimensions()
+    # Chunks without a recorded model all have the old fixed length and match only that.
+    stale = and_(Chunk.embedding_model.is_not(None), Chunk.embedding_model != _model_name())
+    if dimensions is None:
+        return or_(stale, Chunk.embedding_model.is_(None))
+    if dimensions != LOCAL_DIMENSIONS:
+        stale = or_(stale, Chunk.embedding_model.is_(None))
+    return or_(stale, Chunk.embedding_dimensions != dimensions)
+
+
 class RAGService:
     def __init__(
         self,
@@ -109,7 +130,7 @@ class RAGService:
         if not getattr(self.gateway, "records_embedding_spans", False):
             self._span(
                 project_id, "embedding", "rag_embedding", started,
-                {"count": len(texts)}, {"dimensions": 64, "count": len(vectors)},
+                {"count": len(texts)}, {"dimensions": len(vectors[0]) if vectors else 0, "count": len(vectors)},
             )
         return vectors
 
@@ -148,6 +169,9 @@ class RAGService:
             for piece, vector in zip(batch, vectors, strict=True):
                 self._validate_vector(vector)
                 embedded.append((piece, vector))
+        if len({len(vector) for _, vector in embedded}) > 1:
+            raise ValueError("Embedding lengths differ within the document")
+        model = _model_name()
         document = Document(
             project_id=project_id, collection_id=collection_id, name=name or filename,
             source=source, bytes=len(data), chunks=len(embedded),
@@ -162,6 +186,8 @@ class RAGService:
                 document_id=document.id,
                 text=piece,
                 embedding=vector,
+                embedding_dimensions=len(vector),
+                embedding_model=model,
             )
             for piece, vector in embedded
         )
@@ -198,8 +224,44 @@ class RAGService:
 
     @staticmethod
     def _validate_vector(vector: list[float]) -> None:
-        if len(vector) != 64 or not all(math.isfinite(value) for value in vector):
-            raise ValueError("Expected a finite 64-dimensional embedding")
+        from si.models import embedding_dimensions
+
+        expected = embedding_dimensions()
+        if (not vector or (expected and len(vector) != expected)
+                or not all(math.isfinite(value) for value in vector)):
+            raise ValueError(f"Expected a finite {expected or 'non-empty'}"
+                             f"{'-dimensional' if expected else ''} embedding")
+
+    async def reembed(self, project_id: str, collection_id: str, limit: int = 256) -> int:
+        """Embed up to `limit` stale chunks again from their stored text; returns how many.
+
+        Each batch commits on its own, so an interrupted run continues where it stopped.
+        """
+        from si.db import Chunk
+
+        self._collections(project_id, [collection_id])
+        done = 0
+        while done < limit:
+            rows = self.session.execute(
+                select(Chunk.id, Chunk.text)
+                .where(Chunk.project_id == project_id, Chunk.collection_id == collection_id,
+                       stale_condition())
+                .order_by(Chunk.id).limit(min(64, limit - done))
+            ).all()
+            if not rows:
+                break
+            vectors = await self._embed(project_id, [row.text for row in rows])
+            if len(vectors) != len(rows):
+                raise ValueError("Embedding count does not match input")
+            for vector in vectors:
+                self._validate_vector(vector)
+            for row, vector in zip(rows, vectors, strict=True):
+                self.session.execute(update(Chunk).where(Chunk.id == row.id).values(
+                    embedding=vector, embedding_dimensions=len(vector),
+                    embedding_model=_model_name()))
+            self.session.commit()
+            done += len(rows)
+        return done
 
     def _document_names(self, document_ids: set[Any]) -> dict[Any, str]:
         from si.db import Document
@@ -234,6 +296,12 @@ class RAGService:
         vector = vectors[0]
         self._validate_vector(vector)
         candidates = max(limit * 4, 20)
+        # Vectors of different models are not comparable. Skipped chunks are still found by
+        # keyword until they are re-embedded.
+        comparable = and_(
+            Chunk.embedding_dimensions == len(vector),
+            or_(Chunk.embedding_model == _model_name(), Chunk.embedding_model.is_(None)),
+        )
         if self.session.get_bind().dialect.name == "postgresql":
             from pgvector.sqlalchemy import Vector
             # Separate indexed rankings; combine with RRF rather than adding
@@ -243,11 +311,11 @@ class RAGService:
                 .where(
                     Chunk.project_id == project_id,
                     Chunk.collection_id.in_(collection_ids),
+                    comparable,
                 )
-                .order_by(cast(Chunk.embedding, Vector(64)).cosine_distance(vector))
+                .order_by(cast(Chunk.embedding, Vector(len(vector))).cosine_distance(vector))
                 .limit(candidates)
             ).all()
-            from sqlalchemy import func
 
             tsquery = func.plainto_tsquery("english", query)
             document = func.to_tsvector("english", Chunk.text)
@@ -287,7 +355,10 @@ class RAGService:
             def lexical_score(row: Any) -> int:
                 return sum(row.text.lower().count(term) for term in terms)
 
-            semantic = sorted(rows, key=cosine, reverse=True)[:candidates]
+            semantic = sorted((
+                row for row in rows if row.embedding_dimensions == len(vector)
+                and row.embedding_model in (None, _model_name())
+            ), key=cosine, reverse=True)[:candidates]
             lexical = sorted(
                 (row for row in rows if lexical_score(row)), key=lexical_score, reverse=True
             )[:candidates]

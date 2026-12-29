@@ -30,7 +30,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.types import Scope
 
 from alembic import command
-from si import events, otel, sso
+from si import events, otel, sso, stats
 from si.auth import audit, bootstrap, hash_key, issue_key, require_admin, require_key
 from si.browser import BrowserClient, BrowserError, BrowserSessionNotFound
 from si.browser import parse_actions as parse_browser_actions
@@ -442,14 +442,22 @@ def collection_detail(session: Session, item: Collection) -> dict[str, Any]:
     def count(model: Any) -> int:
         return session.scalar(
             select(func.count()).select_from(model).where(model.collection_id == item.id)) or 0
-    return {**serialize(item), "chunks": count(Chunk), "documents": count(Document)}
+    from si.rag import stale_condition
+    stale = session.scalar(select(func.count()).select_from(Chunk).where(
+        Chunk.collection_id == item.id, stale_condition())) or 0
+    return {**serialize(item), "chunks": count(Chunk), "documents": count(Document),
+            "stale_chunks": stale}
 
 
 @app.get("/v1/collections")
 def collections(session: DB, key: Key):
     chunks = counts_by_collection(session, Chunk, key.project_id)
     documents = counts_by_collection(session, Document, key.project_id)
-    return [{**item, "chunks": chunks.get(item["id"], 0),
+    from si.rag import stale_condition
+    stale = {collection: count for collection, count in session.execute(
+        select(Chunk.collection_id, func.count()).where(
+            Chunk.project_id == key.project_id, stale_condition()).group_by(Chunk.collection_id))}
+    return [{**item, "stale_chunks": stale.get(item["id"], 0), "chunks": chunks.get(item["id"], 0),
              "documents": documents.get(item["id"], 0)}
             for item in list_owned(session, Collection, key.project_id)]
 
@@ -496,6 +504,27 @@ def delete_collection(collection_id: str, session: DB, key: Key):
     session.delete(item)
     audit(session, key, "collection.delete", item.id)
     session.commit()
+
+
+@app.post("/v1/collections/{collection_id}/reembed")
+async def reembed_collection(
+    collection_id: str, session: DB, key: Key, redis: RedisDep,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 256,
+):
+    """Embed chunks of another model again; repeat until ``remaining`` is 0."""
+    from si.agents.runtime import ProjectGateway
+    from si.rag import RAGService, stale_condition
+    owned(session, Collection, collection_id, key.project_id)
+    try:
+        done = await RAGService(session, ProjectGateway(session, key.project_id, redis)).reembed(
+            key.project_id, collection_id, limit)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    remaining = session.scalar(select(func.count()).select_from(Chunk).where(
+        Chunk.collection_id == collection_id, stale_condition())) or 0
+    audit(session, key, "collection.reembed", collection_id)
+    session.commit()
+    return {"reembedded": done, "remaining": remaining}
 
 
 @app.get("/v1/collections/{collection_id}/documents")
@@ -1675,20 +1704,54 @@ def experiment_outcome(experiment_id: str, exposure_id: str, body: ExposureOutco
 
 
 @app.get("/v1/experiments/{experiment_id}/results")
-def experiment_results(experiment_id: str, session: DB, key: Key):
+def experiment_results(
+    experiment_id: str,
+    session: DB,
+    key: Key,
+    min_samples: Annotated[int, Query(ge=stats.MIN_SAMPLES, le=1_000_000)] = stats.MIN_SAMPLES,
+    minimum_effect: Annotated[float, Query(gt=0, le=1)] = 0.05,
+):
+    """Averages per variant and whether their differences are statistically significant."""
     item = owned(session, Experiment, experiment_id, key.project_id)
-    rows = {variant: (exposures, scored, average) for variant, exposures, scored, average in
-            session.execute(
-                select(ExperimentExposure.variant, func.count(), func.count(ExperimentExposure.score),
-                       func.avg(ExperimentExposure.score))
-                .where(ExperimentExposure.experiment_id == item.id)
-                .group_by(ExperimentExposure.variant))}
+    exposures: dict[str, int] = {}
+    scored: dict[str, int] = {}
+    versions: dict[str, int] = {}
+    averages: dict[str, float] = {}
+    for variant, total, with_score, distinct, average in session.execute(
+            select(ExperimentExposure.variant, func.count(), func.count(ExperimentExposure.score),
+                   func.count(ExperimentExposure.version.distinct()),
+                   func.avg(ExperimentExposure.score))
+            .where(ExperimentExposure.experiment_id == item.id)
+            .group_by(ExperimentExposure.variant)):
+        exposures[variant], scored[variant], versions[variant] = total, with_score, distinct
+        if average is not None:
+            averages[variant] = float(average)
+    # The subject is the independent unit: one that saw several versions counts once.
+    scores: dict[str, list[float]] = {variant["name"]: [] for variant in item.variants}
+    for name, average in session.execute(
+            select(ExperimentExposure.variant, func.avg(ExperimentExposure.score))
+            .where(ExperimentExposure.experiment_id == item.id,
+                   ExperimentExposure.score.is_not(None))
+            .group_by(ExperimentExposure.variant, ExperimentExposure.subject)):
+        if name in scores:
+            scores[name].append(float(average))
     variants = []
     for variant in item.variants:
-        exposures, scored, average = rows.get(variant["name"], (0, 0, None))
-        variants.append({**variant, "exposures": exposures, "scored": scored,
-                         "average_score": round(float(average), 4) if average is not None else None})
-    return {"experiment": serialize(item), "variants": variants}
+        name = variant["name"]
+        interval = stats.mean_interval(stats.Sample.of(scores[name]))
+        variants.append({
+            **variant, "exposures": exposures.get(name, 0), "scored": scored.get(name, 0),
+            "average_score": round(averages[name], 4) if name in averages else None,
+            "scored_subjects": len(scores[name]),
+            "confidence_interval": [round(value, 4) for value in interval] if interval else None})
+    significance = stats.analyze(scores, min_samples=min_samples, minimum_effect=minimum_effect)
+    if any(scored.get(name, 0) < count for name, count in exposures.items()):
+        significance["caveats"].append("Some exposures have no outcome. If missing outcomes "
+                                       "differ between variants, the comparison is biased.")
+    if any(count > 1 for count in versions.values()):
+        significance["caveats"].append("A variant's label moved during the experiment, so its "
+                                       "scores mix several prompt versions.")
+    return {"experiment": serialize(item), "variants": variants, "significance": significance}
 
 
 # Webhooks and alerts.

@@ -93,6 +93,10 @@ class Document(Base, Scoped):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+# Length of the built-in mock vectors, and of every vector stored before migration 0014.
+LOCAL_DIMENSIONS = 64
+
+
 class Chunk(Base, Scoped):
     __tablename__ = "chunks"
     collection_id: Mapped[str] = mapped_column(ForeignKey("collections.id"), index=True)
@@ -101,7 +105,11 @@ class Chunk(Base, Scoped):
         ForeignKey("documents.id"), nullable=True, index=True
     )
     text: Mapped[str] = mapped_column(Text)
-    embedding: Mapped[Any] = mapped_column(JSON().with_variant(Vector(64), "postgresql"))
+    # Vectors of any length share this column; searches only compare those of the current model.
+    embedding: Mapped[Any] = mapped_column(JSON().with_variant(Vector(), "postgresql"))
+    embedding_dimensions: Mapped[int] = mapped_column(Integer, default=LOCAL_DIMENSIONS)
+    # Null for chunks embedded before models were recorded (migration 0014).
+    embedding_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
 
 class Memory(Base, Scoped):

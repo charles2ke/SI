@@ -202,3 +202,67 @@ def test_rag_http_api_ingest_search(client, redis):
     assert found.json()[0]["document_id"] == document["id"]
     assert found.json()[0]["document_name"] == "notes.txt"
     assert redis.usage[0] > 0
+
+
+class Sized:
+    """An embedding model whose vectors have the given length."""
+
+    def __init__(self, size):
+        self.size = size
+
+    async def embed(self, texts):
+        return [[1.0 if "fruit" in text or "Apple" in text else -1.0, *([0.1] * (self.size - 1))]
+                for text in texts]
+
+
+async def test_changing_the_model_degrades_to_keywords_until_reembedded(
+        client, database, rag, monkeypatch):
+    await rag.ingest("test-one", "documents", "a.txt", b"Apple harvest")
+    await rag.ingest("test-one", "documents", "b.txt", b"Submarine cables")
+    path = "/v1/collections/documents"
+    assert client.get(path).json()["stale_chunks"] == 0
+
+    monkeypatch.setenv("EMBEDDING_MODEL", "openai:text-embedding-3-small")
+    monkeypatch.delenv("EMBEDDING_DIMENSIONS", raising=False)
+    rag.gateway = Sized(1536)
+    assert client.get(path).json()["stale_chunks"] == 2
+    assert client.get("/v1/collections").json()[0]["stale_chunks"] == 2
+    assert await rag.search("test-one", ["documents"], "fruit") == []
+    assert [hit["text"] for hit in await rag.search("test-one", ["documents"], "Submarine")] == [
+        "Submarine cables"]
+
+    # New documents of the new length live next to the old ones.
+    await rag.ingest("test-one", "documents", "c.txt", b"Apple pie")
+    assert [hit["text"] for hit in await rag.search("test-one", ["documents"], "fruit")] == ["Apple pie"]
+
+    assert await rag.reembed("test-one", "documents", limit=1) == 1
+    assert client.get(path).json()["stale_chunks"] == 1
+    assert await rag.reembed("test-one", "documents") == 1
+    assert await rag.reembed("test-one", "documents") == 0
+    assert client.get(path).json()["stale_chunks"] == 0
+    hits = await rag.search("test-one", ["documents"], "fruit")
+    assert len(hits) == 3 and hits[-1]["text"] == "Submarine cables"
+    with pytest.raises(ValueError, match="project"):
+        await rag.reembed("test-two", "documents")
+
+
+async def test_reembed_endpoint_and_command(client, database, rag, monkeypatch, redis):
+    from si.reembed import reembed
+
+    await rag.ingest("test-one", "documents", "a.txt", b"Apple harvest")
+    with database() as session:
+        # As if another model had produced the vectors before the project returned to the mock.
+        session.scalar(select(Chunk)).embedding_model = "openai:old"
+        session.commit()
+    path = "/v1/collections/documents/reembed"
+    assert client.post(path, headers={"x-api-key": "viewer"}).status_code == 403
+    assert client.post(path, headers={"x-api-key": "other"}).status_code == 404
+    assert client.post(path).json() == {"reembedded": 1, "remaining": 0}
+    with database() as session:
+        chunk = session.scalar(select(Chunk))
+        assert (chunk.embedding_model, chunk.embedding_dimensions) == ("local-hash", 64)
+        chunk.embedding_model = "openai:old"
+        session.commit()
+    assert await reembed(database, redis, project="test-two") == 0
+    assert await reembed(database, redis) == 1
+    assert await reembed(database, redis) == 0
