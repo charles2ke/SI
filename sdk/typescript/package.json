@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": "Typed SI client for Node, Next.js servers and other fetch runtimes.",
-  "license": "Apache-2.0",
+  "license": "AGPL-3.0",
   "engines": {
     "node": ">=22.6.0"
   },

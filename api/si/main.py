@@ -2257,7 +2257,13 @@ def update_webhook(webhook_id: str, body: WebhookPatch, session: DB, key: Admin)
 
 @app.delete("/v1/webhooks/{webhook_id}", status_code=204)
 def delete_webhook(webhook_id: str, session: DB, key: Admin):
-    hook = owned(session, Webhook, webhook_id, key.project_id)
+    hook = session.scalar(select(Webhook).where(
+        Webhook.id == webhook_id, Webhook.project_id == key.project_id,
+    ).with_for_update())
+    if hook is None:
+        raise HTTPException(404, "Resource not found")
+    # Lock the webhook before its deliveries, matching attempt_delivery's lock order and
+    # preventing concurrent inserts from passing the deliveries' webhook foreign key.
     session.execute(delete(WebhookDelivery).where(WebhookDelivery.webhook_id == hook.id))
     session.delete(hook)
     audit(session, key, "webhook.delete", hook.id)

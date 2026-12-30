@@ -12,6 +12,12 @@ from si.quotas import get_redis
 from si.retention import purge
 
 
+# arq applies this timeout to both the queued and cron delivery jobs.
+JOB_TIMEOUT = 300
+# Leave time after cancellation for the job to unwind before the lock can expire.
+WEBHOOK_LOCK_TTL = JOB_TIMEOUT + 60
+
+
 async def execute_agent(ctx, run_id: str):
     from si.agents import execute_run
 
@@ -50,7 +56,7 @@ async def deliver_webhooks(ctx):
 
     token = new_id()
     lock = "si:webhook-delivery-lock"
-    if not await ctx["redis"].set(lock, token, ex=150, nx=True):
+    if not await ctx["redis"].set(lock, token, ex=WEBHOOK_LOCK_TTL, nx=True):
         return 0
     try:
         return await deliver_due(SessionLocal)
@@ -128,4 +134,4 @@ class WorkerSettings:
     on_shutdown = shutdown
     max_tries = 1
     # Keep above events.ONLINE_BUDGET to leave time for follow-up persistence.
-    job_timeout = 300
+    job_timeout = JOB_TIMEOUT
