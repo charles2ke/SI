@@ -113,8 +113,10 @@ export class SiClient {
     const key = options.apiKey ?? environment('SI_API_KEY');
     if (!key) throw new TypeError('Set SI_API_KEY or pass apiKey');
     this.#apiKey = key;
-    this.baseUrl = (options.baseUrl ?? environment('SI_API_URL') ?? 'http://localhost:8000')
-      .replace(/\/+$/, '');
+    const baseUrl = options.baseUrl ?? environment('SI_API_URL') ?? 'http://localhost:8000';
+    let end = baseUrl.length;
+    while (end > 0 && baseUrl[end - 1] === '/') end--;
+    this.baseUrl = baseUrl.slice(0, end);
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
   }

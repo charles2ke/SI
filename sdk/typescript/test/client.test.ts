@@ -24,6 +24,26 @@ function chunked(parts: Uint8Array[]): Response {
   }));
 }
 
+test('removes only trailing slashes from the base URL', async () => {
+  for (const [baseUrl, expected] of [
+    ['http://si.test', 'http://si.test'],
+    ['http://si.test///', 'http://si.test'],
+    ['///', ''],
+    ['', ''],
+    [`http://si.test/${'/'.repeat(100_000)}path///`, `http://si.test/${'/'.repeat(100_000)}path`],
+  ]) {
+    assert.equal(new SiClient({ baseUrl, apiKey: 'key' }).baseUrl, expected);
+  }
+  const si = new SiClient({
+    baseUrl: 'http://si.test///', apiKey: 'key',
+    fetch: async (input) => {
+      assert.equal(String(input), 'http://si.test/v1/me');
+      return Response.json({});
+    },
+  });
+  await si.me();
+});
+
 test('parses streams split at any byte', async () => {
   const bytes = new TextEncoder().encode(
     'data: {"choices":[{"delta":{"content":"hé"}}]}\r\n\r\n: heartbeat\n\n' +
