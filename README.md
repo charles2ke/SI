@@ -547,6 +547,9 @@ aren't supported.
 
 ## Production deployment
 
+Upgrades from before run leases require draining old executors before migration or
+recovery; follow the [upgrade procedure](docs/getting-started.md#upgrading-from-before-run-leases).
+
 Set `SI_ENV=production`. The API and worker then refuse to start unless
 `SI_BOOTSTRAP_KEY` and `SI_KEY_HASH_SECRET` are different secrets of at least 16
 characters (not the demo key), `SI_ENABLE_PYTHON_TOOL` is off, and, when

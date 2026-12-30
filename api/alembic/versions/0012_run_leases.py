@@ -16,7 +16,7 @@ def upgrade() -> None:
     op.add_column(
         "runs", sa.Column("lease_expires_at", sa.DateTime(timezone=True), nullable=True)
     )
-    # Executors from the previous release do not renew leases; give their runs time to finish.
+    # This grace covers only runs already active at migration; old executors must be drained.
     runs = sa.table("runs", sa.column("status", sa.String),
                     sa.column("lease_expires_at", sa.DateTime(timezone=True)))
     op.execute(runs.update().where(runs.c.status.in_(["running", "cancelling"])).values(

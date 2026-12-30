@@ -23,6 +23,20 @@ If the API stops while executing a run itself (`background: false` or an approva
 the run stays `running` or `cancelling` until the worker restarts and recovers it.
 Use `docker compose down` to stop without deleting persisted data.
 
+## Upgrading from before run leases
+
+Before upgrading a deployment whose database has not applied migration `0012_run_leases`,
+pause API traffic, including run submissions, approvals, resumes and evaluations. Stop old
+workers from claiming queued work, and drain in-flight runs, evaluations and tool calls on
+every old worker and API instance, including synchronous runs. Confirm those executors have
+stopped before starting any new worker or running the migration. Queued runs can remain queued.
+
+Start the new API to apply migrations, then start the new workers and resume traffic.
+Do not run old API or worker executors alongside the new recovery workers: old executors
+do not renew leases, and recovery can interrupt their runs while tools are still executing.
+The migration's ten-minute grace applies only to runs already active when it runs; it
+does not make a rolling upgrade safe.
+
 ## REST example
 
 ```sh
