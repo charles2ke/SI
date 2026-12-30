@@ -178,8 +178,10 @@ class Run(Base, Scoped):
         Index("ix_runs_project_created", "project_id", "created_at"),
         Index("ix_runs_recovery_status_lease", "status", "lease_expires_at", "created_at"),
         Index("ix_runs_followup_pending_created", "created_at",
-              postgresql_where=text("followup_processed IS FALSE"),
-              sqlite_where=text("followup_processed IS 0")),
+              postgresql_where=text(
+                  "followup_processed IS FALSE AND status IN ('completed', 'failed', 'interrupted')"),
+              sqlite_where=text(
+                  "followup_processed IS 0 AND status IN ('completed', 'failed', 'interrupted')")),
     )
     agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), index=True)
     session_id: Mapped[str | None] = mapped_column(String(200), nullable=True)

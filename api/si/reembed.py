@@ -3,6 +3,8 @@
 ``python -m si.reembed`` processes every project; ``--project ID`` limits it to one. It uses
 the stored text, so documents need not be uploaded again, and can be stopped and rerun. Rate
 limits and budgets of each project apply; rerun it when a project reaches one.
+Use ``--force`` to rebuild every chunk explicitly; after invalidation commits, resume an
+interrupted rebuild without ``--force``.
 """
 
 from __future__ import annotations
@@ -13,18 +15,26 @@ import json
 from collections.abc import Callable
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from .db import Chunk, Collection, SessionLocal
 from .rag import RAGService, stale_condition
 
 
 async def reembed(session_factory: Callable[[], Any], redis: Any = None,
-                  project: str | None = None) -> int:
+                  project: str | None = None, *, force: bool = False) -> int:
     from .agents.runtime import ProjectGateway
 
     total = 0
     with session_factory() as session:
+        if force:
+            invalidation = update(Chunk)
+            if project:
+                invalidation = invalidation.where(Chunk.project_id == project)
+            # Persist the entire rebuild scope before embedding, so a normal rerun can
+            # recover untouched collections as well as a partially completed one.
+            session.execute(invalidation.values(embedding_model="rag:force-rebuild"))
+            session.commit()
         statement = select(Collection.project_id, Collection.id, Collection.name).where(
             Collection.id.in_(select(Chunk.collection_id).where(stale_condition())))
         if project:
@@ -47,4 +57,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", help="only this project ID")
-    asyncio.run(reembed(SessionLocal, get_redis(), parser.parse_args().project))
+    parser.add_argument("--force", action="store_true",
+                        help="rebuild every chunk, even chunks not detected as stale")
+    args = parser.parse_args()
+    asyncio.run(reembed(SessionLocal, get_redis(), args.project, force=args.force))

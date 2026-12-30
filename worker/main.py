@@ -3,12 +3,13 @@ from datetime import timedelta
 
 from arq.connections import RedisSettings
 from arq.cron import cron
+from sqlalchemy import bindparam, or_, select
+
 from si.agents import recover_runs, release_browser, run_finished
 from si.config import settings
 from si.db import Run, SessionLocal, new_id, now
 from si.quotas import get_redis
 from si.retention import purge
-from sqlalchemy import or_, select
 
 
 async def execute_agent(ctx, run_id: str):
@@ -88,7 +89,10 @@ async def recover(ctx):
     with SessionLocal() as session:
         retry_before = now() - timedelta(minutes=5)
         pending = session.scalars(select(Run).where(
-            Run.status.in_(("completed", "failed", "interrupted")),
+            # SQLite must see the fixed statuses to use the matching partial index.
+            Run.status.in_(bindparam(
+                "followup_statuses", ("completed", "failed", "interrupted"),
+                expanding=True, literal_execute=True)),
             Run.followup_processed.is_(False),
             or_(Run.followup_attempted_at.is_(None),
                 Run.followup_attempted_at < retry_before),

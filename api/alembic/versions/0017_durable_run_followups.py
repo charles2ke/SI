@@ -18,6 +18,8 @@ def upgrade() -> None:
     op.add_column(
         "runs", sa.Column("followup_attempted_at", sa.DateTime(timezone=True), nullable=True)
     )
+    # Pending process_run jobs must be drained by old workers before this migration.
+    # Replaying all historical terminal runs would duplicate evaluations and notifications.
     op.execute(sa.text(
         "UPDATE runs SET followup_processed = "
         "CASE WHEN status IN ('completed', 'failed', 'interrupted', 'cancelled') "

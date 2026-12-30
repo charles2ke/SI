@@ -1919,7 +1919,7 @@ def automations(session: DB, key: Key):
 @app.post("/v1/automations", status_code=201,
           responses=responses.returns(responses.Automation, 201))
 def create_automation(body: AutomationCreate, session: DB, key: Key):
-    if body.agent_id:
+    if body.agent_id is not None:
         owned(session, Agent, body.agent_id, key.project_id)
     target = AnnotationQueue if body.action == "annotation_queue" else Dataset
     # Hold the target so it cannot be deleted before the rule that names it is stored.

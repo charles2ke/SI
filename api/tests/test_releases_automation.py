@@ -215,6 +215,7 @@ def test_failed_runs_are_routed_once(client, database, queued):
     assert client.post("/v1/automations", json=to_queue, headers=OTHER).status_code == 404
     assert client.post("/v1/automations", json={
         **to_queue, "target_id": dataset["id"]}).status_code == 404
+    assert client.post("/v1/automations", json={**to_queue, "agent_id": ""}).status_code == 404
     rule = client.post("/v1/automations", json=to_queue).json()
     client.post("/v1/automations", json={
         **base, "action": "dataset", "target_id": dataset["id"], "agent_id": agent["id"]})

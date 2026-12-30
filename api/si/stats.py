@@ -90,14 +90,20 @@ def mean_interval(sample: Sample) -> tuple[float, float] | None:
 
 
 def recommended_samples(samples: Sequence[Sample], minimum_effect: float) -> int | None:
-    """Scored subjects per variant needed to detect `minimum_effect`; None without data."""
+    """Scored subjects per variant needed to detect `minimum_effect`, if representable."""
     variances = [sample.variance for sample in samples if sample.count > 1]
     if not variances or not max(variances):
         return None
     comparisons = max(1, len(samples) * (len(samples) - 1) // 2)
     normal = NormalDist()
     factor = (normal.inv_cdf(1 - (1 - CONFIDENCE) / comparisons / 2) + normal.inv_cdf(POWER)) ** 2
-    return max(MIN_SAMPLES, math.ceil(2 * factor * max(variances) / minimum_effect**2))
+    denominator = minimum_effect**2
+    if not denominator:
+        return None
+    estimate = 2 * factor * max(variances) / denominator
+    if not math.isfinite(estimate):
+        return None
+    return max(MIN_SAMPLES, math.ceil(estimate))
 
 
 def compare(baseline: Sample, other: Sample, comparisons: int) -> dict[str, Any]:

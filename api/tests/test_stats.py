@@ -61,6 +61,8 @@ def test_recommended_samples():
     samples = [stats.Sample(100, 0.5, 0.25)] * 2
     assert stats.recommended_samples(samples, 0.1) == 393
     assert stats.recommended_samples([stats.Sample.of([])] * 2, 0.1) is None
+    for effect in (1e-160, 1e-200, 5e-324):
+        assert stats.recommended_samples(samples, effect) is None
 
 
 def test_results_count_subjects_and_report_caveats(client, database):
@@ -93,3 +95,7 @@ def test_results_count_subjects_and_report_caveats(client, database):
     assert "no outcome" in text and "several prompt versions" in text
     assert client.get(path, params={"min_samples": 50}).json()["significance"]["winner"] is None
     assert client.get(path, params={"min_samples": 5}).status_code == 422
+    for effect in ("1e-160", "1e-200", "5e-324"):
+        response = client.get(path, params={"minimum_effect": effect})
+        assert response.status_code == 200
+        assert response.json()["significance"]["recommended_samples"] is None

@@ -499,12 +499,21 @@ Vectors of any size are stored with the model that made them, so changing `EMBED
 
 ```sh
 docker compose exec worker python -m si.reembed   # every project; --project ID for one
+docker compose exec worker python -m si.reembed --force  # rebuild every chunk
 ```
 
 You can also use **Knowledge**, or `si collection reembed`. Calls count against project budgets.
 Re-embedding is serialized per collection. File-backed SQLite keeps lock files beside the
 database; its directory must be writable and support file locking. Do not remove active lock files.
 PostgreSQL re-embedding uses a separate connection for its advisory lock.
+Use `python -m si.reembed --force` to rebuild every chunk explicitly. This is required after
+replacing a compatible endpoint under the same model name and dimensions, or after a native
+dimension change: these configurations cannot always be distinguished from stored configuration.
+Run a forced rebuild as maintenance: restart API and workers with the new embedding settings,
+drain other re-embedding jobs, and pause ingestion, retrieval and document writes until it
+finishes. Once the initial invalidation commits, rerun without `--force` to resume stale
+chunks in bounded batches. If interrupted before that commit, or unsure whether it committed,
+rerun with `--force`; this safely restarts the rebuild but may repeat completed work.
 Until a passage is re-embedded, only keyword search finds it. If you already used an
 `EMBEDDING_MODEL` before this version, its vectors have 64 dimensions: re-embed, or set
 `EMBEDDING_DIMENSIONS=64`.
@@ -549,6 +558,9 @@ aren't supported.
 
 Upgrades from before run leases require draining old executors before migration or
 recovery; follow the [upgrade procedure](docs/getting-started.md#upgrading-from-before-run-leases).
+Upgrades from before durable follow-ups must also
+[drain old follow-up jobs](docs/getting-started.md#upgrading-from-before-durable-follow-ups)
+before migration `0017_durable_run_followups`.
 
 Set `SI_ENV=production`. The API and worker then refuse to start unless
 `SI_BOOTSTRAP_KEY` and `SI_KEY_HASH_SECRET` are different secrets of at least 16

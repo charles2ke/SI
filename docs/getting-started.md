@@ -37,6 +37,22 @@ do not renew leases, and recovery can interrupt their runs while tools are still
 The migration's ten-minute grace applies only to runs already active when it runs; it
 does not make a rolling upgrade safe.
 
+## Upgrading from before durable follow-ups
+
+Before applying migration `0017_durable_run_followups`, pause API traffic and drain
+queued and in-flight run executions and evaluations on the old API and workers first,
+so they cannot enqueue more follow-up work. Keep old workers
+available until every queued, deferred, retrying and in-flight `process_run` job has
+successfully finished its online evaluations, automation routing and webhook persistence.
+Verify that none of those jobs remain before stopping the old workers and starting the
+new API to migrate. Do not upgrade while a follow-up is unfinished or failing.
+
+The migration marks existing terminal runs processed to avoid replaying historical
+evaluations and notifications. It cannot determine which Redis jobs are still pending;
+new workers skip jobs for those processed runs, and recovery cannot reconstruct them.
+Draining run executions alone is therefore insufficient. Persisted webhook deliveries
+can remain pending: the new delivery worker continues sending them after upgrade.
+
 ## REST example
 
 ```sh

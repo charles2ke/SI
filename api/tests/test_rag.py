@@ -9,6 +9,7 @@ import httpx2
 import pytest
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import TimeoutError as SQLAlchemyPoolTimeout
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -277,6 +278,58 @@ async def test_clearing_embedding_dimensions_marks_old_vectors_stale(rag, monkey
         stale_condition())) == 0
 
 
+async def test_compatible_endpoint_change_requires_forced_rebuild(
+        rag, database, redis, monkeypatch):
+    from si.reembed import reembed
+
+    monkeypatch.setenv("EMBEDDING_MODEL", "compatible:same-model")
+    monkeypatch.setenv("EMBEDDING_DIMENSIONS", "64")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "https://endpoint-a.example/v1")
+    rag.gateway = Sized(64)
+    await rag.ingest("test-one", "documents", "a.txt", b"Apple harvest")
+    chunk = rag.session.scalar(select(Chunk))
+    first_identity = chunk.embedding_model
+
+    monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "https://endpoint-b.example/v1")
+    assert rag.session.scalar(select(func.count()).select_from(Chunk).where(
+        stale_condition())) == 0
+    rag.session.commit()
+
+    async def replacement(self, texts):
+        return [[0.0, 1.0, *([0.0] * 62)] for _ in texts]
+
+    monkeypatch.setattr("si.agents.runtime.ProjectGateway.embed", replacement)
+    assert await reembed(database, redis, project="test-one", force=True) == 1
+    rag.session.expire_all()
+    assert chunk.embedding_model == first_identity
+    assert list(chunk.embedding) == [0.0, 1.0, *([0.0] * 62)]
+    assert rag.session.scalar(select(func.count()).select_from(Chunk).where(
+        stale_condition())) == 0
+
+
+async def test_native_dimension_change_requires_forced_rebuild(
+        rag, database, redis, monkeypatch):
+    from si.reembed import reembed
+
+    monkeypatch.setenv("EMBEDDING_MODEL", "compatible:same-model")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "https://endpoint-a.example/v1")
+    monkeypatch.delenv("EMBEDDING_DIMENSIONS", raising=False)
+    rag.gateway = Sized(64)
+    await rag.ingest("test-one", "documents", "a.txt", b"Apple harvest")
+    chunk = rag.session.scalar(select(Chunk))
+
+    assert rag.session.scalar(select(func.count()).select_from(Chunk).where(
+        stale_condition())) == 0
+    rag.session.commit()
+    monkeypatch.setattr("si.agents.runtime.ProjectGateway.embed",
+                        lambda self, texts: Sized(128).embed(texts))
+    assert await reembed(database, redis, project="test-one", force=True) == 1
+    rag.session.expire_all()
+    assert chunk.embedding_dimensions == 128
+    assert rag.session.scalar(select(func.count()).select_from(Chunk).where(
+        stale_condition())) == 0
+
+
 async def test_native_dimensions_do_not_mark_current_vectors_stale(rag, monkeypatch):
     monkeypatch.setenv("EMBEDDING_MODEL", "openai:text-embedding-3-small")
     monkeypatch.delenv("EMBEDDING_DIMENSIONS", raising=False)
@@ -349,6 +402,61 @@ async def test_reembed_endpoint_and_command(client, database, rag, monkeypatch, 
     assert await reembed(database, redis, project="test-two") == 0
     assert await reembed(database, redis) == 1
     assert await reembed(database, redis) == 0
+    assert await reembed(database, redis, force=True) == 1
+    assert await reembed(database, redis) == 0
+
+
+async def test_interrupted_forced_reembed_resumes_every_collection(database, redis, monkeypatch):
+    from si.reembed import reembed
+
+    with database() as session:
+        for project_id, collection_id in (
+                ("test-one", "first"), ("test-one", "second"), ("test-two", "other")):
+            session.add(Collection(id=collection_id, project_id=project_id, name=collection_id))
+            session.flush()
+            session.add(Chunk(
+                project_id=project_id, collection_id=collection_id, text=collection_id,
+                embedding=[0.0] * 64, embedding_dimensions=64, embedding_model="local-hash",
+            ))
+        session.commit()
+
+    def markers():
+        with database() as session:
+            return dict(session.execute(select(Chunk.collection_id, Chunk.embedding_model)).all())
+
+    async def fail(self, texts):
+        raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("si.agents.runtime.ProjectGateway.embed", fail)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            await reembed(database, redis, project="test-one", force=True)
+    assert markers() == {"first": "rag:force-rebuild", "second": "rag:force-rebuild",
+                         "other": "local-hash"}
+    assert await reembed(database, redis, project="test-one") == 2
+    assert markers() == dict.fromkeys(("first", "second", "other"), "local-hash")
+
+
+async def test_forced_reembed_over_256_chunks_resumes_through_normal_stale_batches(
+        database, rag, redis):
+    from si.reembed import reembed
+
+    with database() as session:
+        for index in range(300):
+            session.add(Chunk(
+                project_id="test-one",
+                collection_id="documents",
+                text=f"chunk {index}",
+                embedding=[0.0] * 64,
+                embedding_dimensions=64,
+                embedding_model="local-hash",
+            ))
+        session.commit()
+
+    assert await reembed(database, redis, force=True) == 300
+    with database() as session:
+        stale = session.scalar(select(func.count()).select_from(Chunk).where(stale_condition()))
+        assert stale == 0
 
 
 async def test_reembed_command_releases_noop_read_before_next_collection(monkeypatch):
@@ -574,9 +682,105 @@ async def test_file_backed_sqlite_concurrent_reembedding_serializes_gateway_comm
 
 
 @pytest.mark.asyncio
+async def test_postgres_reembed_lock_pool_wait_retries_without_retaining_connection(monkeypatch):
+    engines = {}
+    monkeypatch.setattr("si.rag._POSTGRES_REEMBED_LOCK_ENGINES", engines)
+    connect_calls = 0
+    engine_kwargs = []
+
+    class Result:
+        def scalar_one(self):
+            return True
+
+    class Connection:
+        def execute(self, statement, params=None):
+            return Result()
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    connection = Connection()
+
+    class LockEngine:
+        def connect(self):
+            nonlocal connect_calls
+            connect_calls += 1
+            if connect_calls == 1:
+                raise SQLAlchemyPoolTimeout("bounded lock pool is busy")
+            return connection
+
+    lock_engine = LockEngine()
+
+    class Bind:
+        dialect = SimpleNamespace(name="postgresql")
+        url = "postgresql+psycopg://localhost/db"
+
+    bind = Bind()
+
+    def create_engine(*args, **kwargs):
+        engine_kwargs.append(kwargs)
+        return lock_engine
+
+    monkeypatch.setattr("si.rag.create_engine", create_engine)
+    sleeps = []
+
+    async def sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr("si.rag.asyncio.sleep", sleep)
+    session = SimpleNamespace(get_bind=lambda: bind)
+
+    async with _reembed_lock(session, "project", "collection"):
+        pass
+    async with _reembed_lock(session, "project", "another-collection"):
+        pass
+
+    assert connect_calls == 3
+    assert sleeps == [0.05]
+    assert engine_kwargs == [{
+        "pool_size": 1,
+        "max_overflow": 0,
+        "pool_timeout": 0,
+        "pool_pre_ping": True,
+    }]
+    assert len(engines) == 1
+
+
+@pytest.mark.asyncio
+async def test_postgres_reembed_lock_pool_wait_is_cancellable(monkeypatch):
+    monkeypatch.setattr("si.rag._POSTGRES_REEMBED_LOCK_ENGINES", {})
+
+    class LockEngine:
+        def connect(self):
+            raise SQLAlchemyPoolTimeout("bounded lock pool is busy")
+
+    class Bind:
+        dialect = SimpleNamespace(name="postgresql")
+        url = "postgresql+psycopg://localhost/db"
+
+    bind = Bind()
+    monkeypatch.setattr("si.rag.create_engine", lambda *args, **kwargs: LockEngine())
+
+    async def cancelled_sleep(delay):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("si.rag.asyncio.sleep", cancelled_sleep)
+    session = SimpleNamespace(get_bind=lambda: bind)
+
+    with pytest.raises(asyncio.CancelledError):
+        async with _reembed_lock(session, "project", "collection"):
+            raise AssertionError("pool wait should not acquire or enter the lock body")
+
+
+@pytest.mark.asyncio
 async def test_postgres_reembed_lock_survives_gateway_commit(monkeypatch):
+    monkeypatch.setattr("si.rag._POSTGRES_REEMBED_LOCK_ENGINES", {})
     statements = []
     connection_events = []
+    engine_kwargs = []
 
     class Result:
         def scalar_one(self):
@@ -622,18 +826,70 @@ async def test_postgres_reembed_lock_survives_gateway_commit(monkeypatch):
             connection_events.append("gateway-commit")
 
     bind = Bind()
-    monkeypatch.setattr("si.rag.create_engine", lambda *args, **kwargs: lock_engine)
+    def create_engine(*args, **kwargs):
+        engine_kwargs.append(kwargs)
+        return lock_engine
+
+    monkeypatch.setattr("si.rag.create_engine", create_engine)
     async with _reembed_lock(Session(), "project", "collection"):
         Session().commit()
 
     assert any("pg_try_advisory_xact_lock" in statement for statement in statements)
     assert "pg_advisory_lock(" not in " ".join(statements)
+    assert engine_kwargs == [{
+        "pool_size": 1,
+        "max_overflow": 0,
+        "pool_timeout": 0,
+        "pool_pre_ping": True,
+    }]
     assert connection_events.index("gateway-commit") < connection_events.index("lock-rollback")
     assert connection_events.index("lock-rollback") < connection_events.index("close")
 
 
 @pytest.mark.asyncio
+async def test_postgres_reembed_lock_cleanup_error_invalidate_and_close(monkeypatch):
+    monkeypatch.setattr("si.rag._POSTGRES_REEMBED_LOCK_ENGINES", {})
+    events = []
+
+    class Result:
+        def scalar_one(self):
+            return True
+
+    class Connection:
+        def execute(self, statement, params=None):
+            return Result()
+
+        def rollback(self):
+            raise RuntimeError("rollback failed")
+
+        def invalidate(self):
+            events.append("invalidate")
+
+        def close(self):
+            events.append("close")
+
+    class LockEngine:
+        def connect(self):
+            return Connection()
+
+    class Bind:
+        dialect = SimpleNamespace(name="postgresql")
+        url = "postgresql+psycopg://localhost/db"
+
+    bind = Bind()
+    monkeypatch.setattr("si.rag.create_engine", lambda *args, **kwargs: LockEngine())
+    session = SimpleNamespace(get_bind=lambda: bind)
+
+    with pytest.raises(RuntimeError, match="rollback failed"):
+        async with _reembed_lock(session, "project", "collection"):
+            pass
+
+    assert events == ["invalidate", "close"]
+
+
+@pytest.mark.asyncio
 async def test_postgres_reembed_lock_is_released_on_cancellation(monkeypatch):
+    monkeypatch.setattr("si.rag._POSTGRES_REEMBED_LOCK_ENGINES", {})
     statements = []
     connection_events = []
 
@@ -684,7 +940,7 @@ async def test_postgres_reembed_lock_is_released_on_cancellation(monkeypatch):
             raise asyncio.CancelledError
 
     assert any("pg_try_advisory_xact_lock" in statement for statement in statements)
-    assert connection_events == ["lock-rollback", "close", "engine-dispose"]
+    assert connection_events == ["lock-rollback", "close"]
 
 
 @pytest.mark.asyncio

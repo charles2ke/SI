@@ -19,7 +19,8 @@ from typing import Any
 from typing import cast as type_cast
 
 from sqlalchemy import and_, cast, create_engine, func, or_, select, text, update
-from sqlalchemy.pool import NullPool
+from sqlalchemy.engine import URL, Engine
+from sqlalchemy.exc import TimeoutError as SQLAlchemyPoolTimeout
 
 from .network import allowed_hosts, safe_fetch
 
@@ -36,6 +37,25 @@ _IN_MEMORY_REEMBED_LOCKS: weakref.WeakValueDictionary[
     tuple[Any, str, str], _LocalReembedMutex
 ] = weakref.WeakValueDictionary()
 _IN_MEMORY_REEMBED_LOCKS_GUARD = threading.Lock()
+
+_POSTGRES_REEMBED_LOCK_ENGINES: dict[URL, Engine] = {}
+_POSTGRES_REEMBED_LOCK_ENGINES_GUARD = threading.Lock()
+
+
+def _postgres_reembed_lock_engine(bind_url: URL) -> Engine:
+    """One connection per process is enough for an advisory lock; never use NullPool here."""
+    with _POSTGRES_REEMBED_LOCK_ENGINES_GUARD:
+        engine = _POSTGRES_REEMBED_LOCK_ENGINES.get(bind_url)
+        if engine is None:
+            engine = create_engine(
+                bind_url,
+                pool_size=1,
+                max_overflow=0,
+                pool_timeout=0,
+                pool_pre_ping=True,
+            )
+            _POSTGRES_REEMBED_LOCK_ENGINES[bind_url] = engine
+        return engine
 
 
 def _sqlite_reembed_lock_path(bind: Any, project_id: str, collection_id: str) -> Path | None:
@@ -122,8 +142,9 @@ async def _reembed_lock(session: Any, project_id: str, collection_id: str):
     bind = session.get_bind()
     if bind.dialect.name == "postgresql":
         # A transaction-scoped lock stays pinned to its backend through gateway commits and
-        # works with transaction-pooling PgBouncer.
-        lock_engine = create_engine(bind.url, poolclass=NullPool)
+        # works with transaction-pooling PgBouncer. This shared one-connection pool bounds
+        # lock waiters and leaves the application's separate pool headroom for ordinary work.
+        lock_engine = _postgres_reembed_lock_engine(bind.url)
         connection = None
         lock_key = int.from_bytes(
             hashlib.sha256(f"si:rag:reembed:{project_id}\0{collection_id}".encode())
@@ -133,7 +154,11 @@ async def _reembed_lock(session: Any, project_id: str, collection_id: str):
         )
         acquired = False
         try:
-            connection = lock_engine.connect()
+            while connection is None:
+                try:
+                    connection = lock_engine.connect()
+                except SQLAlchemyPoolTimeout:
+                    await asyncio.sleep(0.05)
             while not acquired:
                 acquired = bool(connection.execute(
                     text("SELECT pg_try_advisory_xact_lock(:lock_key)"),
@@ -152,11 +177,12 @@ async def _reembed_lock(session: Any, project_id: str, collection_id: str):
                     connection.invalidate()
                 raise
             finally:
-                try:
-                    if connection is not None:
+                if connection is not None:
+                    try:
                         connection.close()
-                finally:
-                    lock_engine.dispose()
+                    except BaseException:
+                        connection.invalidate()
+                        raise
         return
 
     if bind.dialect.name == "sqlite":
