@@ -32,6 +32,7 @@ from si.config import settings
 from si.db import (
     AlertRule,
     Audit,
+    AutomationRule,
     Feedback,
     OnlineEvalClaim,
     OnlineEvalRule,
@@ -364,14 +365,15 @@ def run_event(run: Run) -> tuple[str, str]:
     return event, str(uuid.uuid5(EVENT_NAMESPACE, f"{event}:{run.id}:{run.claim_id}"))
 
 
-def settle_failed_run(session: Session, run: Run) -> None:
+def settle_failed_run(session: Session, run: Run, *,
+                      prepared_rules: list[AutomationRule] | None = None) -> None:
     """Persist failure webhooks and automations in the transaction that settles a run."""
     if run.status not in FAILED:
         return
     event, event_id = run_event(run)
     queue_event(session, run.project_id, event, run_payload(run),
                 event_id=event_id, run_id=run.id)
-    automation.apply(session, run)
+    automation.apply(session, run, prepared_rules=prepared_rules)
 
 
 def _has_followup(session: Session, run: Run) -> bool:

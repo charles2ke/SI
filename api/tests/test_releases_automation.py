@@ -1,5 +1,8 @@
 import asyncio
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from types import SimpleNamespace
 
 import pytest
@@ -7,7 +10,7 @@ from sqlalchemy import event, func, select
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
 from si import automation, events
-from si.db import AutomationMatch, AutomationRule, EvalRun, Feedback, Run, new_id
+from si.db import AnnotationItem, AutomationMatch, AutomationRule, EvalRun, Feedback, Run, new_id
 from si.evals.compare import pairwise, regressions
 from si.evals.templates import TEMPLATES, retrieved_context
 
@@ -247,6 +250,69 @@ def test_failed_runs_are_routed_once(client, database, queued):
         assert session.scalar(select(func.count()).select_from(AutomationMatch)) == 0
 
 
+def test_recovery_locks_batch_destinations_before_routing(client, database):
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.orm import Session
+
+    from si.agents import recover_runs
+
+    agents = [make_agent(client), make_agent(client)]
+    queues = [client.post("/v1/annotation-queues", json={"name": name}).json()
+              for name in ("First", "Second")]
+    datasets = [client.post("/v1/datasets", json={
+        "name": name, "items": [{"input": "seed", "expected": None}]}).json()
+        for name in ("First", "Second")]
+    rules = []
+    for agent, queue, dataset in zip(agents, queues, datasets):
+        rules.append([
+            client.post("/v1/automations", json={
+                "name": "Failed", "trigger": "run_failed", "agent_id": agent["id"],
+                "action": action, "target_id": target["id"],
+            }).json()["id"]
+            for action, target in (("annotation_queue", queue), ("dataset", dataset))
+        ])
+    run_ids = [add_run(database, agent, "running") for agent in agents]
+    trace = []
+
+    def capture_lock(execute_state):
+        statement = execute_state.statement
+        if getattr(statement, "_for_update_arg", None) is not None:
+            trace.append(str(statement.compile(
+                dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})))
+
+    def capture_match(conn, cursor, statement, parameters, context, executemany):
+        if "insert into automation_matches" in statement.lower():
+            trace.append("match")
+
+    engine = database.kw["bind"]
+    event.listen(Session, "do_orm_execute", capture_lock)
+    event.listen(engine, "before_cursor_execute", capture_match)
+    try:
+        with database() as session:
+            settled, _ = recover_runs(session)
+            assert {run.id for run in settled} == set(run_ids)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_match)
+        event.remove(Session, "do_orm_execute", capture_lock)
+
+    before_match = trace[:trace.index("match")]
+    queue_locks = " ".join(sql for sql in before_match if "FROM annotation_queues" in sql)
+    dataset_locks = " ".join(sql for sql in before_match if "FROM datasets" in sql)
+    assert all(queue["id"] in queue_locks for queue in queues)
+    assert all(dataset["id"] in dataset_locks for dataset in datasets)
+    with database() as session:
+        for run_id, queue, expected_rules in zip(run_ids, queues, rules):
+            recovered = session.get(Run, run_id)
+            assert (recovered.status, recovered.followup_processed) == ("interrupted", True)
+            assert set(session.scalars(select(AutomationMatch.rule_id).where(
+                AutomationMatch.run_id == run_id))) == set(expected_rules)
+            assert session.scalar(select(AnnotationItem.id).where(
+                AnnotationItem.queue_id == queue["id"], AnnotationItem.run_id == run_id))
+    for dataset in datasets:
+        assert client.get(f"/v1/datasets/{dataset['id']}").json()["items"][-1] == {
+            "input": "broken", "expected": None}
+
+
 @pytest.mark.parametrize(
     ("action", "table"),
     [("annotation_queue", "annotation_queues"), ("dataset", "datasets")],
@@ -400,6 +466,294 @@ def test_low_annotation_scores_are_routed(client, database):
         assert session.scalar(select(func.count()).select_from(AutomationMatch)) == 1
     assert client.get(
         f"/v1/annotation-queues/{next_queue['id']}").json()["counts"]["pending"] == 1
+
+
+def test_annotation_submit_uses_prepared_rule_snapshot(client, database, monkeypatch):
+    agent = make_agent(client)
+    queues = [client.post("/v1/annotation-queues", json={"name": name}).json()
+              for name in ("Source", "Existing", "Late")]
+    rule = client.post("/v1/automations", json={
+        "name": "Existing", "trigger": "low_score", "threshold": 0.5,
+        "agent_id": agent["id"], "action": "annotation_queue", "target_id": queues[1]["id"],
+    }).json()
+    run_id = add_run(database, agent, "completed")
+    path = f"/v1/annotation-queues/{queues[0]['id']}"
+    assert client.post(f"{path}/items", json={"run_ids": [run_id]}).status_code == 200
+    item_id = client.get(f"{path}/next").json()["item"]["id"]
+    late_id = new_id()
+    lock_targets = automation.lock_targets
+    inserted = False
+
+    def add_rule_after_lock(session, rules, **kwargs):
+        nonlocal inserted
+        lock_targets(session, rules, **kwargs)
+        if not inserted:
+            inserted = True
+            session.add(AutomationRule(
+                id=late_id, project_id="test-one", agent_id=agent["id"], name="Late",
+                trigger="low_score", threshold=0.5, action="annotation_queue",
+                target_id=queues[2]["id"]))
+            session.flush()
+
+    monkeypatch.setattr(automation, "lock_targets", add_rule_after_lock)
+    assert client.post(f"{path}/items/{item_id}", json={"score": 0.2}).status_code == 200
+    with database() as session:
+        assert session.get(AutomationRule, late_id) is not None
+        assert set(session.scalars(select(AutomationMatch.rule_id).where(
+            AutomationMatch.run_id == run_id))) == {rule["id"]}
+    assert client.get(f"/v1/annotation-queues/{queues[1]['id']}").json()["counts"]["pending"] == 1
+    assert client.get(f"/v1/annotation-queues/{queues[2]['id']}").json()["counts"]["pending"] == 0
+
+
+def test_annotation_submit_survives_rule_deleted_after_prelock(client, database, monkeypatch):
+    if database.kw["bind"].dialect.name != "postgresql":
+        pytest.skip("requires independent PostgreSQL transactions")
+
+    agent = make_agent(client)
+    source, target = [client.post("/v1/annotation-queues", json={"name": name}).json()
+                      for name in ("Source", "Target")]
+    rule = client.post("/v1/automations", json={
+        "name": "Low", "trigger": "low_score", "threshold": 0.5,
+        "agent_id": agent["id"], "action": "annotation_queue", "target_id": target["id"],
+    }).json()
+    run_id = add_run(database, agent, "completed")
+    path = f"/v1/annotation-queues/{source['id']}"
+    assert client.post(f"{path}/items", json={"run_ids": [run_id]}).status_code == 200
+    item_id = client.get(f"{path}/next").json()["item"]["id"]
+    lock_targets = automation.lock_targets
+    deleted = False
+
+    def delete_rule_after_lock(session, rules, **kwargs):
+        nonlocal deleted
+        lock_targets(session, rules, **kwargs)
+        if not deleted:
+            with database() as other:
+                other.connection().exec_driver_sql("SET LOCAL statement_timeout = '3s'")
+                other.delete(other.get_one(AutomationRule, rule["id"]))
+                other.commit()
+            deleted = True
+
+    monkeypatch.setattr(automation, "lock_targets", delete_rule_after_lock)
+    response = client.post(f"{path}/items/{item_id}", json={"score": 0.2})
+    assert response.status_code == 200
+    assert response.json()["status"] == "done"
+    assert deleted
+    with database() as session:
+        assert session.get(AutomationRule, rule["id"]) is None
+        assert session.get(AnnotationItem, item_id).status == "done"
+        assert session.scalar(select(func.count()).select_from(Feedback).where(
+            Feedback.run_id == run_id, Feedback.source == "annotation", Feedback.score == 0.2)) == 1
+        assert session.scalar(select(func.count()).select_from(AutomationMatch).where(
+            AutomationMatch.run_id == run_id)) == 0
+        assert session.scalar(select(func.count()).select_from(AnnotationItem).where(
+            AnnotationItem.queue_id == target["id"], AnnotationItem.run_id == run_id)) == 0
+
+
+def test_annotation_submit_locks_all_destinations_before_item(client, database):
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.orm import Session
+
+    agent = make_agent(client)
+    queues = [client.post("/v1/annotation-queues", json={"name": name}).json()
+              for name in ("Source", "First", "Second")]
+    datasets = [client.post("/v1/datasets", json={
+        "name": name, "items": [{"input": "seed", "expected": None}]}).json()
+        for name in ("First", "Second")]
+    for action, target in [("dataset", datasets[1]), ("annotation_queue", queues[2]),
+                           ("dataset", datasets[0]), ("annotation_queue", queues[1])]:
+        assert client.post("/v1/automations", json={
+            "name": "Low", "trigger": "low_score", "threshold": 0.5,
+            "agent_id": agent["id"], "action": action, "target_id": target["id"],
+        }).status_code == 201
+    run_id = add_run(database, agent, "completed")
+    path = f"/v1/annotation-queues/{queues[0]['id']}"
+    assert client.post(f"{path}/items", json={"run_ids": [run_id]}).status_code == 200
+    item_id = client.get(f"{path}/next").json()["item"]["id"]
+    locks = []
+
+    def capture(execute_state):
+        statement = execute_state.statement
+        if getattr(statement, "_for_update_arg", None) is not None:
+            locks.append(str(statement.compile(
+                dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})))
+
+    event.listen(Session, "do_orm_execute", capture)
+    try:
+        response = client.post(f"{path}/items/{item_id}", json={"score": 0.2})
+    finally:
+        event.remove(Session, "do_orm_execute", capture)
+    assert response.status_code == 200
+    item_lock = next(i for i, sql in enumerate(locks) if "FROM annotation_items" in sql)
+    before_item = locks[:item_lock]
+    assert "FROM runs" in before_item[0] and "FOR NO KEY UPDATE" in before_item[0]
+    queue_locks = " ".join(sql for sql in before_item if "FROM annotation_queues" in sql)
+    dataset_locks = " ".join(sql for sql in before_item if "FROM datasets" in sql)
+    assert all(queue["id"] in queue_locks for queue in queues)
+    assert all(dataset["id"] in dataset_locks for dataset in datasets)
+    assert "ORDER BY annotation_queues.project_id, annotation_queues.id" in queue_locks
+    assert "ORDER BY datasets.project_id, datasets.id" in dataset_locks
+    with database() as session:
+        assert session.scalar(select(func.count()).select_from(AutomationMatch).where(
+            AutomationMatch.run_id == run_id)) == 4
+
+
+def test_annotation_submit_races_source_queue_deletion(client, database):
+    engine = database.kw["bind"]
+    if engine.dialect.name != "postgresql":
+        pytest.skip("row-lock concurrency requires PostgreSQL")
+
+    agent = make_agent(client)
+    queue = client.post("/v1/annotation-queues", json={"name": "Source"}).json()
+    rule = client.post("/v1/automations", json={
+        "name": "Low", "trigger": "low_score", "threshold": 0.5,
+        "agent_id": agent["id"], "action": "annotation_queue", "target_id": queue["id"],
+    }).json()
+    run_id = add_run(database, agent, "completed")
+    path = f"/v1/annotation-queues/{queue['id']}"
+    assert client.post(f"{path}/items", json={"run_ids": [run_id]}).status_code == 200
+    item_id = client.get(f"{path}/next").json()["item"]["id"]
+
+    operation = ContextVar("operation", default="")
+    ready, release, submit_queue, item_locked = (threading.Event() for _ in range(4))
+    delete_attempt, delete_locked = threading.Event(), threading.Event()
+
+    def before(conn, cursor, statement, parameters, context, executemany):
+        sql = statement.lower()
+        if operation.get() == "submit" and "from annotation_items" in sql and "for update" in sql:
+            ready.set()
+            assert release.wait(10)
+        if operation.get() == "delete" and "from annotation_queues" in sql and "for update" in sql:
+            delete_attempt.set()
+
+    def after(conn, cursor, statement, parameters, context, executemany):
+        sql = statement.lower()
+        if "for update" not in sql:
+            return
+        if operation.get() == "submit" and "from annotation_queues" in sql and not ready.is_set():
+            submit_queue.set()
+            ready.set()
+            assert release.wait(10)
+        elif operation.get() == "submit" and "from annotation_items" in sql:
+            item_locked.set()
+        elif operation.get() == "delete" and "from annotation_queues" in sql:
+            delete_locked.set()
+            if not submit_queue.is_set():
+                assert item_locked.wait(10)
+
+    def request(label, method, url, **kwargs):
+        operation.set(label)
+        return client.request(method, url, **kwargs)
+
+    def timeout(dbapi_connection, connection_record, connection_proxy):
+        with dbapi_connection.cursor() as cursor:
+            cursor.execute("SET statement_timeout = '10s'")
+
+    event.listen(engine, "checkout", timeout)
+    event.listen(engine, "before_cursor_execute", before)
+    event.listen(engine, "after_cursor_execute", after)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                submit = pool.submit(request, "submit", "POST", f"{path}/items/{item_id}",
+                                     json={"score": 0.2})
+                assert ready.wait(10)
+                deletion = pool.submit(request, "delete", "DELETE", path)
+                # Old code pauses before the item lock; fixed code already holds the queue.
+                assert (delete_attempt if submit_queue.is_set() else delete_locked).wait(10)
+                release.set()
+                assert submit.result(timeout=15).status_code == 200
+                assert deletion.result(timeout=15).status_code == 204
+            finally:
+                release.set()
+                item_locked.set()
+    finally:
+        event.remove(engine, "after_cursor_execute", after)
+        event.remove(engine, "before_cursor_execute", before)
+        event.remove(engine, "checkout", timeout)
+
+    with database() as session:
+        assert session.get(AnnotationItem, item_id) is None
+        assert session.get(AutomationRule, rule["id"]) is None
+        assert session.scalar(select(func.count()).select_from(AutomationMatch)) == 0
+        assert session.scalar(select(func.count()).select_from(Feedback).where(
+            Feedback.run_id == run_id, Feedback.source == "annotation", Feedback.score == 0.2)) == 1
+    assert client.get(path).status_code == 404
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_concurrent_annotation_routing_across_queues(client, database, reverse):
+    engine = database.kw["bind"]
+    if engine.dialect.name != "postgresql":
+        pytest.skip("row-lock concurrency requires PostgreSQL")
+
+    agents = [make_agent(client), make_agent(client)]
+    queues = [client.post("/v1/annotation-queues", json={"name": name}).json()
+              for name in ("First", "Second", "Extra")]
+    runs = [add_run(database, agent, "completed") for agent in agents]
+    paths = [f"/v1/annotation-queues/{queue['id']}" for queue in queues]
+    item_ids = []
+    for path, run_id in zip(paths, runs):
+        assert client.post(f"{path}/items", json={"run_ids": [run_id]}).status_code == 200
+        item_ids.append(client.get(f"{path}/next").json()["item"]["id"])
+
+    destinations = [[0, 1, 2], [2, 1, 0]]
+    for agent, targets in zip(agents, destinations):
+        for target in reversed(targets) if reverse else targets:
+            response = client.post("/v1/automations", json={
+                "name": "Low", "trigger": "low_score", "threshold": 0.5,
+                "agent_id": agent["id"], "action": "annotation_queue",
+                "target_id": queues[target]["id"],
+            })
+            assert response.status_code == 201
+
+    operation = ContextVar("operation", default=-1)
+    barrier = threading.Barrier(2, timeout=10)
+    seen = set()
+
+    def before(conn, cursor, statement, parameters, context, executemany):
+        sql = statement.lower()
+        label = operation.get()
+        if label >= 0 and label not in seen and "from annotation_queues" in sql and "for update" in sql:
+            seen.add(label)
+            barrier.wait()
+
+    def request(index):
+        operation.set(index)
+        return client.post(f"{paths[index]}/items/{item_ids[index]}", json={"score": 0.2})
+
+    def timeout(dbapi_connection, connection_record, connection_proxy):
+        with dbapi_connection.cursor() as cursor:
+            cursor.execute("SET statement_timeout = '10s'")
+
+    event.listen(engine, "checkout", timeout)
+    event.listen(engine, "before_cursor_execute", before)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                futures = [pool.submit(request, index) for index in range(2)]
+                assert [future.result(timeout=15).status_code for future in futures] == [200, 200]
+            finally:
+                barrier.abort()
+    finally:
+        event.remove(engine, "before_cursor_execute", before)
+        event.remove(engine, "checkout", timeout)
+
+    with database() as session:
+        assert session.scalar(select(func.count()).select_from(AutomationMatch)) == 6
+        assert session.scalar(select(func.count()).select_from(AutomationMatch).where(
+            AutomationMatch.outcome == "present")) == 2
+        assert session.scalar(select(func.count()).select_from(Feedback).where(
+            Feedback.run_id.in_(runs), Feedback.source == "annotation")) == 2
+        items = {(item.queue_id, item.run_id): item.status for item in session.scalars(
+            select(AnnotationItem).where(AnnotationItem.run_id.in_(runs)))}
+        assert items == {
+            (queues[0]["id"], runs[0]): "done",
+            (queues[1]["id"], runs[1]): "done",
+            (queues[1]["id"], runs[0]): "pending",
+            (queues[0]["id"], runs[1]): "pending",
+            (queues[2]["id"], runs[0]): "pending",
+            (queues[2]["id"], runs[1]): "pending",
+        }
 
 
 def test_full_dataset_is_reported(client, database, queued):

@@ -1859,6 +1859,19 @@ def submit_annotation(queue_id: str, item_id: str, body: AnnotationSubmit, sessi
     """Score (or skip) a queued run. Scores are also saved as run feedback."""
     if not body.skip and body.score is None:
         raise HTTPException(422, "Provide a score, or skip")
+    run_id = session.scalar(select(AnnotationItem.run_id).where(
+        AnnotationItem.id == item_id, AnnotationItem.queue_id == queue_id,
+        AnnotationItem.project_id == key.project_id))
+    if run_id is None:
+        raise HTTPException(404, "Resource not found")
+    run = session.scalar(select(Run).where(
+        Run.id == run_id, Run.project_id == key.project_id)
+        .with_for_update(key_share=True).execution_options(populate_existing=True))
+    if run is None:
+        raise HTTPException(404, "Resource not found")
+    rules = (automation.matching_rules(session, run, [body.score])
+             if not body.skip and body.score is not None else [])
+    automation.lock_targets(session, rules, source_queue=(key.project_id, queue_id))
     item = session.scalar(select(AnnotationItem).where(
         AnnotationItem.id == item_id, AnnotationItem.queue_id == queue_id,
         AnnotationItem.project_id == key.project_id).with_for_update())
@@ -1874,8 +1887,7 @@ def submit_annotation(queue_id: str, item_id: str, body: AnnotationSubmit, sessi
     if not body.skip and body.score is not None:
         session.add(Feedback(project_id=key.project_id, run_id=item.run_id, key_id=key.id,
                              score=body.score, comment=body.comment, source="annotation"))
-        run = session.get_one(Run, item.run_id)
-        automation.apply(session, run, [body.score])
+        automation.apply(session, run, prepared_rules=rules)
     audit(session, key, "annotation.submit", item.id)
     session.commit()
     return serialize(item)

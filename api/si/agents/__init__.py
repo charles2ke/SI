@@ -120,11 +120,18 @@ def recover_runs(session: Any) -> tuple[list[Any], list[str]]:
             run.status = "interrupted"
             run.error = "Worker interrupted; inspect persisted events before retrying"
             append_event(run, "interrupted", run.error)
+    from si import automation
+
+    routing = {run.id: automation.matching_rules(session, run) for run in settled
+               if run.status in ("failed", "interrupted") and not run.followup_processed}
+    # Recovery settles a batch in one transaction; lock the whole batch's destinations
+    # together so later runs cannot acquire a target earlier in the global order.
+    automation.lock_targets(session, [rule for rules in routing.values() for rule in rules])
     for run in settled:
         if run.status in ("failed", "interrupted") and not run.followup_processed:
             from si.events import settle_failed_run
 
-            settle_failed_run(session, run)
+            settle_failed_run(session, run, prepared_rules=routing[run.id])
             run.followup_processed = True
     session.commit()
     queued = session.scalars(

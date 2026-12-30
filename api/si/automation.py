@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 
-from sqlalchemy import insert, or_, select
+from sqlalchemy import insert, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -30,6 +30,27 @@ def rules_for(session: Session, run: Run) -> list[AutomationRule]:
         AutomationRule.project_id == run.project_id, AutomationRule.enabled.is_(True),
         or_(AutomationRule.agent_id.is_(None), AutomationRule.agent_id == run.agent_id),
     ).order_by(AutomationRule.created_at, AutomationRule.id)))
+
+
+def matching_rules(session: Session, run: Run,
+                   scores: list[float] | None = None) -> list[AutomationRule]:
+    return [rule for rule in rules_for(session, run)
+            if (run.status in FAILED if rule.trigger == "run_failed"
+                else any(score < rule.threshold for score in scores or ()))]
+
+
+def lock_targets(session: Session, rules: list[AutomationRule], *,
+                 source_queue: tuple[str, str] | None = None) -> None:
+    """Lock all destinations before matches or items, queues first and then datasets."""
+    for model, action in ((AnnotationQueue, "annotation_queue"), (Dataset, "dataset")):
+        targets = {(rule.project_id, rule.target_id) for rule in rules if rule.action == action}
+        if model is AnnotationQueue and source_queue is not None:
+            targets.add(source_queue)
+        if targets:
+            session.scalars(select(model).where(
+                tuple_(model.project_id, model.id).in_(sorted(targets)))
+                .order_by(model.project_id, model.id).with_for_update()
+                .execution_options(populate_existing=True)).all()
 
 
 def _lock_target(session: Session, rule: AutomationRule, run: Run) -> AnnotationQueue | Dataset:
@@ -72,20 +93,22 @@ def _route(session: Session, rule: AutomationRule, run: Run,
     return "added"
 
 
-def apply(session: Session, run: Run, scores: list[float] | None = None) -> int:
+def apply(session: Session, run: Run, scores: list[float] | None = None, *,
+          prepared_rules: list[AutomationRule] | None = None) -> int:
     """Run every matching rule once for this run; return how many routed it.
 
     The caller commits. The match row and the routed item share its transaction, so a
-    repeated job or a second low score cannot route the same run twice.
+    repeated job or a second low score cannot route the same run twice. A caller passing
+    prepared_rules must already hold the run and every destination lock for that snapshot.
     """
+    if prepared_rules is None:
+        # NO KEY UPDATE also permits existing feedback foreign-key KEY SHARE locks.
+        session.execute(select(Run.id).where(Run.id == run.id)
+                        .with_for_update(key_share=True)).all()
+        prepared_rules = matching_rules(session, run, scores)
+        lock_targets(session, prepared_rules)
     routed = 0
-    for rule in rules_for(session, run):
-        if rule.trigger == "run_failed":
-            matches = run.status in FAILED
-        else:
-            matches = any(score < rule.threshold for score in scores or ())
-        if not matches:
-            continue
+    for rule in prepared_rules:
         try:
             with session.begin_nested():
                 target = _lock_target(session, rule, run)
@@ -100,6 +123,10 @@ def apply(session: Session, run: Run, scores: list[float] | None = None) -> int:
             if session.scalar(select(AutomationMatch.rule_id).where(
                     AutomationMatch.rule_id == rule.id,
                     AutomationMatch.run_id == run.id)) is not None:
+                continue
+            # A rule may be deleted after the snapshot without deleting its destination.
+            if session.scalar(select(AutomationRule.id).where(
+                    AutomationRule.id == rule.id)) is None:
                 continue
             raise
         except SQLAlchemyError:
