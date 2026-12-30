@@ -34,10 +34,14 @@ def test_purge_removes_only_expired_records(database, monkeypatch):
         session.flush()
         session.add_all([
             Run(id="old-done", project_id="test-one", agent_id="agent", input="x",
-                status="completed", created_at=old),
+                status="completed", created_at=old, followup_processed=True),
             # Runs still in flight are kept, however old.
             Run(id="old-waiting", project_id="test-one", agent_id="agent", input="x",
                 status="waiting_approval", created_at=old),
+            Run(id="old-cancelled-pending", project_id="test-one", agent_id="agent", input="x",
+                status="cancelled", created_at=old, followup_processed=False),
+            Run(id="old-cancelled-done", project_id="test-one", agent_id="agent", input="x",
+                status="cancelled", created_at=old, followup_processed=True),
             Run(id="new-done", project_id="test-one", agent_id="agent", input="x",
                 status="completed", created_at=recent),
             Span(id="run-span", project_id="test-one", run_id="old-done", kind="model", name="m",
@@ -75,7 +79,7 @@ def test_purge_removes_only_expired_records(database, monkeypatch):
         "spans": 0, "runs": 0, "memories": 0, "audits": 0, "webhook_deliveries": 0}
     monkeypatch.setattr("si.retention.BATCH", 1)
     counts = purge(replace(settings, retention_days=30, audit_retention_days=365), database)
-    assert counts == {"spans": 2, "runs": 1, "memories": 1, "audits": 1,
+    assert counts == {"spans": 2, "runs": 3, "memories": 1, "audits": 1,
                       "webhook_deliveries": 0}
     with database() as session:
         assert set(session.scalars(select(Run.id))) == {"old-waiting", "new-done"}

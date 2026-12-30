@@ -92,8 +92,9 @@ function environment(name: string): string | undefined {
 
 /** Quote a value so it stays one path segment; `.` and `..` would change the endpoint. */
 function segment(value: string | number): string {
-  const encoded = encodeURIComponent(String(value));
-  return encoded === '.' || encoded === '..' ? encoded.replaceAll('.', '%2E') : encoded;
+  const text = String(value);
+  if (text === '.' || text === '..') throw new SiError('Path parameters cannot be . or ..');
+  return encodeURIComponent(text);
 }
 
 /**

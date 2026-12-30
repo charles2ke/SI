@@ -3,6 +3,8 @@ import json
 import pytest
 from jsonschema import ValidationError
 
+from si import events
+from si.db import Agent, OnlineEvalRule, Run
 from si.evals import evaluate, regex_match, score
 from si.models import ChatResponse
 
@@ -80,6 +82,47 @@ async def test_evaluation_persists_individual_results(database):
         assert result.results[0]["passed"] and not result.results[1]["passed"]
         session.expire_all()
         assert json.loads(json.dumps(result.results))[0]["output"] == "yes"
+
+
+async def test_agent_eval_runs_are_not_recovered_for_followups(database, monkeypatch):
+    from worker.main import startup
+
+    with database() as session:
+        agent = Agent(project_id="test-one", name="eval agent")
+        session.add(agent)
+        session.flush()
+        session.add(OnlineEvalRule(
+            project_id="test-one", agent_id=agent.id, name="online rule",
+            scorer="contains", expected="done", enabled=True,
+        ))
+        session.commit()
+        agent_id = agent.id
+
+        class CompleteRun:
+            async def run(self, run_id):
+                run = session.get(Run, run_id)
+                run.status = "completed"
+                run.output = "done"
+                session.commit()
+                return run
+
+        result = await evaluate(
+            session, "test-one", [{"input": "case", "expected": "done"}],
+            agent_id=agent_id, gateway=Judge(),
+            executor_factory=lambda *_: CompleteRun(),
+        )
+        run_id = result.results[0]["run_id"]
+        assert session.get(Run, run_id).followup_processed is True
+
+    queued = []
+
+    async def enqueue(*args):
+        queued.append(args)
+
+    monkeypatch.setattr("worker.main.SessionLocal", database)
+    monkeypatch.setattr(events, "enqueue", enqueue)
+    await startup({"redis": object()})
+    assert queued == []
 
 
 async def test_evaluation_accepts_api_config_and_item_errors(database):

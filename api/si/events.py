@@ -385,7 +385,7 @@ def _has_followup(session: Session, run: Run) -> bool:
 
 async def run_finished(session: Session, run: Any) -> None:
     """Queue online evaluation and webhooks for a run that just reached a final state."""
-    if run is None or run.status not in ("completed", *FAILED):
+    if run is None or run.followup_processed or run.status not in ("completed", *FAILED):
         return
     if run.status in FAILED:
         settle_failed_run(session, run)
@@ -443,7 +443,10 @@ async def online_evaluate(session: Session, run: Run, redis: Any = None,
     results = []
     for rule in rules:
         source = f"online:{rule.id}"
-        if not sampled(rule.id, run.id, rule.sample_rate):
+        claim = session.get(OnlineEvalClaim, (rule.id, run.id))
+        if claim is None and not sampled(rule.id, run.id, rule.sample_rate):
+            continue
+        if claim is not None and claim.completed:
             continue
         expected = rule.expected
         if rule.template in TEMPLATES:
@@ -467,7 +470,8 @@ async def online_evaluate(session: Session, run: Run, redis: Any = None,
                 OnlineEvalClaim.rule_id == rule.id, OnlineEvalClaim.run_id == run.id,
                 OnlineEvalClaim.completed.is_(False),
                 OnlineEvalClaim.claimed_at < now() - ONLINE_LEASE,
-            ).values(token=token, claimed_at=now()).returning(OnlineEvalClaim.token))
+            ).values(token=token, claimed_at=now()).returning(OnlineEvalClaim.token),
+                execution_options=UNSYNCED)
             if reclaimed.scalar_one_or_none() is None:
                 continue
         # Gateway calls may commit their own spans, so reserve the pair durably first.
@@ -507,7 +511,7 @@ async def process_run(session: Session, run_id: str, redis: Any = None) -> None:
         return
     data = run_payload(run)
     if run.status == "completed":
-        data["online_scores"] = await online_evaluate(session, run, redis)
+        await online_evaluate(session, run, redis)
         if session.scalar(select(OnlineEvalClaim.run_id).join(
                 OnlineEvalRule, OnlineEvalRule.id == OnlineEvalClaim.rule_id).where(
                 OnlineEvalClaim.run_id == run.id, OnlineEvalRule.enabled.is_(True),
@@ -515,8 +519,15 @@ async def process_run(session: Session, run_id: str, redis: Any = None) -> None:
             session.rollback()
             return
         # Read the stored scores: a repeated job skips rules that already scored this run.
-        scores = list(session.scalars(select(Feedback.score).where(
-            Feedback.run_id == run.id, Feedback.source.startswith("online:"))))
+        feedback = list(session.scalars(select(Feedback).where(
+            Feedback.run_id == run.id, Feedback.source.startswith("online:")
+        ).order_by(Feedback.created_at)))
+        data["online_scores"] = [
+            {"rule_id": item.source.removeprefix("online:"),
+             "name": item.comment or "", "score": item.score}
+            for item in feedback
+        ]
+        scores = [item.score for item in feedback]
         automation.apply(session, run, scores)
     else:
         automation.apply(session, run)

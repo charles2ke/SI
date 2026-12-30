@@ -223,6 +223,72 @@ async def test_worker_cancellation_persists_failure_webhook(database):
         assert json.loads(delivery.body)["data"]["status"] == "interrupted"
 
 
+async def test_worker_cancellation_does_not_settle_evaluation_case(database):
+    run_id = make_run(database, make_agent(database), followup_processed=True)
+    with database() as session:
+        session.add(Webhook(project_id="test-one", url="https://hooks.example/",
+                            events=["run.failed"], secret="secret"))
+        session.commit()
+    gateway = Blocked(response("late"))
+    with database() as session:
+        task = asyncio.create_task(AgentExecutor(session, gateway).run(run_id))
+        await gateway.entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    with database() as session:
+        run = session.get(Run, run_id)
+        assert run.status == "interrupted"
+        assert run.followup_processed is True
+        assert session.scalar(select(func.count()).select_from(WebhookDelivery).where(
+            WebhookDelivery.run_id == run_id)) == 0
+
+
+async def test_direct_recovery_commits_interrupted_failure_followup(database):
+    run_id = make_run(database, make_agent(database), status="running")
+    with database() as session:
+        session.add(Webhook(project_id="test-one", url="https://hooks.example/",
+                            events=["run.failed"], secret="secret"))
+        session.commit()
+        session.get(Run, run_id).lease_expires_at = now() - timedelta(seconds=1)
+        session.commit()
+
+    with database() as session:
+        settled, _ = recover_runs(session)
+        assert [run.id for run in settled] == [run_id]
+
+    with database() as session:
+        run = session.get(Run, run_id)
+        delivery = session.scalar(select(WebhookDelivery).where(
+            WebhookDelivery.run_id == run_id))
+        assert run.status == "interrupted"
+        assert run.followup_processed is True
+        assert delivery.event == "run.failed"
+
+
+async def test_direct_recovery_does_not_settle_evaluation_case(database):
+    run_id = make_run(
+        database, make_agent(database), status="running", followup_processed=True,
+    )
+    with database() as session:
+        session.add(Webhook(project_id="test-one", url="https://hooks.example/",
+                            events=["run.failed"], secret="secret"))
+        session.commit()
+        session.get(Run, run_id).lease_expires_at = now() - timedelta(seconds=1)
+        session.commit()
+
+    with database() as session:
+        settled, _ = recover_runs(session)
+        assert [run.id for run in settled] == [run_id]
+
+    with database() as session:
+        run = session.get(Run, run_id)
+        assert run.status == "interrupted"
+        assert run.followup_processed is True
+        assert session.scalar(select(func.count()).select_from(WebhookDelivery).where(
+            WebhookDelivery.run_id == run_id)) == 0
+
+
 async def test_recovery_requeues_unprocessed_terminal_followups(database, monkeypatch):
     from worker.main import startup
 

@@ -30,6 +30,15 @@ def test_membership_migration_revokes_legacy_sso_keys_only(monkeypatch):
             "steps, created_at) VALUES ('r', 'p', 'a', 'hello', 'completed', '[]', '[]', "
             "0, CURRENT_TIMESTAMP)"
         ))
+        for run_id, status in (
+            ("queued", "queued"), ("running", "running"),
+            ("waiting", "waiting_approval"), ("cancelling", "cancelling"),
+        ):
+            connection.execute(text(
+                "INSERT INTO runs (id, project_id, agent_id, input, status, events, messages, "
+                "steps, created_at) VALUES (:id, 'p', 'a', 'hello', :status, '[]', '[]', "
+                "0, CURRENT_TIMESTAMP)"
+            ), {"id": run_id, "status": status})
 
     command.upgrade(config, "0016_users_memberships")
     with engine.connect() as connection:
@@ -48,5 +57,8 @@ def test_membership_migration_revokes_legacy_sso_keys_only(monkeypatch):
         processed = dict(connection.execute(text(
             "SELECT id, followup_processed FROM runs ORDER BY id"
         )).all())
-    assert processed == {"new": 0, "r": 1}
+    assert processed == {
+        "new": 0, "r": 1,
+        "queued": 0, "running": 0, "waiting": 0, "cancelling": 0,
+    }
     engine.dispose()

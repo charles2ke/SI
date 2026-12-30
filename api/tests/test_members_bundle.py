@@ -204,6 +204,21 @@ def test_bundle_conflicts_fail_or_skip(client, database, exported):
     assert agents["New"]["collection_ids"] == agents["Support"]["collection_ids"]
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_bundle_skip_rejects_ambiguous_target_collections(client, database, exported, dry_run):
+    for _ in range(2):
+        assert client.post("/v1/collections", json={"name": "Docs"}, headers=OTHER).status_code == 201
+    response = client.post("/v1/project/import", params={"on_conflict": "skip", "dry_run": dry_run},
+                           json=exported, headers=OTHER)
+    assert response.status_code == 409 and "Docs" in response.text
+    with database() as session:
+        assert session.scalar(select(func.count()).select_from(Collection).where(
+            Collection.project_id == "test-two")) == 2
+        for model in (Agent, AgentRelease, PromptVersion):
+            assert session.scalar(select(func.count()).select_from(model).where(
+                model.project_id == "test-two")) == 0
+
+
 @pytest.mark.parametrize("change", [
     lambda b: b.update(version=2),
     lambda b: b.update(api_keys=[]),

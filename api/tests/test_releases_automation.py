@@ -347,9 +347,16 @@ def test_compare_rejects_different_expected_answers_for_same_inputs():
 
 
 def test_regressions_treat_errors_as_failures():
-    before = [{"index": 0, "input": "a", "score": 1.0, "passed": True}]
-    after = [{"index": 0, "input": "a", "score": 0.0, "passed": False, "error": "timeout"}]
+    before = [{"index": 0, "input": "a", "expected": None, "score": 1.0, "passed": True}]
+    after = [{"index": 0, "input": "a", "expected": None,
+              "score": 0.0, "passed": False, "error": "timeout"}]
     assert regressions(before, after)["cases"][0]["error"] == "timeout"
+
+
+def test_compare_rejects_unrecorded_legacy_references():
+    legacy = [{"input": "same"}]
+    with pytest.raises(ValueError, match="recorded case references"):
+        regressions(legacy, legacy)
 
 
 @pytest.mark.parametrize(("first", "second", "winner"), [

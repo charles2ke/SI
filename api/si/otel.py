@@ -170,6 +170,22 @@ async def push(session: Session, redis: Any, transport: Any = None) -> int:
         raise ValueError("OTLP push requires a dedicated session with no active transaction")
     sent = 0
     async with httpx2.AsyncClient(timeout=10, transport=transport) as client:
+        try:
+            if not _lock_exporter(session):
+                session.rollback()
+                return 0
+            session.execute(
+                update(Span).where(
+                    Span.otlp_exported.is_(False),
+                    Span.kind == "request",
+                    Span.name == "POST /v1/otel/traces",
+                ).values(otlp_exported=True)
+            )
+            # Commit filtered spans even when there is nothing else to export.
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
         for _ in range(MAX_BATCHES):
             try:
                 if not _lock_exporter(session):

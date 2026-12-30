@@ -174,7 +174,13 @@ class Memory(Base, Scoped):
 
 class Run(Base, Scoped):
     __tablename__ = "runs"
-    __table_args__ = (Index("ix_runs_project_created", "project_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_runs_project_created", "project_id", "created_at"),
+        Index("ix_runs_recovery_status_lease", "status", "lease_expires_at", "created_at"),
+        Index("ix_runs_followup_pending_created", "created_at",
+              postgresql_where=text("followup_processed IS FALSE"),
+              sqlite_where=text("followup_processed IS 0")),
+    )
     agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), index=True)
     session_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
     # Browser session the computer tool drives; empty uses a session named after the run.

@@ -54,6 +54,7 @@ const alerts = await si.request('get', '/v1/alerts');
 
 Failures reject with `SiError`, which carries the HTTP `status` and any `retryAfter` seconds. The
 client does not retry by itself. Calls take `signal` and `timeoutMs` where they accept options.
+Path parameters cannot be exactly `.` or `..`, because URL parsing would change the endpoint.
 
 ## Verify webhooks
 

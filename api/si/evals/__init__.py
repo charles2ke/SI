@@ -239,7 +239,7 @@ async def evaluate(
                 actual = item["output"]
             elif agent_id:
                 run = Run(project_id=project_id, agent_id=agent_id, input=item["input"],
-                          release_version=release_version)
+                          release_version=release_version, followup_processed=True)
                 session.add(run)
                 session.commit()
                 executor = (

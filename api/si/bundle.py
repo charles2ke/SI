@@ -165,9 +165,12 @@ def load(session: Session, project_id: str, bundle: Bundle, *, skip: bool) -> di
     models: dict[str, Any] = {"collections": Collection, "agents": Agent,
                               "prompts": PromptVersion, "datasets": Dataset}
     for kind, model in models.items():
-        existing[kind] = {row.name: row.id for row in session.execute(
-            select(model.name, model.id).where(
-                model.project_id == project_id, model.name.in_(names[kind])))}
+        existing[kind] = {}
+        for row in session.execute(select(model.name, model.id).where(
+                model.project_id == project_id, model.name.in_(names[kind]))):
+            if skip and kind == "collections" and row.name in existing[kind]:
+                raise Conflict(f"Multiple collections in this project are named: {row.name}")
+            existing[kind][row.name] = row.id
     skipped = {kind: [name for name in names[kind] if name in existing[kind]] for kind in names}
     if not skip and any(skipped.values()):
         raise Conflict("Already in this project: " + "; ".join(

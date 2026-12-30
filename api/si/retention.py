@@ -10,7 +10,7 @@ import logging
 from datetime import timedelta
 from typing import Any, cast
 
-from sqlalchemy import ColumnElement, CursorResult, Delete, delete, select
+from sqlalchemy import ColumnElement, CursorResult, Delete, delete, or_, select
 from sqlalchemy.orm import Session
 
 from si.config import Settings, settings
@@ -50,7 +50,9 @@ def _purge(session: Session, model: Any, *conditions: ColumnElement[bool]) -> in
 def _purge_runs(session: Session, *conditions: ColumnElement[bool]) -> tuple[int, int]:
     runs = spans = 0
     while ids := session.scalars(
-        select(Run.id).where(*conditions).limit(BATCH).with_for_update(skip_locked=True)
+        select(Run.id).where(
+            or_(Run.followup_processed.is_(True), Run.status == "cancelled"), *conditions)
+        .limit(BATCH).with_for_update(skip_locked=True)
     ).all():
         spans += _delete(session, delete(Span).where(Span.run_id.in_(ids)))
         # Feedback describes the run, so it is removed with it.

@@ -119,6 +119,7 @@ async def test_crashed_online_claim_is_reclaimed_and_old_owner_cannot_finish(
     with database() as old, database() as retry:
         task = asyncio.create_task(events.online_evaluate(old, old.get(Run, run_id)))
         await started.wait()
+        retry.get(OnlineEvalRule, rule_id).sample_rate = 0
         claim = retry.get(OnlineEvalClaim, (rule_id, run_id))
         claim.claimed_at = now() - events.ONLINE_LEASE - timedelta(seconds=1)
         retry.commit()
@@ -126,6 +127,37 @@ async def test_crashed_online_claim_is_reclaimed_and_old_owner_cannot_finish(
         release.set()
         assert await task == []
         assert retry.scalar(select(func.count()).select_from(Feedback)) == 1
+
+
+async def test_process_run_reuses_persisted_online_scores(client, database, monkeypatch):
+    agent = client.post("/v1/agents", json={"name": "agent"}).json()
+    with database() as session:
+        run = Run(project_id="test-one", agent_id=agent["id"], input="x",
+                  output="x", status="completed")
+        rule = OnlineEvalRule(project_id="test-one", agent_id=agent["id"], name="rule",
+                              scorer="contains", expected="x", sample_rate=1, enabled=True)
+        session.add_all([run, rule])
+        session.flush()
+        session.add_all([
+            OnlineEvalClaim(rule_id=rule.id, run_id=run.id, token="done", completed=True),
+            Feedback(project_id="test-one", run_id=run.id, key_id="online",
+                     score=0.75, comment=rule.name, source=f"online:{rule.id}"),
+        ])
+        session.commit()
+        run_id, rule_id = run.id, rule.id
+
+    dispatched = []
+
+    async def capture_dispatch(session, project_id, event, data, **kwargs):
+        dispatched.append(data)
+        session.commit()
+
+    monkeypatch.setattr(events, "dispatch", capture_dispatch)
+    with database() as session:
+        await events.process_run(session, run_id)
+    assert dispatched[0]["online_scores"] == [
+        {"rule_id": rule_id, "name": "rule", "score": 0.75}
+    ]
 
 
 def test_online_claim_migration_backfills_existing_feedback():
@@ -162,8 +194,8 @@ def test_online_claims_removed_with_rules_and_runs(client, database):
     with database() as session:
         rule = OnlineEvalRule(project_id="test-one", agent_id=agent["id"], name="rule",
                               scorer="contains", expected="x", sample_rate=1, enabled=True)
-        runs = [Run(project_id="test-one", agent_id=agent["id"], input="x", status="completed")
-                for _ in range(2)]
+        runs = [Run(project_id="test-one", agent_id=agent["id"], input="x", status="completed",
+                    followup_processed=True) for _ in range(2)]
         session.add_all([rule, *runs])
         session.flush()
         session.add_all([OnlineEvalClaim(rule_id=rule.id, run_id=run.id, token="token")

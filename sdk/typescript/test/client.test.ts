@@ -87,8 +87,26 @@ test('path values stay one segment and unset filters are omitted', async () => {
   const urls: string[] = [];
   const si = client((url) => { urls.push(url.pathname + url.search); return Response.json([]); });
   await si.promptVersions('a/b?c');
+  await si.promptVersions('a..b');
+  await si.promptVersions('%2e%2e');
   await si.runs({ agent_id: undefined, limit: 5 });
-  assert.deepEqual(urls, ['/v1/prompts/a%2Fb%3Fc/versions', '/v1/runs?limit=5']);
+  assert.deepEqual(urls, [
+    '/v1/prompts/a%2Fb%3Fc/versions', '/v1/prompts/a..b/versions',
+    '/v1/prompts/%252e%252e/versions', '/v1/runs?limit=5',
+  ]);
+});
+
+test('rejects dot path segments before sending a request', async () => {
+  let requests = 0;
+  const si = client(() => { requests++; return Response.json({}); });
+  for (const label of ['.', '..']) {
+    await assert.rejects(
+      si.request('delete', '/v1/agents/{agent_id}/labels/{label}', {
+        params: { agent_id: 'a1', label },
+      }), (error: SiError) => error instanceof SiError && /path parameters/i.test(error.message));
+    await assert.rejects(si.promptVersions(label), /path parameters/i);
+  }
+  assert.equal(requests, 0);
 });
 
 test('runAgent rejects failed runs and waitForRun times out', async () => {

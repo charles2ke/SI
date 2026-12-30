@@ -18,7 +18,11 @@ def upgrade() -> None:
     op.add_column(
         "runs", sa.Column("followup_attempted_at", sa.DateTime(timezone=True), nullable=True)
     )
-    op.execute(sa.text("UPDATE runs SET followup_processed = TRUE"))
+    op.execute(sa.text(
+        "UPDATE runs SET followup_processed = "
+        "CASE WHEN status IN ('completed', 'failed', 'interrupted', 'cancelled') "
+        "THEN TRUE ELSE FALSE END"
+    ))
 
 
 def downgrade() -> None:
