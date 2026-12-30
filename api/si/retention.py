@@ -42,7 +42,7 @@ def _purge(session: Session, model: Any, *conditions: ColumnElement[bool]) -> in
     # Small batches keep locks and transactions short on large tables.
     total = 0
     while ids := session.scalars(select(model.id).where(*conditions).limit(BATCH)).all():
-        total += _delete(session, delete(model).where(model.id.in_(ids)))
+        total += _delete(session, delete(model).where(model.id.in_(ids), *conditions))
         session.commit()
     return total
 

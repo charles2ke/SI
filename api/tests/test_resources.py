@@ -6,9 +6,21 @@ from pathlib import Path
 
 import httpx2
 import pytest
-from sqlalchemy import create_engine, func, inspect, select, text
+from sqlalchemy import create_engine, event, func, inspect, select, text
 
-from si.db import STARTUP_LOCK, Agent, Audit, Chunk, Document, EvalRun, Run, Span
+from si.db import (
+    STARTUP_LOCK,
+    Agent,
+    Audit,
+    Chunk,
+    Document,
+    EvalRun,
+    Run,
+    Span,
+    Webhook,
+    WebhookDelivery,
+    now,
+)
 
 VIEWER = {"x-api-key": "viewer"}
 OTHER = {"x-api-key": "other"}
@@ -52,6 +64,61 @@ def test_agent_delete_refuses_active_runs(client, database):
     assert "1 active run" in response.json()["detail"]
     with database() as session:
         assert session.get(Agent, agent["id"]) is not None
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "interrupted"])
+def test_agent_delete_waits_for_terminal_followups(client, database, status):
+    agent = client.post("/v1/agents", json={"name": "Busy"}).json()
+    with database() as session:
+        run = Run(project_id="test-one", agent_id=agent["id"], input="x", status=status,
+                  followup_processed=False)
+        session.add(run)
+        session.commit()
+        run_id = run.id
+    response = client.delete(f"/v1/agents/{agent['id']}")
+    assert response.status_code == 409
+    assert "pending follow-ups" in response.json()["detail"]
+    with database() as session:
+        assert session.get(Run, run_id) is not None
+        session.get(Run, run_id).followup_processed = True
+        session.commit()
+    assert client.delete(f"/v1/agents/{agent['id']}").status_code == 204
+
+
+def test_agent_delete_preserves_pending_deliveries(client, database):
+    agent = client.post("/v1/agents", json={"name": "A"}).json()
+    with database() as session:
+        run = Run(project_id="test-one", agent_id=agent["id"], input="x", status="cancelled",
+                  followup_processed=False)
+        hook = Webhook(project_id="test-one", url="https://hooks.example", events=["*"],
+                       secret="secret", enabled=True)
+        session.add_all([run, hook])
+        session.flush()
+        for status in ("pending", "dead", "replay"):
+            session.add(WebhookDelivery(
+                id=f"delivery-{status}", project_id="test-one", webhook_id=hook.id,
+                event_id=f"event-{status}", event="run.completed", body="{}", run_id=run.id,
+                status="dead" if status == "replay" else status,
+                max_attempts=3, next_attempt_at=now()))
+        session.commit()
+        run_id = run.id
+        engine = session.get_bind()
+
+    def replay_before_delete(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("DELETE FROM WEBHOOK_DELIVERIES"):
+            cursor.execute("UPDATE webhook_deliveries SET status = 'pending' "
+                           "WHERE id = 'delivery-replay'")
+
+    event.listen(engine, "before_cursor_execute", replay_before_delete)
+    try:
+        assert client.delete(f"/v1/agents/{agent['id']}").status_code == 204
+    finally:
+        event.remove(engine, "before_cursor_execute", replay_before_delete)
+    with database() as session:
+        assert session.get(Run, run_id) is None
+        assert session.get(WebhookDelivery, "delivery-pending") is not None
+        assert session.get(WebhookDelivery, "delivery-replay").status == "pending"
+        assert session.get(WebhookDelivery, "delivery-dead") is None
 
 
 def test_agents_reject_tools_that_can_never_resolve(client):

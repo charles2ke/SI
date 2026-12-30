@@ -410,7 +410,7 @@ class WebhookDelivery(Base, Scoped):
     event: Mapped[str] = mapped_column(String(40))
     # The exact bytes sent; it can hold run content, so the API never returns it.
     body: Mapped[str] = mapped_column(Text)
-    # Payloads describe their run, so they are deleted with it.
+    # Pending payloads can outlive their run so delivery retries are preserved.
     run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(20), default="pending")
     attempts: Mapped[int] = mapped_column(Integer, default=0)

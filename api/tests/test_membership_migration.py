@@ -7,7 +7,7 @@ from sqlalchemy.pool import StaticPool
 from alembic import command
 
 
-def test_membership_migration_revokes_legacy_sso_keys_only(monkeypatch):
+def test_membership_migration_revokes_only_audited_sso_keys(monkeypatch):
     engine = create_engine("sqlite://", poolclass=StaticPool)
     monkeypatch.setattr("si.db.engine", engine)
     config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
@@ -15,11 +15,24 @@ def test_membership_migration_revokes_legacy_sso_keys_only(monkeypatch):
 
     with engine.begin() as connection:
         connection.execute(text("INSERT INTO projects (id, name) VALUES ('p', 'Project')"))
-        for key_id, name in (("sso", "SSO: member@example.com"), ("service", "Service key")):
+        connection.execute(text("INSERT INTO projects (id, name) VALUES ('q', 'Other')"))
+        for key_id, name in (
+            ("sso", "SSO: member@example.com"),
+            ("service", "SSO: service@example.com"),
+            ("unverified", "SSO: unknown@example.com"),
+            ("other", "Service key"),
+        ):
             connection.execute(text(
                 "INSERT INTO api_keys (id, project_id, name, key_hash, role, revoked) "
                 "VALUES (:id, 'p', :name, :hash, 'developer', FALSE)"
             ), {"id": key_id, "name": name, "hash": key_id})
+        connection.execute(text(
+            "INSERT INTO audits (id, project_id, key_id, action, resource_id, created_at) "
+            "VALUES ('audit-sso', 'p', 'sso', 'sso.login', 'sso', CURRENT_TIMESTAMP), "
+            "('audit-other', 'p', 'other', 'sso.login', 'service', CURRENT_TIMESTAMP), "
+            "('audit-wrong-project', 'q', 'unverified', 'sso.login', 'unverified', "
+            "CURRENT_TIMESTAMP)"
+        ))
         connection.execute(text(
             "INSERT INTO agents (id, project_id, name, system_prompt, model, tools, "
             "collection_ids, max_steps) VALUES "
@@ -45,7 +58,7 @@ def test_membership_migration_revokes_legacy_sso_keys_only(monkeypatch):
         states = dict(connection.execute(text(
             "SELECT id, revoked FROM api_keys ORDER BY id"
         )).all())
-    assert states == {"service": 0, "sso": 1}
+    assert states == {"other": 0, "service": 0, "sso": 1, "unverified": 0}
     command.upgrade(config, "0017_durable_run_followups")
     with engine.begin() as connection:
         connection.execute(text(

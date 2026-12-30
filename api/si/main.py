@@ -271,8 +271,7 @@ def revoke_key(key_id: str, session: DB, key: Admin):
 # Members: people with a role in this project. Their keys follow the membership.
 
 def member_view(member: Membership, user: User) -> dict[str, Any]:
-    return {**serialize(member), "email": user.email,
-            "last_login_at": jsonable_encoder(user.last_login_at)}
+    return {**serialize(member), "email": user.email}
 
 
 @app.get("/v1/members")
@@ -763,6 +762,11 @@ def delete_agent(agent_id: str, session: DB, key: Key):
         Run.agent_id == item.id, Run.status.in_(ACTIVE_RUN_STATUSES)))
     if active:
         raise HTTPException(409, f"Agent has {active} active run(s); cancel them first")
+    pending = session.scalar(select(func.count()).select_from(Run).where(
+        Run.agent_id == item.id, Run.status.in_(("completed", "failed", "interrupted")),
+        Run.followup_processed.is_(False)))
+    if pending:
+        raise HTTPException(409, f"Agent has {pending} run(s) with pending follow-ups")
     # Spans copy run transcripts, so they go with the runs they describe.
     session.execute(delete(Span).where(
         Span.project_id == key.project_id,
@@ -784,7 +788,8 @@ def delete_agent(agent_id: str, session: DB, key: Key):
     session.execute(delete(AgentLabel).where(AgentLabel.agent_id == item.id))
     session.execute(delete(AgentRelease).where(AgentRelease.agent_id == item.id))
     session.execute(delete(WebhookDelivery).where(
-        WebhookDelivery.run_id.in_(select(Run.id).where(Run.agent_id == item.id))))
+        WebhookDelivery.run_id.in_(select(Run.id).where(Run.agent_id == item.id)),
+        WebhookDelivery.status != "pending"))
     session.execute(delete(Run).where(Run.agent_id == item.id))
     session.delete(item)
     audit(session, key, "agent.delete", item.id)
@@ -901,15 +906,7 @@ def remember(body: MemoryCreate, session: DB, key: Key):
 
 
 def check_collections(session: Session, project_id: str, ids: list[str]):
-    if not ids:
-        return
-    found = set(session.scalars(
-        select(Collection.id)
-        .where(Collection.project_id == project_id, Collection.id.in_(set(ids)))
-        .order_by(Collection.id)
-        .with_for_update()
-    ))
-    if found != set(ids):
+    if not releases.lock_collections(session, project_id, ids):
         raise HTTPException(404, "Resource not found")
 
 
@@ -934,7 +931,7 @@ def create_agent(body: AgentCreate, session: DB, key: Key):
 
 @app.patch("/v1/agents/{agent_id}", responses=responses.returns(responses.Agent))
 def update_agent(agent_id: str, body: AgentPatch, session: DB, key: Key):
-    item = owned(session, Agent, agent_id, key.project_id)
+    item = lock_agent(session, agent_id, key.project_id)
     values = body.model_dump(exclude_unset=True)
     if any(value is None for value in values.values()):
         raise HTTPException(422, "Fields cannot be null")
@@ -1061,7 +1058,12 @@ async def create_run(agent_id: str, body: RunCreate, session: DB, key: Key, redi
         except BrowserError as exc:
             raise HTTPException(exc.status, exc.detail) from exc
     # A label is resolved once, so moving it later does not change this run.
-    release = find_release(session, agent_id, body.release).version if body.release else None
+    release = None
+    if body.release:
+        lock_agent(session, agent_id, key.project_id)
+        frozen = find_release(session, agent_id, body.release)
+        check_collections(session, key.project_id, frozen.config["collection_ids"])
+        release = frozen.version
     run = Run(project_id=key.project_id, agent_id=agent_id, input=body.input, release_version=release,
               session_id=body.session_id, browser_session_id=body.browser_session_id)
     session.add(run)

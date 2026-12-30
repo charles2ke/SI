@@ -167,6 +167,19 @@ async def test_disabled_webhook_stops_pending_deliveries(client, database, recei
     assert "disabled" in read(database, delivery_id).last_error
 
 
+async def test_disabled_test_hook_only_allows_reserved_test_not_replay(client, database, receiver):
+    hook_id = add_hook(database, enabled=False)
+    assert client.post(f"/v1/webhooks/{hook_id}/test").json()["delivered"] is True
+    with database() as session:
+        delivery_id = session.scalar(select(WebhookDelivery.id))
+    client.patch(f"/v1/webhooks/{hook_id}", json={"enabled": True})
+    assert client.post(f"/v1/webhook-deliveries/{delivery_id}/replay").status_code == 200
+    client.patch(f"/v1/webhooks/{hook_id}", json={"enabled": False})
+    assert await events.deliver_due(database) == 0
+    assert len(receiver.requests) == 1
+    assert read(database, delivery_id).status == "dead"
+
+
 async def test_worker_crash_during_an_attempt(database, receiver, monkeypatch):
     add_hook(database)
     delivery_id = await queue(database)

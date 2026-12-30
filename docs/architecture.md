@@ -153,7 +153,9 @@ stateDiagram-v2
 - **Approve or reject** (`POST /v1/runs/{id}/approve`) applies only to
   `waiting_approval` runs, once per pending call; otherwise it returns 409.
 - **Deleting** an agent also deletes its runs and their trace spans, and is refused
-  with 409 while it has queued, running, waiting or cancelling runs. Deleting a
+  with 409 while it has queued, running, waiting or cancelling runs or outstanding
+  terminal run follow-ups. Pending webhook deliveries remain available for delivery
+  after deletion. Deleting a
   collection deletes its documents and chunks, and is refused with 409 while an
   agent uses it.
 

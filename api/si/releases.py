@@ -9,13 +9,27 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from si.db import Agent, AgentLabel, AgentRelease, Run
+from si.db import Agent, AgentLabel, AgentRelease, Collection, Run
 
 FIELDS = ("name", "system_prompt", "model", "tools", "collection_ids", "max_steps")
 
 
 def config(agent: Agent) -> dict[str, Any]:
     return {field: getattr(agent, field) for field in FIELDS}
+
+
+def lock_collections(session: Session, project_id: str, ids: list[str]) -> bool:
+    """Lock existing project collections until the caller commits its reference."""
+    if not ids:
+        return True
+    expected = set(ids)
+    found = set(session.scalars(
+        select(Collection.id)
+        .where(Collection.project_id == project_id, Collection.id.in_(expected))
+        .order_by(Collection.id)
+        .with_for_update()
+    ))
+    return found == expected
 
 
 def resolve(session: Session, agent_id: str, ref: str) -> AgentRelease | None:

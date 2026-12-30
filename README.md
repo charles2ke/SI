@@ -218,7 +218,10 @@ traces leave screenshots out.
   `regex`, `json_schema` or `llm_judge` with grading criteria) to an agent with a
   `sample_rate`. When a run completes, the worker scores a deterministic sample of runs
   and stores each score as feedback with `source: "online:<rule id>"`. LLM-judge rules
-  call the gateway, so they count against project budgets.
+  call the gateway, so they count against project budgets. Each scoring attempt has a
+  30-second timeout; failed attempts are not retried and produce no score. A follow-up
+  job spends at most 180 seconds scoring before recovery resumes unfinished rules. Notifications and
+  low-score automations wait for those rules and any active evaluation claims.
 - **Prompt A/B experiments.** `/v1/experiments` splits traffic between prompt versions or
   labels by weight. `POST /v1/experiments/{id}/render {subject, variables}` assigns the
   subject (for example a user id) to a variant deterministically, renders that prompt and
@@ -287,6 +290,7 @@ traces leave screenshots out.
   to. Admins manage a project's people with `/v1/members`; members sign in through SSO, and admins
   can also issue keys for them (`user_id` on `POST /v1/api-keys`). Changing a role changes the
   person's keys too, and removing them revokes those keys. Service keys belong to no one.
+  Member views do not expose global sign-in times.
   Create more projects on the server: `docker compose exec api python -m si.projects create NAME`.
 
 ### Workflow Builder integration

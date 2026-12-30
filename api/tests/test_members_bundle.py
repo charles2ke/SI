@@ -8,7 +8,17 @@ from test_platform import (
 )
 
 from si import projects, sso
-from si.db import Agent, AgentRelease, APIKey, Audit, Collection, Membership, Project, PromptVersion
+from si.db import (
+    Agent,
+    AgentRelease,
+    APIKey,
+    Audit,
+    Collection,
+    Document,
+    Membership,
+    Project,
+    PromptVersion,
+)
 
 VIEWER = {"x-api-key": "viewer"}
 OTHER = {"x-api-key": "other"}
@@ -72,7 +82,7 @@ def test_sso_roles_and_removal(client, idp):  # noqa: F811
     _, fragment, _ = sign_in(client, idp)
     key = fragment["si_key"]
     member = client.get("/v1/members").json()[0]
-    assert (member["source"], member["role"]) == ("sso", "viewer") and member["last_login_at"]
+    assert (member["source"], member["role"]) == ("sso", "viewer")
     client.patch(f"/v1/members/{member['id']}", json={"role": "developer"})
     assert me(client, key).json()["role"] == "developer"
     # An admin's choice survives the next sign-in.
@@ -87,6 +97,19 @@ def test_sso_roles_and_removal(client, idp):  # noqa: F811
     add(client, "ada@example.com", "viewer", **OTHER)
     _, fragment, _ = sign_in(client, idp)
     assert me(client, fragment["si_key"]).json()["project_id"] == "test-two"
+
+
+def test_member_views_do_not_expose_global_login_activity(client, idp):  # noqa: F811
+    member = add(client, "ada@example.com", "viewer", **OTHER).json()
+    assert "last_login_at" not in member
+    _, fragment, _ = sign_in(client, idp)
+    assert me(client, fragment["si_key"]).json()["project_id"] == "test-one"
+    listed = client.get("/v1/members", headers=OTHER).json()[0]
+    assert listed["id"] == member["id"] and "last_login_at" not in listed
+    updated = client.patch(f"/v1/members/{member['id']}", json={"role": "developer"},
+                           headers=OTHER).json()
+    assert "last_login_at" not in updated
+    assert "last_login_at" not in add(client, "ada@example.com", "viewer", **OTHER).json()
 
 
 def test_losing_configured_access_takes_effect_at_the_next_sign_in(
@@ -192,6 +215,32 @@ def test_bundle_moves_a_project(client, database, exported):
             select(Audit.action).where(Audit.project_id == "test-two")).all()
 
 
+def test_bundle_export_hides_url_document_names(client, database, exported):
+    collection_id = exported["collections"][0]["id"]
+    with database() as session:
+        session.add_all([
+            Document(project_id="test-one", collection_id=collection_id, source="url", name=name)
+            for name in (
+                "https://" + "bundle-user:bundle-password"
+                + "@example.test/private-token?key=secret#fragment",
+                "not-a-valid-url-with-secret",
+            )
+        ])
+        session.commit()
+
+    response = client.get("/v1/project/export")
+    assert response.status_code == 200
+    for secret in ("bundle-user", "bundle-password", "private-token", "secret", "fragment"):
+        assert secret not in response.text
+    bundle = response.json()
+    documents = bundle["collections"][0]["documents"]
+    assert [doc["name"] for doc in documents if doc["source"] == "url"] == [
+        "[URL document]", "[URL document]"]
+    assert [doc["name"] for doc in documents if doc["source"] == "upload"] == ["guide.txt"]
+    result = client.post("/v1/project/import", json=bundle, headers=OTHER).json()
+    assert result["documents_to_upload"][0]["documents"].count("[URL document]") == 2
+
+
 def test_bundle_conflicts_fail_or_skip(client, database, exported):
     conflict = client.post("/v1/project/import", json=exported)
     assert conflict.status_code == 409 and "Support" in conflict.text
@@ -202,6 +251,39 @@ def test_bundle_conflicts_fail_or_skip(client, database, exported):
     agents = {item["name"]: item for item in client.get("/v1/agents").json()}
     # The new agent uses the collection that was already there.
     assert agents["New"]["collection_ids"] == agents["Support"]["collection_ids"]
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_bundle_skip_rejects_duplicate_source_names_with_existing_target(
+        client, database, exported, dry_run):
+    duplicate = {**exported["collections"][0], "id": "second-source"}
+    exported["collections"].append(duplicate)
+    assert client.post("/v1/collections", json={"name": "Docs"}, headers=OTHER).status_code == 201
+    response = client.post("/v1/project/import", params={"on_conflict": "skip", "dry_run": dry_run},
+                           json=exported, headers=OTHER)
+    assert response.status_code == 409 and "Docs" in response.text
+    with database() as session:
+        assert session.scalar(select(func.count()).select_from(Collection).where(
+            Collection.project_id == "test-two")) == 1
+        for model in (Agent, AgentRelease, PromptVersion):
+            assert session.scalar(select(func.count()).select_from(model).where(
+                model.project_id == "test-two")) == 0
+
+
+def test_bundle_skip_preserves_duplicate_source_collections_without_target(client, exported):
+    duplicate = {**exported["collections"][0], "id": "second-source"}
+    exported["collections"].append(duplicate)
+    exported["agents"][0]["config"]["collection_ids"].append("second-source")
+    exported["agents"][0]["releases"][0]["config"]["collection_ids"].append("second-source")
+    response = client.post("/v1/project/import", params={"on_conflict": "skip"},
+                           json=exported, headers=OTHER)
+    assert response.status_code == 200
+    assert response.json()["created"]["collections"] == 2
+    copy = client.get("/v1/project/export", headers=OTHER).json()
+    ids = {item["id"] for item in copy["collections"]}
+    assert len(ids) == 2
+    assert set(copy["agents"][0]["config"]["collection_ids"]) == ids
+    assert set(copy["agents"][0]["releases"][0]["config"]["collection_ids"]) == ids
 
 
 @pytest.mark.parametrize("dry_run", [True, False])

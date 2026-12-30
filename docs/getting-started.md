@@ -165,6 +165,15 @@ listings include `created_at`, `last_used_at` (updated at most every five minute
 `expires_at`; keys issued before migration `0005` have no creation time. The console
 sorts active keys first and labels expired and revoked ones.
 
+Migration `0016` revokes legacy SSO keys only when a matching `sso.login` audit entry
+confirms their provenance. It leaves keys without that evidence unchanged, even if their
+name starts with `SSO: `: service keys can use that name too. Before relying on member
+removal or role changes, an operator must identify and revoke any remaining legacy SSO
+keys without audit evidence using `/v1/api-keys` or `si key revoke`; those keys are not
+linked to memberships and otherwise retain access until they expire. Inspect each key
+before revoking it. An earlier upgrade may already have revoked keys based on their names;
+replace any service key revoked in error rather than re-enabling it.
+
 ## Approvals and outbound tools
 
 Only allow public hosts you trust with `HTTP_ALLOWED_HOSTS`. Sensitive HTTP, Python

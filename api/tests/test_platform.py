@@ -280,7 +280,7 @@ def test_process_run_waits_for_an_overlapping_online_evaluation(client, database
         session.add(OnlineEvalClaim(rule_id=rule["id"], run_id=run["id"], token="other"))
         session.commit()
 
-    async def skipped(session, result, redis=None):
+    async def skipped(session, result, redis=None, *, progress=None):
         return []
 
     monkeypatch.setattr(events, "online_evaluate", skipped)

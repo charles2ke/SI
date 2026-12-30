@@ -125,6 +125,68 @@ def test_active_release_run_keeps_its_collection(client, database):
     assert client.delete(f"/v1/collections/{collection['id']}").status_code == 204
 
 
+def test_historical_run_locks_and_validates_release_collections(client, database):
+    from sqlalchemy import event
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.orm import Session
+
+    collection = client.post("/v1/collections", json={"name": "Docs"}).json()
+    agent = make_agent(client, collection_ids=[collection["id"]])
+    path = f"/v1/agents/{agent['id']}"
+    client.post(f"{path}/releases", json={})
+    client.patch(path, json={"collection_ids": []})
+
+    statements = []
+
+    def capture(execute_state):
+        statement = execute_state.statement
+        if getattr(statement, "_for_update_arg", None) is not None:
+            statements.append(str(statement.compile(dialect=postgresql.dialect())))
+
+    event.listen(Session, "do_orm_execute", capture)
+    try:
+        started = run(client, agent, release="1")
+    finally:
+        event.remove(Session, "do_orm_execute", capture)
+    assert started["release_version"] == 1
+    assert len(statements) >= 2
+    assert "FROM agents" in statements[0] and "FOR UPDATE" in statements[0]
+    assert "FROM collections" in statements[1] and "ORDER BY" in statements[1]
+    assert "FOR UPDATE" in statements[1]
+
+    assert client.delete(f"/v1/collections/{collection['id']}").status_code == 204
+    assert client.post(f"{path}/runs", json={
+        "input": "hello", "release": "1", "background": False}).status_code == 404
+    with database() as session:
+        assert session.scalar(select(func.count()).select_from(Run)) == 1
+
+
+def test_agent_update_locks_agent_before_collections(client):
+    from sqlalchemy import event
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.orm import Session
+
+    collection = client.post("/v1/collections", json={"name": "Docs"}).json()
+    agent = make_agent(client)
+    statements = []
+
+    def capture(execute_state):
+        statement = execute_state.statement
+        if getattr(statement, "_for_update_arg", None) is not None:
+            statements.append(str(statement.compile(dialect=postgresql.dialect())))
+
+    event.listen(Session, "do_orm_execute", capture)
+    try:
+        response = client.patch(f"/v1/agents/{agent['id']}",
+                                json={"collection_ids": [collection["id"]]})
+    finally:
+        event.remove(Session, "do_orm_execute", capture)
+    assert response.status_code == 200
+    assert len(statements) == 2
+    assert "FROM agents" in statements[0] and "FOR UPDATE" in statements[0]
+    assert "FROM collections" in statements[1] and "FOR UPDATE" in statements[1]
+
+
 def test_evaluate_a_release_before_promoting_it(client):
     agent = make_agent(client)
     client.post(f"/v1/agents/{agent['id']}/releases", json={})

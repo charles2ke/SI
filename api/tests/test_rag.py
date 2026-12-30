@@ -275,6 +275,32 @@ async def test_native_dimensions_do_not_mark_current_vectors_stale(rag, monkeypa
         stale_condition())) == 0
 
 
+async def test_long_model_identities_do_not_collide_or_adopt_truncated_legacy(rag, monkeypatch):
+    prefix = "openai:" + "x" * 153
+    monkeypatch.setenv("EMBEDDING_MODEL", prefix + "first")
+    monkeypatch.setenv("EMBEDDING_DIMENSIONS", "64")
+    rag.gateway = Sized(64)
+    await rag.ingest("test-one", "documents", "a.txt", b"Apple harvest")
+    chunk = rag.session.scalar(select(Chunk))
+    first_identity = chunk.embedding_model
+    assert len(first_identity) <= 200
+
+    monkeypatch.setenv("EMBEDDING_MODEL", prefix + "second")
+    assert rag.session.scalar(select(func.count()).select_from(Chunk).where(stale_condition())) == 1
+    assert await rag.search("test-one", ["documents"], "fruit") == []
+    assert await rag.reembed("test-one", "documents") == 1
+    assert chunk.embedding_model != first_identity
+    assert [hit["text"] for hit in await rag.search("test-one", ["documents"], "fruit")] == [
+        "Apple harvest"]
+
+    # A formerly truncated name cannot be distinguished from an exact 160-character model.
+    chunk.embedding_model = f"{prefix}:dimensions=64"
+    rag.session.commit()
+    monkeypatch.setenv("EMBEDDING_MODEL", prefix)
+    assert rag.session.scalar(select(func.count()).select_from(Chunk).where(stale_condition())) == 1
+    assert await rag.search("test-one", ["documents"], "fruit") == []
+
+
 async def test_unknown_embedding_provenance_is_only_accepted_for_local_hash(
         rag, monkeypatch):
     await rag.ingest("test-one", "documents", "a.txt", b"Apple harvest")

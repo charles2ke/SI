@@ -104,7 +104,8 @@ def export(session: Session, project: Project) -> dict[str, Any]:
         "format": "si-project", "version": FORMAT_VERSION, "exported_at": now().isoformat(),
         "project_name": project.name,
         "collections": [{"id": item.id, "name": item.name, "documents": [
-            {"name": document.name, "source": document.source, "bytes": document.bytes,
+            {"name": "[URL document]" if document.source == "url" else document.name,
+             "source": document.source, "bytes": document.bytes,
              "chunks": document.chunks}
             for document in documents if document.collection_id == item.id]}
             for item in rows(Collection, Collection.name)],
@@ -175,6 +176,12 @@ def load(session: Session, project_id: str, bundle: Bundle, *, skip: bool) -> di
     if not skip and any(skipped.values()):
         raise Conflict("Already in this project: " + "; ".join(
             f"{kind}: {', '.join(found[:10])}" for kind, found in skipped.items() if found))
+    if skip:
+        seen: set[str] = set()
+        for name in names["collections"]:
+            if name in seen and name in existing["collections"]:
+                raise Conflict(f"Multiple collections in the bundle are named: {name}")
+            seen.add(name)
 
     ids: dict[str, str] = {}
     for entry in bundle.collections:

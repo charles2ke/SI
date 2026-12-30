@@ -1,7 +1,7 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.dialects import postgresql
 
 from si.config import settings
@@ -88,3 +88,29 @@ def test_purge_removes_only_expired_records(database, monkeypatch):
         assert set(session.scalars(select(Audit.id))) == {"old-audit"}
         assert set(session.scalars(select(Feedback.id))) == {"new-feedback"}
         assert set(session.scalars(select(WebhookDelivery.id))) == {"pending"}
+
+
+def test_delivery_retention_rechecks_status_before_delete(database):
+    old = datetime.now(UTC) - timedelta(days=40)
+    with database() as session:
+        session.add(Webhook(id="hook-race", project_id="test-one", url="https://hooks.example",
+                            events=["*"], secret="secret", enabled=True))
+        session.add(WebhookDelivery(
+            id="replay-race", project_id="test-one", webhook_id="hook-race",
+            event_id="event-race", event="run.completed", body="{}", status="dead",
+            max_attempts=3, next_attempt_at=old, created_at=old))
+        session.commit()
+        connection = session.connection()
+
+        def replay_before_delete(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().upper().startswith("DELETE FROM WEBHOOK_DELIVERIES"):
+                cursor.execute("UPDATE webhook_deliveries SET status = 'pending' WHERE id = 'replay-race'")
+
+        event.listen(connection, "before_cursor_execute", replay_before_delete)
+        try:
+            from si.retention import _purge
+            assert _purge(session, WebhookDelivery, WebhookDelivery.created_at < datetime.now(UTC),
+                          WebhookDelivery.status != "pending") == 0
+        finally:
+            event.remove(connection, "before_cursor_execute", replay_before_delete)
+        assert session.get(WebhookDelivery, "replay-race").status == "pending"

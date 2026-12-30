@@ -169,6 +169,7 @@ async def evaluate(
     template: str | None = None,
     release_version: int | None = None,
 ) -> Any:
+    from si import releases
     from si.agents import AgentExecutor
     from si.db import Agent, EvalRun, PromptVersion, Run
 
@@ -238,6 +239,17 @@ async def evaluate(
             if "output" in item:
                 actual = item["output"]
             elif agent_id:
+                if release_version is not None:
+                    if session.scalar(select(Agent.id).where(
+                            Agent.id == agent_id, Agent.project_id == project_id
+                    ).with_for_update()) is None:
+                        raise ValueError("Agent not found in project")
+                    release = releases.resolve(session, agent_id, str(release_version))
+                    if release is None:
+                        raise ValueError("Agent release not found")
+                    if not releases.lock_collections(
+                            session, project_id, release.config["collection_ids"]):
+                        raise ValueError("Agent release collection not found")
                 run = Run(project_id=project_id, agent_id=agent_id, input=item["input"],
                           release_version=release_version, followup_processed=True)
                 session.add(run)

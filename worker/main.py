@@ -123,4 +123,5 @@ class WorkerSettings:
     on_startup = startup
     on_shutdown = shutdown
     max_tries = 1
+    # Keep above events.ONLINE_BUDGET to leave time for follow-up persistence.
     job_timeout = 300

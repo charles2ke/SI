@@ -41,9 +41,17 @@ def upgrade() -> None:
         batch.add_column(sa.Column("user_id", sa.String(36), nullable=True))
         batch.create_foreign_key("api_keys_user_id_fkey", "users", ["user_id"], ["id"])
         batch.create_index("ix_api_keys_user_id", ["user_id"])
-    # Legacy SSO keys had no user_id, so membership changes could not revoke them.
-    # They are short-lived sessions; users can sign in again to receive linked keys.
-    op.execute(sa.text("UPDATE api_keys SET revoked = TRUE WHERE name LIKE 'SSO: %'"))
+    # A name alone is not proof of provenance: service keys can have the same prefix.
+    op.execute(sa.text("""
+        UPDATE api_keys SET revoked = TRUE
+        WHERE EXISTS (
+            SELECT 1 FROM audits
+            WHERE audits.project_id = api_keys.project_id
+              AND audits.action = 'sso.login'
+              AND audits.key_id = api_keys.id
+              AND audits.resource_id = api_keys.id
+        )
+    """))
 
 
 def downgrade() -> None:

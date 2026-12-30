@@ -4,7 +4,7 @@ import pytest
 from jsonschema import ValidationError
 
 from si import events
-from si.db import Agent, OnlineEvalRule, Run
+from si.db import Agent, AgentRelease, Collection, OnlineEvalRule, Run
 from si.evals import evaluate, regex_match, score
 from si.models import ChatResponse
 
@@ -123,6 +123,52 @@ async def test_agent_eval_runs_are_not_recovered_for_followups(database, monkeyp
     monkeypatch.setattr(events, "enqueue", enqueue)
     await startup({"redis": object()})
     assert queued == []
+
+
+async def test_release_evaluation_locks_collections_for_each_case(database):
+    from sqlalchemy import event, func, select
+    from sqlalchemy.dialects import postgresql
+
+    with database() as session:
+        collection = Collection(project_id="test-one", name="Docs")
+        agent = Agent(project_id="test-one", name="eval agent")
+        session.add_all([collection, agent])
+        session.flush()
+        session.add(AgentRelease(project_id="test-one", agent_id=agent.id, version=1,
+                                 config={"collection_ids": [collection.id]}))
+        session.commit()
+        collection_id, agent_id = collection.id, agent.id
+        locks = []
+
+        def capture(execute_state):
+            statement = execute_state.statement
+            if getattr(statement, "_for_update_arg", None) is not None:
+                locks.append(str(statement.compile(dialect=postgresql.dialect())))
+
+        event.listen(session, "do_orm_execute", capture)
+
+        class CompleteRun:
+            async def run(self, run_id):
+                run = session.get(Run, run_id)
+                run.status = "completed"
+                run.output = "done"
+                session.delete(session.get(Collection, collection_id))
+                session.commit()
+                return run
+
+        result = await evaluate(
+            session, "test-one",
+            [{"input": "first", "expected": "done"}, {"input": "second", "expected": "done"}],
+            agent_id=agent_id, release_version=1, gateway=Judge(),
+            executor_factory=lambda *_: CompleteRun(),
+        )
+        assert result.results[0]["passed"]
+        assert result.results[1]["error"] == "Agent release collection not found"
+        assert session.scalar(select(func.count()).select_from(Run)) == 1
+        assert len(locks) == 4
+        assert all("FROM agents" in sql and "FOR UPDATE" in sql for sql in locks[::2])
+        assert all("FROM collections" in sql and "ORDER BY" in sql and "FOR UPDATE" in sql
+                   for sql in locks[1::2])
 
 
 async def test_evaluation_accepts_api_config_and_item_errors(database):

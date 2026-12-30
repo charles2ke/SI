@@ -54,7 +54,9 @@ METRICS = ("error_rate", "negative_feedback_rate", "cost", "avg_latency_ms")
 PROJECT_METRICS = ("cost", "avg_latency_ms")
 FAILED = ("failed", "interrupted")
 ONLINE_KEY = "online"
-ONLINE_TIMEOUT = 300
+# Leave time within the worker job timeout for follow-up persistence and dispatch.
+ONLINE_TIMEOUT = 30
+ONLINE_BUDGET = 180
 ONLINE_LEASE = timedelta(minutes=10)
 # Audit entries written by the worker rather than an API key.
 WORKER_KEY = "worker"
@@ -253,7 +255,7 @@ async def attempt_delivery(session: Session, delivery_id: str, *, reserved: bool
     if hook is None:
         session.rollback()
         return False
-    if not hook.enabled and delivery.event != "webhook.test":
+    if not hook.enabled and not (reserved and delivery.event == "webhook.test"):
         _finish(session, delivery, attempts, status="dead",
                 last_error="Webhook is disabled; enable it, then replay")
         return False
@@ -431,17 +433,23 @@ def sampled(rule_id: str, run_id: str, rate: float) -> bool:
 
 
 async def online_evaluate(session: Session, run: Run, redis: Any = None,
-                          gateway: Any = None) -> list[dict[str, Any]]:
-    """Score a completed run with every enabled, sampling rule; store scores as feedback."""
+                          gateway: Any = None, *,
+                          progress: dict[str, bool] | None = None) -> list[dict[str, Any]]:
+    """Score sampled rules within a shared budget, preserving progress for follow-up retries."""
     from si.agents.runtime import ProjectGateway
     from si.evals import score
     from si.evals.templates import TEMPLATES, expected_for
 
+    deadline = asyncio.get_running_loop().time() + ONLINE_BUDGET
     rules = session.scalars(select(OnlineEvalRule).where(
         OnlineEvalRule.project_id == run.project_id, OnlineEvalRule.agent_id == run.agent_id,
         OnlineEvalRule.enabled.is_(True)).order_by(OnlineEvalRule.created_at)).all()
     results = []
     for rule in rules:
+        if asyncio.get_running_loop().time() >= deadline:
+            if progress is not None:
+                progress["pending"] = True
+            break
         source = f"online:{rule.id}"
         claim = session.get(OnlineEvalClaim, (rule.id, run.id))
         if claim is None and not sampled(rule.id, run.id, rule.sample_rate):
@@ -476,12 +484,14 @@ async def online_evaluate(session: Session, run: Run, redis: Any = None,
                 continue
         # Gateway calls may commit their own spans, so reserve the pair durably first.
         session.commit()
+        budget_timeout = asyncio.timeout_at(deadline)
         try:
-            async with asyncio.timeout(ONLINE_TIMEOUT):
-                value = await score(
-                    rule.scorer, run.output or "", expected,
-                    gateway=gateway or ProjectGateway(session, run.project_id, redis),
-                    model=rule.model or "mock", project_id=run.project_id)
+            async with budget_timeout:
+                async with asyncio.timeout(ONLINE_TIMEOUT):
+                    value = await score(
+                        rule.scorer, run.output or "", expected,
+                        gateway=gateway or ProjectGateway(session, run.project_id, redis),
+                        model=rule.model or "mock", project_id=run.project_id)
             completed = session.execute(update(OnlineEvalClaim).where(
                 OnlineEvalClaim.rule_id == rule.id, OnlineEvalClaim.run_id == run.id,
                 OnlineEvalClaim.token == token, OnlineEvalClaim.completed.is_(False),
@@ -492,12 +502,29 @@ async def online_evaluate(session: Session, run: Run, redis: Any = None,
             session.add(Feedback(project_id=run.project_id, run_id=run.id, key_id=ONLINE_KEY,
                                  score=min(max(value, 0.0), 1.0), comment=rule.name, source=source))
             session.commit()
-        except Exception as exc:  # noqa: BLE001 - one failing rule must not stop the others
+        except (Exception, asyncio.CancelledError) as exc:
             session.rollback()
-            session.execute(delete(OnlineEvalClaim).where(
+            budget_expired = isinstance(exc, TimeoutError) and budget_timeout.expired()
+            owned = (
                 OnlineEvalClaim.rule_id == rule.id, OnlineEvalClaim.run_id == run.id,
-                OnlineEvalClaim.token == token, OnlineEvalClaim.completed.is_(False)))
+                OnlineEvalClaim.token == token, OnlineEvalClaim.completed.is_(False))
+            if budget_expired or isinstance(exc, asyncio.CancelledError):
+                # Keep the incomplete claim visible to overlapping follow-ups while
+                # making it immediately reclaimable by the next worker.
+                session.execute(update(OnlineEvalClaim).where(*owned).values(
+                    claimed_at=now() - ONLINE_LEASE - timedelta(seconds=1)))
+            elif progress is not None:
+                # Persist failed attempts too, so a later budget slice reaches new rules.
+                session.execute(update(OnlineEvalClaim).where(*owned).values(completed=True))
+            else:
+                session.execute(delete(OnlineEvalClaim).where(*owned))
             session.commit()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            if budget_expired:
+                if progress is not None:
+                    progress["pending"] = True
+                break
             log.warning(json.dumps({"event": "online_eval_failed", "rule_id": rule.id,
                                     "run_id": run.id, "error": str(exc)[:200]}))
             continue
@@ -511,7 +538,11 @@ async def process_run(session: Session, run_id: str, redis: Any = None) -> None:
         return
     data = run_payload(run)
     if run.status == "completed":
-        await online_evaluate(session, run, redis)
+        progress: dict[str, bool] = {}
+        await online_evaluate(session, run, redis, progress=progress)
+        if progress.get("pending"):
+            session.rollback()
+            return
         if session.scalar(select(OnlineEvalClaim.run_id).join(
                 OnlineEvalRule, OnlineEvalRule.id == OnlineEvalClaim.rule_id).where(
                 OnlineEvalClaim.run_id == run.id, OnlineEvalRule.enabled.is_(True),

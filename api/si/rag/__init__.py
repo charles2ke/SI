@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import math
 import time
@@ -82,11 +83,14 @@ def reciprocal_rank_fusion(
 def _model_name() -> str:
     from si.models import embedding_dimensions, embedding_model
 
-    model = embedding_model()[:160]
+    model = embedding_model()
     if model == "local-hash":
         return model
     dimensions = embedding_dimensions()
-    return f"{model}:dimensions={dimensions or 'native'}"[:200]
+    # Older identities truncated at 160 characters; do not adopt ambiguous legacy vectors.
+    if len(model) >= 160:
+        model = f"sha256:{hashlib.sha256(model.encode('utf-8')).hexdigest()}"
+    return f"{model}:dimensions={dimensions or 'native'}"
 
 
 def stale_condition() -> Any:

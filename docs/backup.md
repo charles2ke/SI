@@ -39,7 +39,8 @@ sent, so receivers may see an event ID again. Practise a restore before you need
 ## Move one project
 
 A bundle is a JSON file with a project's agents (with releases and labels), prompts (with versions
-and labels), current dataset cases, and collection names with their document names.
+and labels), current dataset cases, and collection names with their document names. URL document
+names are replaced with `[URL document]` to avoid exposing credentials in URLs.
 
 ```sh
 si project export bundle.json                  # an admin key of the source project
@@ -48,6 +49,9 @@ si project import bundle.json                  # --skip-existing keeps items who
 ```
 
 An import succeeds completely or changes nothing, and creates new IDs. It lists the documents to
-upload again, because a bundle has no document contents. It also leaves out keys, members, webhooks,
-alerts, rules, experiments, runs, traces, evaluation results and earlier dataset versions, so it does
-not replace a database backup. Prompts and cases can hold sensitive text; treat the file accordingly.
+upload again, because a bundle has no document contents; URL placeholders do not identify their
+original addresses. With `--skip-existing`, an import rejects ambiguous matches when multiple source
+or target collections share the name of a collection in the other project. It also leaves out keys,
+members, webhooks, alerts, rules, experiments, runs, traces, evaluation results and earlier dataset
+versions, so it does not replace a database backup. Prompts and cases can hold sensitive text;
+treat the file accordingly.
