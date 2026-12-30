@@ -29,11 +29,14 @@ async def reembed(session_factory: Callable[[], Any], redis: Any = None,
             Collection.id.in_(select(Chunk.collection_id).where(stale_condition())))
         if project:
             statement = statement.where(Collection.project_id == project)
-        for project_id, collection_id, name in session.execute(statement).all():
+        collections = session.execute(statement).all()
+        session.commit()
+        for project_id, collection_id, name in collections:
             service = RAGService(session, ProjectGateway(session, project_id, redis))
             count = 0
             while done := await service.reembed(project_id, collection_id):
                 count += done
+            session.commit()
             total += count
             print(json.dumps({"project_id": project_id, "collection": name, "chunks": count}))
     return total

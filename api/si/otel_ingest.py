@@ -84,7 +84,7 @@ def _row(project_id: str, service: str, scope: str, span: dict[str, Any]) -> dic
     trace, identity = _hex(span.get("traceId"), 32), _hex(span.get("spanId"), 16)
     parent = str(span.get("parentSpanId") or "")
     start, end = int(span["startTimeUnixNano"]), int(span["endTimeUnixNano"])
-    if start <= 0 or end < start:
+    if not (0 <= start <= 2**64 - 1 and 0 <= end <= 2**64 - 1) or start <= 0 or end < start:
         raise ValueError("Invalid span times")
     attributes = _attributes(span.get("attributes"))
     status = span.get("status")

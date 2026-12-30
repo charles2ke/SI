@@ -1,12 +1,14 @@
 from dataclasses import replace
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select, text
+from sqlalchemy.dialects import postgresql
 from test_platform import (
     idp,  # noqa: F401 - fixture
     sign_in,
 )
 
+from si import bundle as bundle_module
 from si import projects, sso
 from si.db import (
     Agent,
@@ -35,6 +37,10 @@ def add(client, email, role="developer", **headers):
 def test_member_keys_follow_the_membership(client):
     assert client.get("/v1/members", headers={"x-api-key": "developer"}).status_code == 403
     assert add(client, "not-an-email").status_code == 422
+    assert client.post("/v1/api-keys", json={
+        "name": "Empty member", "user_id": ""}).status_code == 422
+    assert client.post("/v1/api-keys", json={
+        "name": "Blank member", "user_id": "   "}).status_code == 422
     member = add(client, " Ada@Example.com ".strip()).json()
     assert member["email"] == "ada@example.com" and member["active"] is True
     # The key takes the member's role, whatever role was asked for.
@@ -214,6 +220,123 @@ def test_bundle_moves_a_project(client, database, exported):
         assert "project.import" in session.scalars(
             select(Audit.action).where(Audit.project_id == "test-two")).all()
 
+
+def test_postgresql_request_session_is_not_globally_repeatable(database):
+    with database() as session:
+        if session.get_bind().dialect.name != "postgresql":
+            pytest.skip("PostgreSQL isolation regression")
+        assert session.scalar(text("SHOW transaction_isolation")) == "read committed"
+        assert session.scalar(select(APIKey.id).where(APIKey.key_hash == "missing")) is None
+
+
+def test_bundle_export_uses_repeatable_snapshot(database, exported, monkeypatch):
+    with database() as session:
+        if session.get_bind().dialect.name != "postgresql":
+            pytest.skip("PostgreSQL snapshot regression")
+        original_export = bundle_module.export
+        changed = False
+
+        def export_after_mutation(snapshot, project):
+            nonlocal changed
+            assert snapshot.scalar(text("SHOW transaction_isolation")) == "repeatable read"
+            if not changed:
+                changed = True
+                with database() as mutator:
+                    collection = mutator.scalar(select(Collection).where(
+                        Collection.project_id == "test-one", Collection.name == "Docs"))
+                    collection.name = "Changed after snapshot"
+                    mutator.commit()
+            return original_export(snapshot, project)
+
+        monkeypatch.setattr(bundle_module, "export", export_after_mutation)
+        snapshot = bundle_module.export_snapshot(session, "test-one")
+
+    assert snapshot["collections"][0]["name"] == "Docs"
+    with database() as session:
+        assert session.scalar(select(Collection.name).where(
+            Collection.project_id == "test-one")) == "Changed after snapshot"
+
+
+def test_sqlite_export_snapshot_begins_before_project_read(database):
+    with database() as session:
+        if session.get_bind().dialect.name != "sqlite":
+            pytest.skip("SQLite snapshot regression")
+        statements = []
+
+        def capture(connection, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(session.get_bind(), "before_cursor_execute", capture)
+        try:
+            snapshot = bundle_module.export_snapshot(session, "test-one")
+        finally:
+            event.remove(session.get_bind(), "before_cursor_execute", capture)
+
+    begin = next((i for i, statement in enumerate(statements)
+                  if statement.strip().upper() == "BEGIN"), None)
+    project_read = next((i for i, statement in enumerate(statements)
+                         if "FROM projects" in statement), None)
+    assert begin is not None
+    assert project_read is not None
+    assert begin < project_read
+    assert snapshot["project_name"] == "One"
+
+
+def test_import_project_lock_is_no_key_update():
+    statement = select(Project.id).where(Project.id == "test-two").with_for_update(key_share=True)
+    compiled = str(statement.compile(dialect=postgresql.dialect()))
+    assert "FOR NO KEY UPDATE" in compiled
+    assert "FOR UPDATE" not in compiled
+
+
+def test_import_revalidates_reused_collection_name(database, monkeypatch):
+    with database() as importer:
+        collection = Collection(project_id="test-two", name="Docs")
+        importer.add(collection)
+        importer.flush()
+        collection_id = collection.id
+        importer.commit()
+        original_lock = bundle_module.releases.lock_collections
+
+        def rename_then_lock(session, project_id, ids):
+            target = session.get(Collection, collection_id)
+            target.name = "Renamed"
+            session.flush()
+            return original_lock(session, project_id, ids)
+
+        monkeypatch.setattr(bundle_module.releases, "lock_collections", rename_then_lock)
+        bundle = bundle_module.Bundle.model_validate({
+            "format": "si-project",
+            "version": 1,
+            "collections": [{"id": "source", "name": "Docs", "documents": []}],
+        })
+        with pytest.raises(bundle_module.Conflict, match="changed"):
+            bundle_module.load(importer, "test-two", bundle, skip=True)
+
+
+def test_import_rejects_reused_collection_deleted_after_lookup(database, monkeypatch):
+    with database() as importer:
+        collection = Collection(project_id="test-two", name="Docs")
+        importer.add(collection)
+        importer.flush()
+        importer.commit()
+        original_lock = bundle_module.releases.lock_collections
+
+        def delete_then_lock(session, project_id, ids):
+            target = session.scalar(select(Collection).where(
+                Collection.project_id == project_id, Collection.name == "Docs"))
+            session.delete(target)
+            session.flush()
+            return original_lock(session, project_id, ids)
+
+        monkeypatch.setattr(bundle_module.releases, "lock_collections", delete_then_lock)
+        bundle = bundle_module.Bundle.model_validate({
+            "format": "si-project",
+            "version": 1,
+            "collections": [{"id": "source", "name": "Docs", "documents": []}],
+        })
+        with pytest.raises(bundle_module.Conflict, match="deleted"):
+            bundle_module.load(importer, "test-two", bundle, skip=True)
 
 def test_bundle_export_hides_url_document_names(client, database, exported):
     collection_id = exported["collections"][0]["id"]

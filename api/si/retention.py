@@ -60,8 +60,8 @@ def _purge_runs(session: Session, *conditions: ColumnElement[bool]) -> tuple[int
         _delete(session, delete(AnnotationItem).where(AnnotationItem.run_id.in_(ids)))
         _delete(session, delete(OnlineEvalClaim).where(OnlineEvalClaim.run_id.in_(ids)))
         _delete(session, delete(AutomationMatch).where(AutomationMatch.run_id.in_(ids)))
-        _delete(session, delete(WebhookDelivery).where(
-            WebhookDelivery.run_id.in_(ids), WebhookDelivery.status != "pending"))
+        # Webhook deliveries have independent retention; deleting a run must not expire
+        # a delivery that was created after the run or may still need replay.
         runs += _delete(session, delete(Run).where(Run.id.in_(ids)))
         session.commit()
     return runs, spans

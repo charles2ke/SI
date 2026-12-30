@@ -157,6 +157,42 @@ def test_embedding_settings_are_validated_at_startup(monkeypatch):
     assert any("EMBEDDING_MODEL" in problem for problem in invalid_model)
 
 
+@pytest.mark.parametrize(
+    "model",
+    ["gemini:gemini-embedding-001", "anthropic:embed", "ergo:embed", "mock:embed"],
+)
+def test_unsupported_embedding_providers_fail_startup_validation(monkeypatch, model):
+    monkeypatch.setenv("EMBEDDING_MODEL", model)
+    monkeypatch.delenv("EMBEDDING_DIMENSIONS", raising=False)
+    monkeypatch.delenv("OPENAI_COMPATIBLE_BASE_URL", raising=False)
+
+    problems = Settings(environment="development").problems()
+
+    expected = "Invalid EMBEDDING_MODEL" if model == "mock:embed" else "openai or compatible"
+    assert any(expected in item and "EMBEDDING_MODEL" in item for item in problems)
+
+
+@pytest.mark.parametrize(
+    ("model", "base_url"),
+    [
+        ("openai:text-embedding-3-small", None),
+        ("compatible:nomic-embed-text", None),
+        ("nomic-embed-text", "https://embeddings.example/v1"),
+    ],
+)
+def test_supported_embedding_providers_pass_startup_validation(monkeypatch, model, base_url):
+    monkeypatch.setenv("EMBEDDING_MODEL", model)
+    monkeypatch.delenv("EMBEDDING_DIMENSIONS", raising=False)
+    if base_url:
+        monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", base_url)
+    else:
+        monkeypatch.delenv("OPENAI_COMPATIBLE_BASE_URL", raising=False)
+
+    problems = Settings(environment="development").problems()
+
+    assert not any("EMBEDDING_MODEL" in item for item in problems)
+
+
 def test_startup_refuses_unsafe_production_settings(monkeypatch):
     monkeypatch.setattr(main, "settings", replace(main.settings, environment="production"))
 

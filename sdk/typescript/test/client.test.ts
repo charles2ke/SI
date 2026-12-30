@@ -62,6 +62,68 @@ test('a stream that ends early or reports an error rejects', async () => {
   await assert.rejects(consume('data: {"error":"failed"}\n\n'), /failed/);
 });
 
+test('stream deadline includes the first body byte', async () => {
+  let cancelled = false;
+  const stalled = new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array()); },
+    cancel() { cancelled = true; },
+  });
+  await assert.rejects(
+    (async () => {
+      for await (const _ of client(() => new Response(stalled), 10).stream('x')) { /* read */ }
+    })(),
+    /within 10 ms/,
+  );
+  assert.equal(cancelled, true);
+  assert.equal(stalled.locked, false);
+});
+
+test('stream cancellation after the first byte cancels and unlocks the reader', async () => {
+  let cancelled = false;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'));
+    },
+    cancel() { cancelled = true; },
+  });
+  const abort = new AbortController();
+  const stream = client(() => new Response(body), 10).stream('x', { signal: abort.signal });
+  assert.equal((await stream.next()).value, 'hi');
+  const next = stream.next();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  abort.abort(new Error('user left'));
+  await assert.rejects(next, /user left/);
+  assert.equal(cancelled, true);
+  assert.equal(body.locked, false);
+});
+
+test('stopping stream iteration cancels and unlocks the reader', async () => {
+  let cancelled = false;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'));
+    },
+    cancel() { cancelled = true; },
+  });
+  for await (const _ of client(() => new Response(body)).stream('x')) break;
+  assert.equal(cancelled, true);
+  assert.equal(body.locked, false);
+});
+
+test('stream rejects tool-enabled requests instead of dropping tool-call deltas', async () => {
+  let requests = 0;
+  const si = client(() => { requests++; return Response.json({}); });
+  await assert.rejects(
+    (async () => {
+      for await (const _ of si.stream('x', {
+        tools: [{ type: 'function', function: { name: 'lookup', parameters: {} } }],
+      })) { /* read */ }
+    })(),
+    /use chat/,
+  );
+  assert.equal(requests, 0);
+});
+
 test('errors carry the status and Retry-After but not the key', async () => {
   const si = client(() => new Response('{"detail":"Rate limit"}', {
     status: 429, headers: { 'retry-after': '30' },

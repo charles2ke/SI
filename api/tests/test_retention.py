@@ -68,6 +68,10 @@ def test_purge_removes_only_expired_records(database, monkeypatch):
                             event_id="delivered-event", event="run.completed", body="{}",
                             run_id="old-done", status="delivered", max_attempts=3,
                             next_attempt_at=old, created_at=old),
+            WebhookDelivery(id="fresh-dead", project_id="test-one", webhook_id=hook.id,
+                            event_id="fresh-dead-event", event="run.completed", body="{}",
+                            run_id="old-done", status="dead", max_attempts=3,
+                            next_attempt_at=recent, created_at=recent),
         ])
         session.flush()
         session.add_all([
@@ -80,14 +84,14 @@ def test_purge_removes_only_expired_records(database, monkeypatch):
     monkeypatch.setattr("si.retention.BATCH", 1)
     counts = purge(replace(settings, retention_days=30, audit_retention_days=365), database)
     assert counts == {"spans": 2, "runs": 3, "memories": 1, "audits": 1,
-                      "webhook_deliveries": 0}
+                      "webhook_deliveries": 1}
     with database() as session:
         assert set(session.scalars(select(Run.id))) == {"old-waiting", "new-done"}
         assert set(session.scalars(select(Span.id))) == {"new-span"}
         assert set(session.scalars(select(Memory.id))) == {"old-long"}
         assert set(session.scalars(select(Audit.id))) == {"old-audit"}
         assert set(session.scalars(select(Feedback.id))) == {"new-feedback"}
-        assert set(session.scalars(select(WebhookDelivery.id))) == {"pending"}
+        assert set(session.scalars(select(WebhookDelivery.id))) == {"pending", "fresh-dead"}
 
 
 def test_delivery_retention_rechecks_status_before_delete(database):

@@ -206,20 +206,44 @@ export class SiClient {
   ): AsyncGenerator<T, void, undefined> {
     const controller = new AbortController();
     let stop = this.#deadline(controller, options);
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
       const response = await this.#send(method, path, options, controller.signal);
-      // Only the wait for headers is limited; a stream may run for as long as the run does.
-      stop();
-      const abort = () => controller.abort(options.signal?.reason);
-      options.signal?.addEventListener('abort', abort, { once: true });
-      stop = () => options.signal?.removeEventListener('abort', abort);
-      if (options.signal?.aborted) abort();
       if (!response.body) throw new SiError('SI returned an empty stream');
       const decoder = new TextDecoder();
-      const reader = response.body.getReader();
+      reader = response.body.getReader();
+      const bodyReader = reader;
       let buffer = '';
+      let firstRead = true;
+      const read = () => new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+        if (controller.signal.aborted) {
+          reject(controller.signal.reason);
+          return;
+        }
+        const abort = () => reject(controller.signal.reason);
+        controller.signal.addEventListener('abort', abort, { once: true });
+        bodyReader.read().then(
+          (value) => {
+            controller.signal.removeEventListener('abort', abort);
+            resolve(value);
+          },
+          (error) => {
+            controller.signal.removeEventListener('abort', abort);
+            reject(error);
+          },
+        );
+      });
       for (;;) {
-        const { done, value } = await reader.read();
+        const { done, value } = await read();
+        if (firstRead && !done && value.byteLength > 0) {
+          firstRead = false;
+          // The deadline covers response headers and the first body byte, but not the stream lifetime.
+          stop();
+          const abort = () => controller.abort(options.signal?.reason);
+          options.signal?.addEventListener('abort', abort, { once: true });
+          stop = () => options.signal?.removeEventListener('abort', abort);
+          if (options.signal?.aborted) abort();
+        }
         buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() ?? '';
@@ -237,6 +261,10 @@ export class SiClient {
       stop();
       // Also releases the connection when the caller stops iterating early.
       controller.abort();
+      if (reader) {
+        void reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
     }
   }
 
@@ -258,6 +286,9 @@ export class SiClient {
   async *stream(input: ChatInput, options: ChatOptions & CallOptions = {}):
       AsyncGenerator<string, void, undefined> {
     const { signal, timeoutMs, ...body } = options;
+    if (body.tools?.length) {
+      throw new SiError('SI streaming does not support tool calls; use chat() and execute the returned tool calls');
+    }
     type Chunk = { error?: unknown; choices?: { delta?: { content?: string } }[] };
     for await (const chunk of this.#events<Chunk>('post', '/v1/chat/completions', {
       signal, timeoutMs, body: { ...body, messages: messages(input), stream: true },

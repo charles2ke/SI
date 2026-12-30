@@ -2,20 +2,178 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import hashlib
+import importlib
 import io
 import math
+import os
+import threading
 import time
+import weakref
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from typing import cast as type_cast
 
-from sqlalchemy import and_, cast, func, or_, select, update
+from sqlalchemy import and_, cast, create_engine, func, or_, select, text, update
+from sqlalchemy.pool import NullPool
 
 from .network import allowed_hosts, safe_fetch
 
 MAX_DOCUMENT_BYTES = 5_000_000
 MAX_DOCUMENT_CHARACTERS = 2_000_000
+
+
+class _LocalReembedMutex:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_IN_MEMORY_REEMBED_LOCKS: weakref.WeakValueDictionary[
+    tuple[Any, str, str], _LocalReembedMutex
+] = weakref.WeakValueDictionary()
+_IN_MEMORY_REEMBED_LOCKS_GUARD = threading.Lock()
+
+
+def _sqlite_reembed_lock_path(bind: Any, project_id: str, collection_id: str) -> Path | None:
+    database = bind.url.database
+    if not database or database == ":memory:":
+        return None
+    if database.startswith("file:"):
+        database = database.removeprefix("file:")
+        if database == ":memory:" or bind.url.query.get("mode") == "memory":
+            return None
+        database = database.split("?", 1)[0]
+    path = Path(database).expanduser().resolve()
+    identity = hashlib.sha256(f"{project_id}\0{collection_id}".encode()).hexdigest()[:24]
+    return path.with_name(f".{path.name}.si-reembed-{identity}.lock")
+
+
+@asynccontextmanager
+async def _local_reembed_lock(bind: Any, project_id: str, collection_id: str):
+    with _IN_MEMORY_REEMBED_LOCKS_GUARD:
+        key = (bind, project_id, collection_id)
+        mutex = _IN_MEMORY_REEMBED_LOCKS.get(key)
+        if mutex is None:
+            mutex = _LocalReembedMutex()
+            _IN_MEMORY_REEMBED_LOCKS[key] = mutex
+    acquired = False
+    try:
+        while not acquired:
+            acquired = mutex.lock.acquire(blocking=False)
+            if not acquired:
+                await asyncio.sleep(0.05)
+        yield
+    finally:
+        if acquired:
+            mutex.lock.release()
+
+
+@asynccontextmanager
+async def _sqlite_file_reembed_lock(descriptor: int, platform: str | None = None):
+    platform = platform or os.name
+    if platform == "posix":
+        import fcntl
+
+        def acquire() -> None:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def release() -> None:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+    elif platform == "nt":
+        msvcrt = type_cast(Any, importlib.import_module("msvcrt"))
+
+        def acquire() -> None:
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+
+        def release() -> None:
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+
+    else:
+        raise RuntimeError(f"File-backed SQLite locks are unsupported on {platform}")
+
+    acquired = False
+    try:
+        while not acquired:
+            try:
+                acquire()
+                acquired = True
+            except BlockingIOError:
+                await asyncio.sleep(0.05)
+            except OSError as exc:
+                if platform != "nt" or exc.errno != errno.EACCES:
+                    raise
+                await asyncio.sleep(0.05)
+        yield
+    finally:
+        if acquired:
+            release()
+
+
+@asynccontextmanager
+async def _reembed_lock(session: Any, project_id: str, collection_id: str):
+    """Serialize a collection's re-embedding across processes and gateway commits."""
+    bind = session.get_bind()
+    if bind.dialect.name == "postgresql":
+        # A transaction-scoped lock stays pinned to its backend through gateway commits and
+        # works with transaction-pooling PgBouncer.
+        lock_engine = create_engine(bind.url, poolclass=NullPool)
+        connection = None
+        lock_key = int.from_bytes(
+            hashlib.sha256(f"si:rag:reembed:{project_id}\0{collection_id}".encode())
+            .digest()[:8],
+            byteorder="big",
+            signed=True,
+        )
+        acquired = False
+        try:
+            connection = lock_engine.connect()
+            while not acquired:
+                acquired = bool(connection.execute(
+                    text("SELECT pg_try_advisory_xact_lock(:lock_key)"),
+                    {"lock_key": lock_key},
+                ).scalar_one())
+                if not acquired:
+                    connection.commit()
+                    await asyncio.sleep(0.05)
+            yield
+        finally:
+            try:
+                if connection is not None and acquired:
+                    connection.rollback()
+            except BaseException:
+                if connection is not None:
+                    connection.invalidate()
+                raise
+            finally:
+                try:
+                    if connection is not None:
+                        connection.close()
+                finally:
+                    lock_engine.dispose()
+        return
+
+    if bind.dialect.name == "sqlite":
+        async with _local_reembed_lock(bind, project_id, collection_id):
+            lock_path = _sqlite_reembed_lock_path(bind, project_id, collection_id)
+            if lock_path is None:
+                yield
+                return
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                async with _sqlite_file_reembed_lock(descriptor):
+                    yield
+            finally:
+                os.close(descriptor)
+        return
+
+    raise RuntimeError(f"Re-embedding locks are unsupported for {bind.dialect.name}")
 
 
 def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 150) -> list[str]:
@@ -247,29 +405,30 @@ class RAGService:
         """
         from si.db import Chunk
 
-        self._collections(project_id, [collection_id])
-        done = 0
-        while done < limit:
-            rows = self.session.execute(
-                select(Chunk.id, Chunk.text)
-                .where(Chunk.project_id == project_id, Chunk.collection_id == collection_id,
-                       stale_condition())
-                .order_by(Chunk.id).limit(min(64, limit - done))
-            ).all()
-            if not rows:
-                break
-            vectors = await self._embed(project_id, [row.text for row in rows])
-            if len(vectors) != len(rows):
-                raise ValueError("Embedding count does not match input")
-            for vector in vectors:
-                self._validate_vector(vector)
-            for row, vector in zip(rows, vectors, strict=True):
-                self.session.execute(update(Chunk).where(Chunk.id == row.id).values(
-                    embedding=vector, embedding_dimensions=len(vector),
-                    embedding_model=_model_name()))
-            self.session.commit()
-            done += len(rows)
-        return done
+        async with _reembed_lock(self.session, project_id, collection_id):
+            self._collections(project_id, [collection_id])
+            done = 0
+            while done < limit:
+                rows = self.session.execute(
+                    select(Chunk.id, Chunk.text)
+                    .where(Chunk.project_id == project_id, Chunk.collection_id == collection_id,
+                           stale_condition())
+                    .order_by(Chunk.id).limit(min(64, limit - done))
+                ).all()
+                if not rows:
+                    break
+                vectors = await self._embed(project_id, [row.text for row in rows])
+                if len(vectors) != len(rows):
+                    raise ValueError("Embedding count does not match input")
+                for vector in vectors:
+                    self._validate_vector(vector)
+                for row, vector in zip(rows, vectors, strict=True):
+                    self.session.execute(update(Chunk).where(Chunk.id == row.id).values(
+                        embedding=vector, embedding_dimensions=len(vector),
+                        embedding_model=_model_name()))
+                self.session.commit()
+                done += len(rows)
+            return done
 
     def _document_names(self, document_ids: set[Any]) -> dict[Any, str]:
         from si.db import Document

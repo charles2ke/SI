@@ -502,6 +502,9 @@ docker compose exec worker python -m si.reembed   # every project; --project ID 
 ```
 
 You can also use **Knowledge**, or `si collection reembed`. Calls count against project budgets.
+Re-embedding is serialized per collection. File-backed SQLite keeps lock files beside the
+database; its directory must be writable and support file locking. Do not remove active lock files.
+PostgreSQL re-embedding uses a separate connection for its advisory lock.
 Until a passage is re-embedded, only keyword search finds it. If you already used an
 `EMBEDDING_MODEL` before this version, its vectors have 64 dimensions: re-embed, or set
 `EMBEDDING_DIMENSIONS=64`.

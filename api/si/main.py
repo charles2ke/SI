@@ -320,7 +320,7 @@ def delete_member(member_id: str, session: DB, key: Admin):
 
 @app.get("/v1/project/export")
 def export_project(session: DB, key: Admin):
-    result = bundle.export(session, session.get_one(Project, key.project_id))
+    result = bundle.export_snapshot(session, key.project_id)
     audit(session, key, "project.export", key.project_id)
     session.commit()
     return result
@@ -334,7 +334,8 @@ def import_project(body: bundle.Bundle, session: DB, key: Admin,
         for tools in (agent.config.tools, *(release.config.tools for release in agent.releases)):
             check_tools(tools)
     # Serialize with prompt versioning and other imports.
-    session.execute(select(Project).where(Project.id == key.project_id).with_for_update())
+    session.execute(select(Project).where(Project.id == key.project_id)
+                    .with_for_update(key_share=True))
     try:
         result = bundle.load(session, key.project_id, body, skip=on_conflict == "skip")
     except bundle.Conflict as exc:
@@ -657,11 +658,14 @@ async def reembed_collection(
     from si.agents.runtime import ProjectGateway
     from si.rag import RAGService, stale_condition
     owned(session, Collection, collection_id, key.project_id)
+    # Release the validation snapshot and pooled connection before waiting on the lock.
+    session.commit()
     try:
         done = await RAGService(session, ProjectGateway(session, key.project_id, redis)).reembed(
             key.project_id, collection_id, limit)
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        status = 404 if str(exc) == "Collection not found in project" else 422
+        raise HTTPException(status, str(exc)) from exc
     remaining = session.scalar(select(func.count()).select_from(Chunk).where(
         Chunk.collection_id == collection_id, stale_condition())) or 0
     audit(session, key, "collection.reembed", collection_id)

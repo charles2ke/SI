@@ -124,6 +124,20 @@ def export(session: Session, project: Project) -> dict[str, Any]:
     }
 
 
+def export_snapshot(session: Session, project_id: str) -> dict[str, Any]:
+    """Export on a dedicated session whose first PostgreSQL snapshot precedes every export read."""
+    bind = session.get_bind()
+    with Session(bind=bind, expire_on_commit=False) as snapshot:
+        if bind.dialect.name == "postgresql":
+            snapshot.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        elif bind.dialect.name == "sqlite":
+            snapshot.connection().exec_driver_sql("BEGIN")
+        project = snapshot.get(Project, project_id)
+        if project is None:
+            raise ValueError("Project not found")
+        return export(snapshot, project)
+
+
 def _unique(what: str, values: list[Any]) -> None:
     if len(values) != len(set(values)):
         raise ValueError(f"The bundle repeats a {what}")
@@ -182,6 +196,26 @@ def load(session: Session, project_id: str, bundle: Bundle, *, skip: bool) -> di
             if name in seen and name in existing["collections"]:
                 raise Conflict(f"Multiple collections in the bundle are named: {name}")
             seen.add(name)
+
+    reused_ids = sorted({
+        existing["collections"][name]
+        for name in names["collections"]
+        if name in existing["collections"]
+    })
+    if reused_ids:
+        if not releases.lock_collections(session, project_id, reused_ids):
+            raise Conflict("A collection used by this import was deleted")
+        locked = dict(session.execute(
+            select(Collection.id, Collection.name)
+            .where(Collection.project_id == project_id, Collection.id.in_(reused_ids))
+            .order_by(Collection.id)
+            .with_for_update()
+        ).all())
+        for name in names["collections"]:
+            if name in existing["collections"]:
+                target_id = existing["collections"][name]
+                if locked.get(target_id) != name:
+                    raise Conflict(f"Collection changed while importing: {name}")
 
     ids: dict[str, str] = {}
     for entry in bundle.collections:

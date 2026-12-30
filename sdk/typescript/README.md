@@ -44,6 +44,9 @@ if (run.status === 'waiting_approval') await si.approveRun(run.id);
 for await (const event of si.runEvents(run.id)) console.log(event.type);
 ```
 
+`stream()` yields text only. Tool-enabled chat requests must use `chat()` and inspect the returned
+`tool_calls`; the streaming helper rejects tool-enabled requests instead of silently dropping calls.
+
 `runAgent` needs a running worker, and rejects unless the run completes or waits for approval.
 
 Every endpoint is reachable, with typed paths, queries, bodies and answers, through `request`:

@@ -1,14 +1,28 @@
 import asyncio
+import errno
 import socket
+import sys
+import threading
 from types import SimpleNamespace
 
 import httpx2
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
-from si.db import Chunk, Collection, Span
-from si.rag import RAGService, chunk_text, parse_document, reciprocal_rank_fusion, stale_condition
+from si.db import Base, Chunk, Collection, Project, Span
+from si.rag import (
+    RAGService,
+    _reembed_lock,
+    _sqlite_file_reembed_lock,
+    _sqlite_reembed_lock_path,
+    chunk_text,
+    parse_document,
+    reciprocal_rank_fusion,
+    stale_condition,
+)
 from si.rag.network import UnsafeURLError, safe_fetch
 
 
@@ -335,3 +349,360 @@ async def test_reembed_endpoint_and_command(client, database, rag, monkeypatch, 
     assert await reembed(database, redis, project="test-two") == 0
     assert await reembed(database, redis) == 1
     assert await reembed(database, redis) == 0
+
+
+async def test_reembed_command_releases_noop_read_before_next_collection(monkeypatch):
+    from si.reembed import reembed
+
+    calls = []
+
+    class Session:
+        reading = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def execute(self, statement):
+            self.reading = True
+            return SimpleNamespace(all=lambda: [
+                ("test-one", "first", "First"), ("test-one", "second", "Second"),
+            ])
+
+        def commit(self):
+            self.reading = False
+
+    session = Session()
+
+    class NoopService:
+        def __init__(self, supplied_session, gateway):
+            assert supplied_session is session
+
+        async def reembed(self, project_id, collection_id):
+            assert not session.reading
+            calls.append(collection_id)
+            session.reading = True
+            return 0
+
+    monkeypatch.setattr("si.reembed.RAGService", NoopService)
+    assert await reembed(lambda: session) == 0
+    assert calls == ["first", "second"]
+    assert not session.reading
+
+
+async def test_concurrent_sqlite_reembedding_serializes_gateway_commits(database):
+    with database() as session:
+        session.add(Collection(id="reembed-lock", project_id="test-one", name="Documents"))
+        session.flush()
+        session.add(
+            Chunk(
+                project_id="test-one",
+                collection_id="reembed-lock",
+                text="stored text",
+                embedding=[0.0] * 64,
+                embedding_dimensions=64,
+                embedding_model="openai:previous",
+            )
+        )
+        session.commit()
+
+    calls = []
+    first_gateway_commit = asyncio.Event()
+    release_first_gateway = asyncio.Event()
+
+    class CommittingGateway:
+        def __init__(self, session):
+            self.session = session
+
+        async def embed(self, texts):
+            calls.append(texts)
+            self.session.commit()
+            if len(calls) == 1:
+                first_gateway_commit.set()
+                await release_first_gateway.wait()
+            return [[1.0] + [0.0] * 63 for _ in texts]
+
+    async def reembed():
+        with database() as session:
+            return await RAGService(session, CommittingGateway(session)).reembed(
+                "test-one", "reembed-lock"
+            )
+
+    first = asyncio.create_task(reembed())
+    await first_gateway_commit.wait()
+    second = asyncio.create_task(reembed())
+    await asyncio.sleep(0.02)
+    calls_while_first_is_paused = len(calls)
+    release_first_gateway.set()
+
+    assert await asyncio.gather(first, second) == [1, 0]
+    assert calls_while_first_is_paused == 1
+
+
+async def test_in_memory_sqlite_lock_coordinates_threads_and_releases_on_cancellation(monkeypatch):
+    engine = create_engine(
+        "sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False},
+    )
+    session = SimpleNamespace(get_bind=lambda: engine)
+    held = asyncio.Event()
+    main_thread = threading.get_ident()
+    original_sleep = asyncio.sleep
+
+    async def cancel_contended_wait(delay):
+        if threading.get_ident() != main_thread:
+            raise asyncio.CancelledError
+        await original_sleep(delay)
+
+    monkeypatch.setattr("si.rag.asyncio.sleep", cancel_contended_wait)
+
+    async def hold():
+        async with _reembed_lock(session, "project", "collection"):
+            held.set()
+            await asyncio.Event().wait()
+
+    async def compete(cancel_in_body=False):
+        try:
+            async with _reembed_lock(session, "project", "collection"):
+                if cancel_in_body:
+                    raise asyncio.CancelledError
+                return "acquired"
+        except asyncio.CancelledError:
+            return "cancelled"
+
+    holder = asyncio.create_task(hold())
+    try:
+        await held.wait()
+        # A contended acquisition cancels deterministically at its first async wait.
+        assert await asyncio.to_thread(lambda: asyncio.run(compete())) == "cancelled"
+        # Cancelling a waiter must not release the other thread's lock.
+        assert await asyncio.to_thread(lambda: asyncio.run(compete())) == "cancelled"
+        holder.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await holder
+        assert await asyncio.to_thread(lambda: asyncio.run(compete())) == "acquired"
+        assert await asyncio.to_thread(lambda: asyncio.run(compete(True))) == "cancelled"
+        assert await asyncio.to_thread(lambda: asyncio.run(compete())) == "acquired"
+    finally:
+        holder.cancel()
+        await asyncio.gather(holder, return_exceptions=True)
+        engine.dispose()
+
+
+async def test_file_backed_sqlite_concurrent_reembedding_serializes_gateway_commits(tmp_path):
+    database_path = tmp_path / "reembed-lock.sqlite"
+    engine_one = create_engine(f"sqlite:///{database_path}", connect_args={"check_same_thread": False})
+    engine_two = create_engine(f"sqlite:///{database_path}", connect_args={"check_same_thread": False})
+    sessions_one = sessionmaker(engine_one, expire_on_commit=False)
+    sessions_two = sessionmaker(engine_two, expire_on_commit=False)
+    lock_path = _sqlite_reembed_lock_path(engine_one, "test-one", "reembed-file")
+    invalid_lock_path = _sqlite_reembed_lock_path(engine_one, "test-one", "missing")
+    calls = []
+    first_gateway_commit = asyncio.Event()
+    release_first_gateway = asyncio.Event()
+    tasks = []
+
+    class CommittingGateway:
+        def __init__(self, session):
+            self.session = session
+
+        async def embed(self, texts):
+            calls.append(texts)
+            self.session.commit()
+            if len(calls) == 1:
+                first_gateway_commit.set()
+                await release_first_gateway.wait()
+            return [[1.0] + [0.0] * 63 for _ in texts]
+
+    async def reembed(factory):
+        with factory() as session:
+            return await RAGService(session, CommittingGateway(session)).reembed(
+                "test-one", "reembed-file"
+            )
+
+    try:
+        Base.metadata.create_all(engine_one)
+        with sessions_one() as session:
+            session.add(Project(id="test-one", name="One"))
+            session.add(Collection(id="reembed-file", project_id="test-one", name="Documents"))
+            session.flush()
+            session.add(
+                Chunk(
+                    project_id="test-one",
+                    collection_id="reembed-file",
+                    text="stored text",
+                    embedding=[0.0] * 64,
+                    embedding_dimensions=64,
+                    embedding_model="openai:previous",
+                )
+            )
+            session.commit()
+
+        from fastapi import HTTPException
+
+        from si.main import reembed_collection
+
+        with sessions_one() as session:
+            with pytest.raises(HTTPException) as missing:
+                await reembed_collection(
+                    "missing", session, SimpleNamespace(project_id="test-one"), None,
+                )
+            assert missing.value.status_code == 404
+        assert invalid_lock_path is not None and not invalid_lock_path.exists()
+
+        tasks.append(asyncio.create_task(reembed(sessions_one)))
+        await asyncio.wait_for(first_gateway_commit.wait(), timeout=5)
+        tasks.append(asyncio.create_task(reembed(sessions_two)))
+        await asyncio.sleep(0.05)
+        calls_while_first_is_paused = len(calls)
+        release_first_gateway.set()
+
+        assert await asyncio.gather(*tasks) == [1, 0]
+        assert calls_while_first_is_paused == 1
+    finally:
+        release_first_gateway.set()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        engine_two.dispose()
+        engine_one.dispose()
+        database_path.unlink(missing_ok=True)
+        if lock_path is not None:
+            lock_path.unlink(missing_ok=True)
+        if invalid_lock_path is not None:
+            invalid_lock_path.unlink(missing_ok=True)
+
+
+@pytest.mark.asyncio
+async def test_postgres_reembed_lock_survives_gateway_commit(monkeypatch):
+    statements = []
+    connection_events = []
+
+    class Result:
+        def scalar_one(self):
+            return True
+
+    class Connection:
+        def execute(self, statement, params=None):
+            statements.append(str(statement))
+            return Result()
+
+        def commit(self):
+            connection_events.append("lock-commit")
+
+        def rollback(self):
+            connection_events.append("lock-rollback")
+
+        def close(self):
+            connection_events.append("close")
+
+        def invalidate(self):
+            connection_events.append("invalidate")
+
+    connection = Connection()
+
+    class LockEngine:
+        def connect(self):
+            return connection
+
+        def dispose(self):
+            connection_events.append("engine-dispose")
+
+    lock_engine = LockEngine()
+
+    class Bind:
+        dialect = SimpleNamespace(name="postgresql")
+        url = "postgresql+psycopg://localhost/db"
+
+    class Session:
+        def get_bind(self):
+            return bind
+
+        def commit(self):
+            connection_events.append("gateway-commit")
+
+    bind = Bind()
+    monkeypatch.setattr("si.rag.create_engine", lambda *args, **kwargs: lock_engine)
+    async with _reembed_lock(Session(), "project", "collection"):
+        Session().commit()
+
+    assert any("pg_try_advisory_xact_lock" in statement for statement in statements)
+    assert "pg_advisory_lock(" not in " ".join(statements)
+    assert connection_events.index("gateway-commit") < connection_events.index("lock-rollback")
+    assert connection_events.index("lock-rollback") < connection_events.index("close")
+
+
+@pytest.mark.asyncio
+async def test_postgres_reembed_lock_is_released_on_cancellation(monkeypatch):
+    statements = []
+    connection_events = []
+
+    class Result:
+        def scalar_one(self):
+            return True
+
+    class Connection:
+        def execute(self, statement, params=None):
+            statements.append(str(statement))
+            return Result()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            connection_events.append("lock-rollback")
+
+        def close(self):
+            connection_events.append("close")
+
+        def invalidate(self):
+            connection_events.append("invalidate")
+
+    connection = Connection()
+
+    class LockEngine:
+        def connect(self):
+            return connection
+
+        def dispose(self):
+            connection_events.append("engine-dispose")
+
+    lock_engine = LockEngine()
+
+    class Bind:
+        dialect = SimpleNamespace(name="postgresql")
+        url = "postgresql+psycopg://localhost/db"
+
+    class Session:
+        def get_bind(self):
+            return bind
+
+    bind = Bind()
+    monkeypatch.setattr("si.rag.create_engine", lambda *args, **kwargs: lock_engine)
+    with pytest.raises(asyncio.CancelledError):
+        async with _reembed_lock(Session(), "project", "collection"):
+            raise asyncio.CancelledError
+
+    assert any("pg_try_advisory_xact_lock" in statement for statement in statements)
+    assert connection_events == ["lock-rollback", "close", "engine-dispose"]
+
+
+@pytest.mark.asyncio
+async def test_windows_sqlite_file_lock_releases_after_cancellation(monkeypatch):
+    attempts = []
+    lock_modes = SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2)
+
+    def locking(descriptor, mode, size):
+        attempts.append(mode)
+        if mode == lock_modes.LK_NBLCK and attempts.count(mode) == 1:
+            raise OSError(errno.EACCES, "region already locked")
+
+    lock_modes.locking = locking
+    monkeypatch.setitem(sys.modules, "msvcrt", lock_modes)
+    monkeypatch.setattr("si.rag.os.lseek", lambda *args: 0)
+
+    with pytest.raises(asyncio.CancelledError):
+        async with _sqlite_file_reembed_lock(12, platform="nt"):
+            raise asyncio.CancelledError
+
+    assert attempts == [lock_modes.LK_NBLCK, lock_modes.LK_NBLCK, lock_modes.LK_UNLCK]

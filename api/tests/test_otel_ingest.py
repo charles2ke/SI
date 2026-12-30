@@ -87,7 +87,8 @@ def test_content_is_redacted_when_trace_content_is_off(client, monkeypatch):
 
 def test_malformed_spans_are_rejected_without_losing_the_rest(client):
     bad = [span(traceId="xyz"), span(spanId="0" * 16), span(endTimeUnixNano="1"),
-           span(startTimeUnixNano=None), span(endTimeUnixNano="9" * 40)]
+           span(startTimeUnixNano=None), span(endTimeUnixNano="9" * 40),
+           span(endTimeUnixNano="221845392000000000000")]
     future = span("1111111111111111", endTimeUnixNano=str(time.time_ns() + 10**18))
     result = client.post(URL, json=payload(*bad, future)).json()
     assert result["partialSuccess"]["rejectedSpans"] == len(bad)

@@ -1,6 +1,6 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 RunStatus = Literal[
     "queued", "running", "waiting_approval", "cancelling",
@@ -19,6 +19,13 @@ class KeyCreate(Input):
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
     # A member the key belongs to; it then has their role and ends with their membership.
     user_id: str | None = Field(default=None, max_length=36)
+
+    @field_validator("user_id")
+    @classmethod
+    def reject_empty_user_id(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("user_id must not be empty")
+        return value
 
 
 class MemberCreate(Input):

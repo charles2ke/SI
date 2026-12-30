@@ -36,14 +36,20 @@ def regressions(baseline: list[dict[str, Any]],
     counts = {"improved": 0, "regressed": 0, "unchanged": 0}
     for before, after in pairs(baseline, candidate):
         delta = after["score"] - before["score"]
-        change = "improved" if delta > 1e-9 else "regressed" if delta < -1e-9 else "unchanged"
+        error = after.get("error")
+        change = (
+            "regressed" if error and not before.get("error")
+            else "improved" if delta > 1e-9
+            else "regressed" if delta < -1e-9
+            else "unchanged"
+        )
         counts[change] += 1
         cases.append({
             "index": after["index"], "input": after["input"], "change": change,
             "delta": round(delta, 6), "baseline_score": before["score"],
             "score": after["score"], "newly_failing": before["passed"] and not after["passed"],
             "newly_passing": after["passed"] and not before["passed"],
-            "error": after.get("error")})
+            "error": error})
     return {**counts, "newly_failing": sum(case["newly_failing"] for case in cases),
             "newly_passing": sum(case["newly_passing"] for case in cases), "cases": cases}
 

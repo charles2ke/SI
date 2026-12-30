@@ -3,9 +3,10 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
-from si import events
+from si import automation, events
 from si.db import AutomationMatch, AutomationRule, EvalRun, Feedback, Run, new_id
 from si.evals.compare import pairwise, regressions
 from si.evals.templates import TEMPLATES, retrieved_context
@@ -220,6 +221,9 @@ def test_failed_runs_are_routed_once(client, database, queued):
         asyncio.run(events.run_finished(session, session.get(Run, run_id)))
     assert queued == []
     process(database, run_id)
+    with database() as session:
+        assert automation.apply(session, session.get(Run, run_id)) == 0
+        session.commit()
     process(database, run_id)
     counts = client.get(f"/v1/annotation-queues/{queue['id']}").json()["counts"]
     assert counts["pending"] == 1
@@ -241,6 +245,115 @@ def test_failed_runs_are_routed_once(client, database, queued):
     with database() as session:
         assert session.scalar(select(func.count()).select_from(AutomationRule)) == 0
         assert session.scalar(select(func.count()).select_from(AutomationMatch)) == 0
+
+
+@pytest.mark.parametrize(
+    ("action", "table"),
+    [("annotation_queue", "annotation_queues"), ("dataset", "datasets")],
+)
+def test_automation_locks_destination_before_match(client, database, action, table):
+    agent = make_agent(client)
+    if action == "annotation_queue":
+        path, body = "/v1/annotation-queues", {"name": "Target"}
+    else:
+        path, body = "/v1/datasets", {
+            "name": "Target", "items": [{"input": "seed", "expected": None}],
+        }
+    target = client.post(
+        path, json=body,
+    ).json()
+    client.post("/v1/automations", json={
+        "name": "Failures", "trigger": "run_failed", "action": action,
+        "target_id": target["id"],
+    })
+    run_id = add_run(database, agent)
+    statements = []
+    engine = database.kw["bind"]
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        lowered = statement.lower()
+        if f"from {table}" in lowered or "insert into automation_matches" in lowered:
+            statements.append(lowered)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with database() as session:
+            run_item = session.get(Run, run_id)
+            automation.apply(session, run_item)
+            session.commit()
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    target_lock = next(i for i, sql in enumerate(statements) if f"from {table}" in sql)
+    match_insert = next(
+        i for i, sql in enumerate(statements) if "insert into automation_matches" in sql
+    )
+    assert target_lock < match_insert
+
+
+def test_transient_automation_failure_keeps_followup_retryable(
+        client, database, monkeypatch):
+    agent = make_agent(client)
+    queue = client.post("/v1/annotation-queues", json={"name": "Review"}).json()
+    client.post("/v1/automations", json={
+        "name": "Failures", "trigger": "run_failed", "action": "annotation_queue",
+        "target_id": queue["id"],
+    })
+    run_id = add_run(database, agent)
+    route = automation._route
+    failed_once = False
+
+    def fail_once(*args):
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise OperationalError("route", {}, RuntimeError("deadlock"))
+        return route(*args)
+
+    monkeypatch.setattr(automation, "_route", fail_once)
+    with pytest.raises(OperationalError):
+        process(database, run_id)
+
+    with database() as session:
+        assert not session.get(Run, run_id).followup_processed
+        assert session.scalar(select(func.count()).select_from(AutomationMatch)) == 0
+
+    process(database, run_id)
+    with database() as session:
+        assert session.get(Run, run_id).followup_processed
+        assert session.scalar(select(func.count()).select_from(AutomationMatch)) == 1
+    assert client.get(f"/v1/annotation-queues/{queue['id']}").json()["counts"]["pending"] == 1
+
+
+@pytest.mark.parametrize("error_type", [DBAPIError, IntegrityError])
+def test_unclassified_database_errors_keep_followup_retryable(
+        client, database, monkeypatch, error_type):
+    agent = make_agent(client)
+    queue = client.post("/v1/annotation-queues", json={"name": "Review"}).json()
+    client.post("/v1/automations", json={
+        "name": "Failures", "trigger": "run_failed", "action": "annotation_queue",
+        "target_id": queue["id"],
+    })
+    run_id = add_run(database, agent)
+    route = automation._route
+
+    def fail(*args):
+        raise error_type("route", {}, RuntimeError("database failure"))
+
+    monkeypatch.setattr(automation, "_route", fail)
+    with pytest.raises(error_type):
+        process(database, run_id)
+
+    with database() as session:
+        assert not session.get(Run, run_id).followup_processed
+        assert session.scalar(select(func.count()).select_from(AutomationMatch)) == 0
+
+    monkeypatch.setattr(automation, "_route", route)
+    process(database, run_id)
+    with database() as session:
+        assert session.get(Run, run_id).followup_processed
+        assert session.scalar(select(func.count()).select_from(AutomationMatch)) == 1
+    assert client.get(f"/v1/annotation-queues/{queue['id']}").json()["counts"]["pending"] == 1
 
 
 def test_low_scores_are_routed_from_feedback_and_online_evals(client, database, queued):
@@ -412,7 +525,16 @@ def test_regressions_treat_errors_as_failures():
     before = [{"index": 0, "input": "a", "expected": None, "score": 1.0, "passed": True}]
     after = [{"index": 0, "input": "a", "expected": None,
               "score": 0.0, "passed": False, "error": "timeout"}]
-    assert regressions(before, after)["cases"][0]["error"] == "timeout"
+    compared = regressions(before, after)
+    assert compared["cases"][0]["error"] == "timeout"
+
+
+def test_regressions_count_candidate_errors_when_scores_match():
+    before = [{"index": 0, "input": "a", "expected": None, "score": 0.0, "passed": False}]
+    after = [{"index": 0, "input": "a", "expected": None,
+              "score": 0.0, "passed": False, "error": "timeout"}]
+    compared = regressions(before, after)
+    assert compared["cases"][0]["change"] == "regressed"
 
 
 def test_compare_rejects_unrecorded_legacy_references():

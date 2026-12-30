@@ -123,7 +123,12 @@ class Settings:
             try:
                 from si.models.gateway import embedding_model
 
-                embedding_model()
+                provider = embedding_model().partition(":")[0]
+                if provider not in ("openai", "compatible"):
+                    found.append(
+                        "EMBEDDING_MODEL must use an OpenAI-compatible provider "
+                        "(openai or compatible)"
+                    )
             except RuntimeError as exc:
                 found.append(f"Invalid EMBEDDING_MODEL: {exc}")
         if self.oidc_enabled:
