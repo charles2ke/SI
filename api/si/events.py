@@ -216,7 +216,7 @@ def _finish(session: Session, delivery: WebhookDelivery, attempts: int, **values
     return finished
 
 
-async def attempt_delivery(session: Session, delivery_id: str) -> bool:
+async def attempt_delivery(session: Session, delivery_id: str, *, reserved: bool = False) -> bool:
     """Claim a due delivery, send it once and record the outcome; True when delivered.
 
     The claim is an atomic update, so concurrent workers never send the same attempt twice.
@@ -226,7 +226,7 @@ async def attempt_delivery(session: Session, delivery_id: str) -> bool:
     delivery = session.get(WebhookDelivery, delivery_id, populate_existing=True)
     current = now()
     if (delivery is None or delivery.status != "pending"
-            or as_utc(delivery.next_attempt_at) > current):
+            or (not reserved and as_utc(delivery.next_attempt_at) > current)):
         session.rollback()
         return False
     seen = delivery.attempts
@@ -235,10 +235,12 @@ async def attempt_delivery(session: Session, delivery_id: str) -> bool:
         _finish(session, delivery, seen, status="dead",
                 last_error="Delivery outcome unknown: the worker stopped")
         return False
-    claimed = session.execute(update(WebhookDelivery).where(
-        WebhookDelivery.id == delivery_id, WebhookDelivery.status == "pending",
-        WebhookDelivery.attempts == seen, WebhookDelivery.next_attempt_at <= current,
-    ).values(attempts=seen + 1, last_attempt_at=current,
+    conditions = [WebhookDelivery.id == delivery_id, WebhookDelivery.status == "pending",
+                  WebhookDelivery.attempts == seen]
+    if not reserved:
+        conditions.append(WebhookDelivery.next_attempt_at <= current)
+    claimed = session.execute(update(WebhookDelivery).where(*conditions).values(
+        attempts=seen + 1, last_attempt_at=current,
              next_attempt_at=current + DELIVERY_LEASE).returning(WebhookDelivery.id),
         execution_options=UNSYNCED)
     claimed_id = claimed.scalar_one_or_none()
@@ -305,10 +307,13 @@ async def deliver(session: Session, hook: Webhook, event: str, data: dict[str, A
     event_id = new_id()
     delivery = _add_delivery(session, hook, event, event_id,
                              _body(event_id, hook.project_id, event, data), 1)
+    if delivery is not None:
+        # Keep the worker's due query away from this row until this request claims it.
+        delivery.next_attempt_at = now() + DELIVERY_LEASE
     session.commit()
     if delivery is None:
         return False
-    delivered = await attempt_delivery(session, delivery.id)
+    delivered = await attempt_delivery(session, delivery.id, reserved=True)
     session.refresh(hook)
     return delivered
 
@@ -357,6 +362,16 @@ def run_event(run: Run) -> tuple[str, str]:
     return event, str(uuid.uuid5(EVENT_NAMESPACE, f"{event}:{run.id}:{run.claim_id}"))
 
 
+def settle_failed_run(session: Session, run: Run) -> None:
+    """Persist failure webhooks and automations in the transaction that settles a run."""
+    if run.status not in FAILED:
+        return
+    event, event_id = run_event(run)
+    queue_event(session, run.project_id, event, run_payload(run),
+                event_id=event_id, run_id=run.id)
+    automation.apply(session, run)
+
+
 def _has_followup(session: Session, run: Run) -> bool:
     if subscribed(session, run.project_id, run_event(run)[0]):
         return True
@@ -372,18 +387,38 @@ async def run_finished(session: Session, run: Any) -> None:
     """Queue online evaluation and webhooks for a run that just reached a final state."""
     if run is None or run.status not in ("completed", *FAILED):
         return
+    if run.status in FAILED:
+        settle_failed_run(session, run)
+        run.followup_processed = True
+        session.commit()
+        return
     try:
         if _has_followup(session, run):
             await enqueue("process_run", run.id)
+            run.followup_attempted_at = now()
+        else:
+            run.followup_processed = True
+        session.commit()
     except Exception:  # noqa: BLE001 - follow-up work must not fail the run
         session.rollback()
         log.warning(json.dumps({"event": "run_followup_enqueue_failed", "run_id": run.id}))
+        run = session.get(Run, run.id)
+        if run is None:
+            return
+        if run.status == "completed" and session.scalar(select(OnlineEvalRule.id).where(
+                OnlineEvalRule.project_id == run.project_id,
+                OnlineEvalRule.agent_id == run.agent_id,
+                OnlineEvalRule.enabled.is_(True)).limit(1)) is not None:
+            run.followup_attempted_at = now()
+            session.commit()
+            return
         # Redis is down: skip online evaluation but keep the notification.
         event, event_id = run_event(run)
         try:
             queue_event(session, run.project_id, event, run_payload(run),
                         event_id=event_id, run_id=run.id)
             automation.apply(session, run)
+            run.followup_processed = True
             session.commit()
         except Exception:  # noqa: BLE001 - as above
             session.rollback()
@@ -468,18 +503,24 @@ async def online_evaluate(session: Session, run: Run, redis: Any = None,
 
 async def process_run(session: Session, run_id: str, redis: Any = None) -> None:
     run = session.get(Run, run_id)
-    if run is None or run.status not in ("completed", *FAILED):
+    if run is None or run.followup_processed or run.status not in ("completed", *FAILED):
         return
     data = run_payload(run)
     if run.status == "completed":
         data["online_scores"] = await online_evaluate(session, run, redis)
+        if session.scalar(select(OnlineEvalClaim.run_id).join(
+                OnlineEvalRule, OnlineEvalRule.id == OnlineEvalClaim.rule_id).where(
+                OnlineEvalClaim.run_id == run.id, OnlineEvalRule.enabled.is_(True),
+                OnlineEvalClaim.completed.is_(False)).limit(1)) is not None:
+            session.rollback()
+            return
         # Read the stored scores: a repeated job skips rules that already scored this run.
         scores = list(session.scalars(select(Feedback.score).where(
             Feedback.run_id == run.id, Feedback.source.startswith("online:"))))
         automation.apply(session, run, scores)
     else:
         automation.apply(session, run)
-    session.commit()
+    run.followup_processed = True
     event, event_id = run_event(run)
     await dispatch(session, run.project_id, event, data, event_id=event_id, run_id=run.id)
 

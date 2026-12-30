@@ -283,15 +283,22 @@ function Deliveries({ api, hooks }: { api: Api; hooks: Row[] }) {
   const deliveries = useResource(api, `/v1/webhook-deliveries?limit=${PAGE}${status ? `&status=${status}` : ""}`);
   const [older, setOlder] = useState<Row[]>([]);
   const [more, setMore] = useState(true);
+  const generation = useRef(0);
   const action = useAction();
   const urls = new Map(hooks.map(hook => [String(hook.id), String(hook.url)]));
   const all = [...deliveries.rows, ...older];
-  function restart() { setOlder([]); setMore(true); }
+  function restart() { generation.current += 1; setOlder([]); setMore(true); }
   async function reload() { restart(); await deliveries.refresh(); }
   function next() {
+    const request = generation.current;
     void action.perform(async () => {
-      const page = list(await api.request(`/v1/webhook-deliveries?limit=${PAGE}${status ? `&status=${status}` : ""}&before=${segment(all[all.length - 1].id)}`));
-      setOlder([...older, ...page]); setMore(page.length === PAGE);
+      try {
+        const page = list(await api.request(`/v1/webhook-deliveries?limit=${PAGE}${status ? `&status=${status}` : ""}&before=${segment(all[all.length - 1].id)}`));
+        if (request !== generation.current) return;
+        setOlder(current => [...current, ...page]); setMore(page.length === PAGE);
+      } catch (error) {
+        if (request === generation.current) throw error;
+      }
     });
   }
   function replay(delivery: Row) {

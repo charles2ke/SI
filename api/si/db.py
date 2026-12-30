@@ -195,6 +195,10 @@ class Run(Base, Scoped):
     lease_expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    followup_processed: Mapped[bool] = mapped_column(Boolean, default=False)
+    followup_attempted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 

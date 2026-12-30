@@ -90,10 +90,10 @@ def admit(session: Session, email: str, sso_project: str,
         return user, member
 
     member = lock_membership(session, sso_project, user.id) if user else None
+    if member is not None and not member.active:
+        raise SSOError("Your access to this project was removed")
     if is_admin(email):
         role = "admin"
-    elif member is not None and not member.active:
-        raise SSOError("Your access to this project was removed")
     elif member is not None and member.source == "manual":
         role = member.role
     else:
@@ -108,12 +108,12 @@ def admit(session: Session, email: str, sso_project: str,
 
 def _open(session: Session, email: str, user: User | None, sso_project: str) -> bool:
     """Whether signing in to the single sign-on project would succeed."""
-    if is_admin(email):
-        return True
     member = session.scalar(select(Membership).where(
         Membership.project_id == sso_project, Membership.user_id == user.id)) if user else None
     if member is not None and (not member.active or member.source == "manual"):
         return member.active
+    if is_admin(email):
+        return True
     try:
         role_for(email)
     except SSOError:

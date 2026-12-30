@@ -197,7 +197,9 @@ def owned(session: Session, model: Any, identity: str, project_id: str):
     return obj
 
 
-INTERNAL_COLUMNS = frozenset({"claim_id", "lease_expires_at"})
+INTERNAL_COLUMNS = frozenset({
+    "claim_id", "lease_expires_at", "followup_processed", "followup_attempted_at",
+})
 
 
 def serialize(obj: Any) -> dict[str, Any]:
@@ -294,9 +296,12 @@ def add_member(body: MemberCreate, session: DB, key: Admin):
 @app.patch("/v1/members/{member_id}")
 def update_member(member_id: str, body: MemberPatch, session: DB, key: Admin):
     member = owned(session, Membership, member_id, key.project_id)
-    user = session.get_one(User, member.user_id)
+    member = members.lock_membership(session, key.project_id, member.user_id)
+    if member is None:
+        raise HTTPException(404, "Resource not found")
     if not member.active:
         raise HTTPException(409, "This member was removed; add them again first")
+    user = session.get_one(User, member.user_id)
     member = members.set_member(session, key.project_id, user, body.role)
     audit(session, key, "member.update", member.id)
     session.commit()
@@ -349,7 +354,8 @@ def import_project(body: bundle.Bundle, session: DB, key: Admin,
 def me(session: DB, key: Key):
     project = session.get(Project, key.project_id)
     user = session.get(User, key.user_id) if key.user_id else None
-    memberships = members.projects(session, user.id) if user else []
+    memberships = [member for member in members.projects(session, user.id)
+                   if member.project_id == key.project_id] if user else []
     names = {row.id: row.name for row in session.execute(select(Project.id, Project.name).where(
         Project.id.in_([member.project_id for member in memberships])))}
     return {"id": key.id, "name": key.name, "role": key.role, "project_id": key.project_id,
@@ -607,6 +613,8 @@ def update_collection(collection_id: str, body: CollectionUpdate, session: DB, k
 
 @app.delete("/v1/collections/{collection_id}", status_code=204)
 def delete_collection(collection_id: str, session: DB, key: Key):
+    from si.agents import ACTIVE_RUN_STATUSES
+
     item = session.scalar(select(Collection).where(
         Collection.id == collection_id, Collection.project_id == key.project_id
     ).with_for_update())
@@ -620,6 +628,18 @@ def delete_collection(collection_id: str, session: DB, key: Key):
     if labelled := releases.labelled_users(session, key.project_id, item.id):
         raise HTTPException(
             409, "Collection is used by labelled agent releases: " + ", ".join(labelled[:10]))
+    pinned = session.execute(
+        select(Agent.name, AgentRelease.config)
+        .join(AgentRelease, AgentRelease.agent_id == Agent.id)
+        .join(Run, (Run.agent_id == AgentRelease.agent_id)
+              & (Run.release_version == AgentRelease.version))
+        .where(Agent.project_id == key.project_id, Run.status.in_(ACTIVE_RUN_STATUSES))
+    )
+    run_users = sorted({name for name, config in pinned
+                        if item.id in ((config or {}).get("collection_ids") or [])})
+    if run_users:
+        raise HTTPException(
+            409, "Collection is used by active runs of: " + ", ".join(run_users[:10]))
     # Chunks reference documents, which reference the collection.
     session.execute(delete(Chunk).where(Chunk.collection_id == item.id))
     session.execute(delete(Document).where(Document.collection_id == item.id))
@@ -1848,6 +1868,8 @@ def submit_annotation(queue_id: str, item_id: str, body: AnnotationSubmit, sessi
     if not body.skip and body.score is not None:
         session.add(Feedback(project_id=key.project_id, run_id=item.run_id, key_id=key.id,
                              score=body.score, comment=body.comment, source="annotation"))
+        run = session.get_one(Run, item.run_id)
+        automation.apply(session, run, [body.score])
     audit(session, key, "annotation.submit", item.id)
     session.commit()
     return serialize(item)
@@ -2133,16 +2155,12 @@ def experiment_results(
     exposures: dict[str, int] = {}
     scored: dict[str, int] = {}
     versions: dict[str, int] = {}
-    averages: dict[str, float] = {}
-    for variant, total, with_score, distinct, average in session.execute(
+    for variant, total, with_score, distinct in session.execute(
             select(ExperimentExposure.variant, func.count(), func.count(ExperimentExposure.score),
-                   func.count(ExperimentExposure.version.distinct()),
-                   func.avg(ExperimentExposure.score))
+                   func.count(ExperimentExposure.version.distinct()))
             .where(ExperimentExposure.experiment_id == item.id)
             .group_by(ExperimentExposure.variant)):
         exposures[variant], scored[variant], versions[variant] = total, with_score, distinct
-        if average is not None:
-            averages[variant] = float(average)
     # The subject is the independent unit: one that saw several versions counts once.
     scores: dict[str, list[float]] = {variant["name"]: [] for variant in item.variants}
     for name, average in session.execute(
@@ -2158,7 +2176,8 @@ def experiment_results(
         interval = stats.mean_interval(stats.Sample.of(scores[name]))
         variants.append({
             **variant, "exposures": exposures.get(name, 0), "scored": scored.get(name, 0),
-            "average_score": round(averages[name], 4) if name in averages else None,
+            "average_score": round(stats.Sample.of(scores[name]).mean, 4)
+            if scores[name] else None,
             "scored_subjects": len(scores[name]),
             "confidence_interval": [round(value, 4) for value in interval] if interval else None})
     significance = stats.analyze(scores, min_samples=min_samples, minimum_effect=minimum_effect)

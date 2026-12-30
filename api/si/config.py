@@ -114,6 +114,18 @@ class Settings:
         if unknown := sorted(set(self.allowed_providers) - set(PROVIDERS)):
             found.append(f"SI_ALLOWED_PROVIDERS names unknown providers: {', '.join(unknown)}; "
                          f"use {', '.join(PROVIDERS)}")
+        dimension_setting = os.getenv("EMBEDDING_DIMENSIONS", "")
+        if dimension_setting and (
+                not dimension_setting.isdecimal()
+                or not 1 <= int(dimension_setting) <= 16_000):
+            found.append("EMBEDDING_DIMENSIONS must be between 1 and 16000")
+        if os.getenv("EMBEDDING_MODEL"):
+            try:
+                from si.models.gateway import embedding_model
+
+                embedding_model()
+            except RuntimeError as exc:
+                found.append(f"Invalid EMBEDDING_MODEL: {exc}")
         if self.oidc_enabled:
             missing = [name for name, value in (
                 ("SI_OIDC_CLIENT_ID", self.oidc_client_id),

@@ -1797,6 +1797,42 @@ test("webhook deliveries show retries and dead letters, and dead ones can be rep
   await fitsMobile(page);
 });
 
+test("refreshing webhook deliveries discards an older pagination response", async ({ page }) => {
+  const firstPage = Array.from({ length: 50 }, (_, index) => ({
+    id: `fresh-${index}`, webhook_id: "wh-1", event_id: `evt-${index}`,
+    event: "run.completed", run_id: null, status: "delivered", attempts: 1,
+    max_attempts: 6, next_attempt_at: null, last_attempt_at: null,
+    last_status: 200, last_error: null, created_at: "2025-01-01T08:00:00",
+  }));
+  let firstPageRequests = 0;
+  let resolveOlder!: (items: Record<string, unknown>[]) => void;
+  let markOlderStarted!: () => void;
+  const olderStarted = new Promise<void>(resolve => { markOlderStarted = resolve; });
+  await mock(page, (_path, _method, _body, query) => {
+    if (_path === "/v1/me") return { id: "key-admin", role: "admin", project_id: "p" };
+    if (_path === "/v1/usage") return USAGE;
+    if (_path === "/v1/webhooks") return [];
+    if (_path === "/v1/webhook-deliveries") {
+      if (query.has("before")) {
+        markOlderStarted();
+        return new Promise(resolve => { resolveOlder = resolve; });
+      }
+      firstPageRequests += 1;
+      return firstPageRequests === 1 ? firstPage : [firstPage[0]];
+    }
+  });
+  await connect(page); await go(page, "Settings");
+  const panel = page.getByRole("region", { name: "Webhook deliveries" });
+  await panel.getByRole("button", { name: "Load older" }).click();
+  await olderStarted;
+  await panel.getByRole("button", { name: "Refresh ↻" }).click();
+  await expect(panel.getByRole("row")).toHaveCount(2);
+  resolveOlder([{
+    ...firstPage[0], id: "stale-page", event_id: "stale-page",
+  }]);
+  await expect(panel.getByText("stale-page")).toHaveCount(0);
+});
+
 test("collections flag outdated embeddings and re-embed them in batches", async ({ page }, testInfo) => {
   let stale = 300;
   await mock(page, (path, method) => {

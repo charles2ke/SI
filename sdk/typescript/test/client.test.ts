@@ -96,3 +96,19 @@ test('runAgent rejects failed runs and waitForRun times out', async () => {
   await assert.rejects(run('failed').runAgent('a', 'x'), /Run r1 failed: boom/);
   await assert.rejects(run('running').waitForRun('r1', { waitMs: 0 }), /still running/);
 });
+
+test('waitForRun bounds polling and aborts its delay', async () => {
+  let requests = 0;
+  const si = client((_url, init) => {
+    requests++;
+    if (requests === 1) return Response.json({ id: 'r1', status: 'running' });
+    return hang(_url, init);
+  });
+  await assert.rejects(si.waitForRun('r1', { waitMs: 30, intervalMs: 1 }), /within \d+ ms/);
+
+  const controller = new AbortController();
+  const pending = client(() => Response.json({ id: 'r1', status: 'running' }))
+    .waitForRun('r1', { waitMs: 60_000, intervalMs: 30_000, signal: controller.signal });
+  setTimeout(() => controller.abort(new Error('stop waiting')), 10);
+  await assert.rejects(pending, /stop waiting/);
+});

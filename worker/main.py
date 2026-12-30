@@ -1,13 +1,14 @@
 import asyncio
+from datetime import timedelta
 
 from arq.connections import RedisSettings
 from arq.cron import cron
-
 from si.agents import recover_runs, release_browser, run_finished
 from si.config import settings
-from si.db import Run, SessionLocal, new_id
+from si.db import Run, SessionLocal, new_id, now
 from si.quotas import get_redis
 from si.retention import purge
+from sqlalchemy import or_, select
 
 
 async def execute_agent(ctx, run_id: str):
@@ -46,7 +47,17 @@ async def deliver_event(ctx, project_id: str, event: str, data: dict):
 async def deliver_webhooks(ctx):
     from si.events import deliver_due
 
-    return await deliver_due(SessionLocal)
+    token = new_id()
+    lock = "si:webhook-delivery-lock"
+    if not await ctx["redis"].set(lock, token, ex=150, nx=True):
+        return 0
+    try:
+        return await deliver_due(SessionLocal)
+    finally:
+        await ctx["redis"].eval(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+            "return redis.call('del', KEYS[1]) else return 0 end",
+            1, lock, token)
 
 
 async def check_alerts(ctx):
@@ -67,12 +78,22 @@ async def recover(ctx):
     """Settle runs abandoned by dead workers and re-enqueue queued runs whose job was lost."""
     with SessionLocal() as session:
         settled, queued = recover_runs(session)
+        for run in settled:
+            await release_browser(run)
+            await run_finished(session, run)
         for run_id in queued:
             # arq ignores a job ID it has seen recently, so each recovery needs its own.
             await ctx["redis"].enqueue_job("execute_agent", run_id,
                                            _job_id=f"recover:{run_id}:{new_id()}")
-        for run in settled:
-            await release_browser(run)
+    with SessionLocal() as session:
+        retry_before = now() - timedelta(minutes=5)
+        pending = session.scalars(select(Run).where(
+            Run.status.in_(("completed", "failed", "interrupted")),
+            Run.followup_processed.is_(False),
+            or_(Run.followup_attempted_at.is_(None),
+                Run.followup_attempted_at < retry_before),
+        ).order_by(Run.created_at).limit(100)).all()
+        for run in pending:
             await run_finished(session, run)
 
 

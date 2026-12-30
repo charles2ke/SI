@@ -80,24 +80,28 @@ def reciprocal_rank_fusion(
 
 
 def _model_name() -> str:
-    from si.models import embedding_model
+    from si.models import embedding_dimensions, embedding_model
 
-    return embedding_model()[:200]
+    model = embedding_model()[:160]
+    if model == "local-hash":
+        return model
+    dimensions = embedding_dimensions()
+    return f"{model}:dimensions={dimensions or 'native'}"[:200]
 
 
 def stale_condition() -> Any:
     """Matches chunks that searches by meaning skip because another model embedded them."""
-    from si.db import LOCAL_DIMENSIONS, Chunk
+    from si.db import Chunk
     from si.models import embedding_dimensions
 
     dimensions = embedding_dimensions()
-    # Chunks without a recorded model all have the old fixed length and match only that.
-    stale = and_(Chunk.embedding_model.is_not(None), Chunk.embedding_model != _model_name())
-    if dimensions is None:
-        return or_(stale, Chunk.embedding_model.is_(None))
-    if dimensions != LOCAL_DIMENSIONS:
+    model = _model_name()
+    stale = and_(Chunk.embedding_model.is_not(None), Chunk.embedding_model != model)
+    if model != "local-hash":
         stale = or_(stale, Chunk.embedding_model.is_(None))
-    return or_(stale, Chunk.embedding_dimensions != dimensions)
+    if dimensions is not None:
+        stale = or_(stale, Chunk.embedding_dimensions != dimensions)
+    return stale
 
 
 class RAGService:
@@ -298,10 +302,11 @@ class RAGService:
         candidates = max(limit * 4, 20)
         # Vectors of different models are not comparable. Skipped chunks are still found by
         # keyword until they are re-embedded.
-        comparable = and_(
-            Chunk.embedding_dimensions == len(vector),
-            or_(Chunk.embedding_model == _model_name(), Chunk.embedding_model.is_(None)),
-        )
+        current_model = _model_name()
+        model_matches = (or_(Chunk.embedding_model == current_model, Chunk.embedding_model.is_(None))
+                         if current_model == "local-hash"
+                         else Chunk.embedding_model == current_model)
+        comparable = and_(Chunk.embedding_dimensions == len(vector), model_matches)
         if self.session.get_bind().dialect.name == "postgresql":
             from pgvector.sqlalchemy import Vector
             # Separate indexed rankings; combine with RRF rather than adding
@@ -357,7 +362,8 @@ class RAGService:
 
             semantic = sorted((
                 row for row in rows if row.embedding_dimensions == len(vector)
-                and row.embedding_model in (None, _model_name())
+                and (row.embedding_model == _model_name()
+                     or (_model_name() == "local-hash" and row.embedding_model is None))
             ), key=cosine, reverse=True)[:candidates]
             lexical = sorted(
                 (row for row in rows if lexical_score(row)), key=lexical_score, reverse=True

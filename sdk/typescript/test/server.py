@@ -56,6 +56,7 @@ with tempfile.TemporaryDirectory() as folder:
     main.app.dependency_overrides[get_redis] = lambda: redis
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
+    listener.listen(socket.SOMAXCONN)
     timestamp, body = str(int(time.time())), '{"event":"run.completed","note":"é"}'
     print(json.dumps({
         "url": f"http://127.0.0.1:{listener.getsockname()[1]}",

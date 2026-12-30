@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import func, select
 
 from si import events
-from si.db import AutomationMatch, AutomationRule, Feedback, Run, new_id
+from si.db import AutomationMatch, AutomationRule, EvalRun, Feedback, Run, new_id
 from si.evals.compare import pairwise, regressions
 from si.evals.templates import TEMPLATES, retrieved_context
 
@@ -103,6 +103,28 @@ def test_labelled_release_keeps_its_collection(client):
                        json={"label": "production", "version": 1}).status_code == 404
 
 
+def test_active_release_run_keeps_its_collection(client, database):
+    collection = client.post("/v1/collections", json={"name": "Docs"}).json()
+    agent = make_agent(client, collection_ids=[collection["id"]])
+    path = f"/v1/agents/{agent['id']}"
+    client.post(f"{path}/releases", json={})
+    client.post(f"{path}/labels", json={"label": "production", "version": 1})
+    with database() as session:
+        run = Run(project_id="test-one", agent_id=agent["id"], release_version=1,
+                  input="hello", status="queued")
+        session.add(run)
+        session.commit()
+        run_id = run.id
+    client.patch(path, json={"collection_ids": []})
+    client.post(f"{path}/releases", json={})
+    client.post(f"{path}/labels", json={"label": "production", "version": 2})
+    assert client.delete(f"/v1/collections/{collection['id']}").status_code == 409
+    with database() as session:
+        session.get(Run, run_id).status = "completed"
+        session.commit()
+    assert client.delete(f"/v1/collections/{collection['id']}").status_code == 204
+
+
 def test_evaluate_a_release_before_promoting_it(client):
     agent = make_agent(client)
     client.post(f"/v1/agents/{agent['id']}/releases", json={})
@@ -134,7 +156,7 @@ def test_failed_runs_are_routed_once(client, database, queued):
     run_id = add_run(database, agent)
     with database() as session:
         asyncio.run(events.run_finished(session, session.get(Run, run_id)))
-    assert queued == [("process_run", run_id)]
+    assert queued == []
     process(database, run_id)
     process(database, run_id)
     counts = client.get(f"/v1/annotation-queues/{queue['id']}").json()["counts"]
@@ -184,6 +206,25 @@ def test_low_scores_are_routed_from_feedback_and_online_evals(client, database, 
     # Deleting the agent cleans up its rules, matches, releases and queue items.
     assert client.delete(f"/v1/agents/{agent['id']}").status_code == 204
     assert client.get("/v1/automations").json() == []
+
+
+def test_low_annotation_scores_are_routed(client, database):
+    agent = make_agent(client)
+    queue = client.post("/v1/annotation-queues", json={"name": "Review"}).json()
+    next_queue = client.post("/v1/annotation-queues", json={"name": "Next review"}).json()
+    client.post("/v1/automations", json={
+        "name": "Low", "trigger": "low_score", "threshold": 0.5, "agent_id": agent["id"],
+        "action": "annotation_queue", "target_id": next_queue["id"]})
+    run_id = run(client, agent)["id"]
+    client.post(f"/v1/annotation-queues/{queue['id']}/items", json={"run_ids": [run_id]})
+    item_id = client.get(f"/v1/annotation-queues/{queue['id']}/next").json()["item"]["id"]
+    response = client.post(
+        f"/v1/annotation-queues/{queue['id']}/items/{item_id}", json={"score": 0.2})
+    assert response.status_code == 200
+    with database() as session:
+        assert session.scalar(select(func.count()).select_from(AutomationMatch)) == 1
+    assert client.get(
+        f"/v1/annotation-queues/{next_queue['id']}").json()["counts"]["pending"] == 1
 
 
 def test_full_dataset_is_reported(client, database, queued):
@@ -261,20 +302,48 @@ def test_template_evaluations_are_validated(client):
     assert client.post("/v1/evals", json={**base, "template": "rag_faithfulness"}).status_code == 422
 
 
-def test_compare_evaluations(client):
+def test_compare_evaluations(client, database):
     client.post("/v1/prompts", json={"name": "p", "template": "{input}"})
     base = {"prompt_name": "p", "scorer": "contains"}
+    cases = [{"input": "alpha", "expected": "alpha"}, {"input": "beta", "expected": "@@"}]
     one = client.post("/v1/evals", json={**base, "dataset": [
-        {"input": "alpha", "expected": "alpha"}, {"input": "beta", "expected": "@@"}]}).json()
+        *cases]}).json()
     two = client.post("/v1/evals", json={**base, "dataset": [
-        {"input": "alpha", "expected": "@@"}, {"input": "beta", "expected": "@@"}]}).json()
+        *cases]}).json()
+    with database() as session:
+        candidate = session.get(EvalRun, two["id"])
+        results = [dict(result) for result in candidate.results]
+        results[0].update(score=0.0, passed=False)
+        candidate.results = results
+        candidate.score = 0.0
+        session.commit()
     compared = client.get(f"/v1/evals/{two['id']}/compare/{one['id']}").json()
     assert (compared["regressed"], compared["unchanged"], compared["newly_failing"]) == (1, 1, 1)
     assert compared["delta"] == -0.5 and compared["cases"][0]["change"] == "regressed"
+    mismatched = client.post("/v1/evals", json={**base, "dataset": [
+        {"input": "alpha", "expected": "@@"}, {"input": "beta", "expected": "@@"}]}).json()
+    assert client.get(
+        f"/v1/evals/{mismatched['id']}/compare/{one['id']}").status_code == 422
     other = client.post("/v1/evals", json={**base, "dataset": [
         {"input": "gamma", "expected": "@@"}]}).json()
     assert client.get(f"/v1/evals/{other['id']}/compare/{one['id']}").status_code == 422
     assert client.get(f"/v1/evals/{two['id']}/compare/{one['id']}", headers=OTHER).status_code == 404
+
+    too_long = "x" * 100_001
+    failed = client.post("/v1/evals", json={**base, "dataset": [
+        {"input": too_long, "expected": "original"}]}).json()
+    edited = client.post("/v1/evals", json={**base, "dataset": [
+        {"input": too_long, "expected": "changed"}]}).json()
+    assert failed["results"][0]["expected"] == "original"
+    assert client.get(
+        f"/v1/evals/{edited['id']}/compare/{failed['id']}").status_code == 422
+
+
+def test_compare_rejects_different_expected_answers_for_same_inputs():
+    before = [{"input": "same", "expected": "answer A"}]
+    after = [{"input": "same", "expected": "answer B"}]
+    with pytest.raises(ValueError, match="same cases"):
+        regressions(before, after)
 
 
 def test_regressions_treat_errors_as_failures():

@@ -22,7 +22,8 @@ VERDICT = {
 def pairs(baseline: list[dict[str, Any]], candidate: list[dict[str, Any]],
           ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """The same cases from both evaluations, which must have run on the same inputs."""
-    if [item["input"] for item in baseline] != [item["input"] for item in candidate]:
+    if [(item["input"], item.get("expected")) for item in baseline] != [
+            (item["input"], item.get("expected")) for item in candidate]:
         raise ValueError("The evaluations must cover the same cases in the same order")
     return list(zip(baseline, candidate, strict=True))
 

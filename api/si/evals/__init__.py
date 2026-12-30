@@ -229,7 +229,8 @@ async def evaluate(
     scores = []
     for index, item in enumerate(dataset):
         item = item.model_dump() if hasattr(item, "model_dump") else item
-        result: dict[str, Any] = {"index": index, "input": item.get("input", "")}
+        result: dict[str, Any] = {
+            "index": index, "input": item.get("input", ""), "expected": item.get("expected")}
         messages: list[dict[str, Any]] = []
         try:
             if len(str(item.get("input", ""))) > 100_000:

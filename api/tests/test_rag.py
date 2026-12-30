@@ -4,11 +4,11 @@ from types import SimpleNamespace
 
 import httpx2
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects import postgresql
 
 from si.db import Chunk, Collection, Span
-from si.rag import RAGService, chunk_text, parse_document, reciprocal_rank_fusion
+from si.rag import RAGService, chunk_text, parse_document, reciprocal_rank_fusion, stale_condition
 from si.rag.network import UnsafeURLError, safe_fetch
 
 
@@ -244,6 +244,49 @@ async def test_changing_the_model_degrades_to_keywords_until_reembedded(
     assert len(hits) == 3 and hits[-1]["text"] == "Submarine cables"
     with pytest.raises(ValueError, match="project"):
         await rag.reembed("test-two", "documents")
+
+
+async def test_clearing_embedding_dimensions_marks_old_vectors_stale(rag, monkeypatch):
+    monkeypatch.setenv("EMBEDDING_MODEL", "openai:text-embedding-3-small")
+    monkeypatch.setenv("EMBEDDING_DIMENSIONS", "64")
+    rag.gateway = Sized(64)
+    await rag.ingest("test-one", "documents", "a.txt", b"Apple harvest")
+    assert rag.session.scalar(select(func.count()).select_from(Chunk).where(
+        stale_condition())) == 0
+
+    monkeypatch.delenv("EMBEDDING_DIMENSIONS")
+    rag.gateway = Sized(1536)
+    assert rag.session.scalar(select(func.count()).select_from(Chunk).where(
+        stale_condition())) == 1
+    assert await rag.reembed("test-one", "documents") == 1
+    assert rag.session.scalar(select(func.count()).select_from(Chunk).where(
+        stale_condition())) == 0
+
+
+async def test_native_dimensions_do_not_mark_current_vectors_stale(rag, monkeypatch):
+    monkeypatch.setenv("EMBEDDING_MODEL", "openai:text-embedding-3-small")
+    monkeypatch.delenv("EMBEDDING_DIMENSIONS", raising=False)
+    rag.gateway = Sized(1536)
+    await rag.ingest("test-one", "documents", "a.txt", b"Apple harvest")
+    chunk = rag.session.scalar(select(Chunk))
+    chunk.embedding_model = "openai:text-embedding-3-small:dimensions=native"
+    rag.session.commit()
+    assert rag.session.scalar(select(func.count()).select_from(Chunk).where(
+        stale_condition())) == 0
+
+
+async def test_unknown_embedding_provenance_is_only_accepted_for_local_hash(
+        rag, monkeypatch):
+    await rag.ingest("test-one", "documents", "a.txt", b"Apple harvest")
+    chunk = rag.session.scalar(select(Chunk))
+    chunk.embedding_model = None
+    rag.session.commit()
+    monkeypatch.setenv("EMBEDDING_MODEL", "openai:text-embedding-3-small")
+    monkeypatch.setenv("EMBEDDING_DIMENSIONS", "64")
+    rag.gateway = Sized(64)
+    assert rag.session.scalar(select(func.count()).select_from(Chunk).where(
+        stale_condition())) == 1
+    assert await rag.search("test-one", ["documents"], "unmatched query") == []
 
 
 async def test_reembed_endpoint_and_command(client, database, rag, monkeypatch, redis):

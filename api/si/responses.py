@@ -113,9 +113,11 @@ AgentConfig = _record("AgentConfig", db.Agent, omit=("id", "project_id"), **_AGE
 AgentRelease = _record("AgentRelease", db.AgentRelease, config=AgentConfig, labels=list[str])
 AgentLabel = _record("AgentLabel", db.AgentLabel)
 _LEASE = ("claim_id", "lease_expires_at")
-RunSummary = _record("RunSummary", db.Run, omit=(*_LEASE, "events", "messages"),
+_FOLLOWUP = ("followup_processed", "followup_attempted_at")
+RunSummary = _record("RunSummary", db.Run, omit=(*_LEASE, *_FOLLOWUP, "events", "messages"),
                      status=RunStatus, pending_tool=dict[str, Any] | None)
-Run = _record("Run", db.Run, omit=_LEASE, status=RunStatus, pending_tool=dict[str, Any] | None,
+Run = _record("Run", db.Run, omit=(*_LEASE, *_FOLLOWUP), status=RunStatus,
+              pending_tool=dict[str, Any] | None,
               events=list[RunEvent], messages=list[dict[str, Any]])
 Feedback = _record("Feedback", db.Feedback)
 FeedbackWithRun = _record("FeedbackWithRun", db.Feedback, agent_id=str, run_input=str)
@@ -280,7 +282,8 @@ class OtlpAccepted(BaseModel):
 OTLP_REQUEST: dict[str, Any] = {"requestBody": {"required": True, "content": {
     "application/json": {"schema": {
         "type": "object", "required": ["resourceSpans"],
-        "properties": {"resourceSpans": {"type": "array", "items": {"type": "object"}}}}}}}}
+        "properties": {"resourceSpans": {"type": "array", "items": {
+            "type": "object", "additionalProperties": True}}}}}}}}
 
 # The handler parses the body itself because it accepts OpenAI's shapes, so describe it here.
 CHAT_REQUEST: Mapping[str, Any] = {"requestBody": {"required": True, "content": {

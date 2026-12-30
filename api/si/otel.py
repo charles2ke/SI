@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import httpx2
-from sqlalchemy import Integer, select, update
+from sqlalchemy import Integer, or_, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -176,7 +176,9 @@ async def push(session: Session, redis: Any, transport: Any = None) -> int:
                     session.rollback()
                     break
                 spans = session.scalars(
-                    select(Span).where(Span.otlp_exported.is_(False))
+                    select(Span).where(
+                        Span.otlp_exported.is_(False),
+                        or_(Span.kind != "request", Span.name != "POST /v1/otel/traces"))
                     .order_by(Span.created_at, Span.id).limit(BATCH)
                 ).all()
                 if not spans:

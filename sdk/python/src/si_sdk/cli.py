@@ -679,7 +679,7 @@ def execute(client: Client, args: argparse.Namespace) -> int:
         ("member", "add"): lambda: client.add_member(args.email, args.role),
         ("member", "role"): lambda: client.update_member(args.member_id, args.role),
         ("project", "import"): lambda: client.import_project(
-            json.loads(args.file.read_text()), dry_run=args.dry_run,
+            json.loads(args.file.read_text(encoding="utf-8")), dry_run=args.dry_run,
             on_conflict="skip" if args.skip_existing else "fail"),
         ("alert", "list"): client.alerts,
         ("alert", "create"): lambda: client.create_alert(

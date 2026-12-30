@@ -7,6 +7,7 @@ from sqlalchemy import select
 
 from si.config import settings
 from si.db import Span
+from si.main import app
 
 VIEWER = {"x-api-key": "viewer"}
 OTHER = {"x-api-key": "other"}
@@ -64,6 +65,12 @@ def test_received_spans_form_one_trace_and_are_stored_once(client, database):
     with database() as session:
         received = session.scalars(select(Span).where(Span.kind == "external")).all()
         assert all(item.otlp_exported for item in received)  # Never pushed back out.
+
+
+def test_otlp_request_schema_accepts_standard_resource_fields():
+    schema = app.openapi()["paths"][URL]["post"]["requestBody"][
+        "content"]["application/json"]["schema"]["properties"]["resourceSpans"]["items"]
+    assert schema["additionalProperties"] is True
 
 
 def test_content_is_redacted_when_trace_content_is_off(client, monkeypatch):

@@ -2,7 +2,10 @@ from dataclasses import replace
 
 import pytest
 from sqlalchemy import func, select
-from test_platform import idp, sign_in  # noqa: F401 - fixture
+from test_platform import (
+    idp,  # noqa: F401 - fixture
+    sign_in,
+)
 
 from si import projects, sso
 from si.db import Agent, AgentRelease, APIKey, Audit, Collection, Membership, Project, PromptVersion
@@ -53,12 +56,16 @@ def test_member_keys_follow_the_membership(client):
 
 def test_members_are_per_project(client):
     member = add(client, "ada@example.com", "admin").json()
+    issued = client.post("/v1/api-keys", json={
+        "name": "member", "user_id": member["user_id"]}).json()
     assert client.get("/v1/members", headers=OTHER).json() == []
     assert client.post("/v1/api-keys", json={"name": "x", "user_id": member["user_id"]},
                        headers=OTHER).status_code == 404
     second = add(client, "ada@example.com", "viewer", **OTHER).json()
     assert second["user_id"] == member["user_id"] and second["role"] == "viewer"
     assert client.get("/v1/members").json()[0]["role"] == "admin"
+    assert me(client, issued["key"]).json()["projects"] == [
+        {"id": "test-one", "name": "One", "role": "admin"}]
 
 
 def test_sso_roles_and_removal(client, idp):  # noqa: F811
@@ -92,6 +99,14 @@ def test_losing_configured_access_takes_effect_at_the_next_sign_in(
     monkeypatch.setattr(sso, "settings", replace(sso.settings, oidc_allowed_domains=("x.test",)))
     _, fragment, _ = sign_in(client, idp, email="boss@example.com")
     assert "not allowed" in fragment["si_error"]
+
+
+def test_removing_a_configured_sso_admin_blocks_sign_in(client, idp):  # noqa: F811
+    sign_in(client, idp, email="boss@example.com")
+    member = client.get("/v1/members").json()[0]
+    client.delete(f"/v1/members/{member['id']}")
+    _, fragment, _ = sign_in(client, idp, email="boss@example.com")
+    assert "removed" in fragment["si_error"]
 
 
 def test_invited_people_reach_only_their_projects(client, idp):  # noqa: F811

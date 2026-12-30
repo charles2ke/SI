@@ -17,10 +17,12 @@ from si.db import (
     AnnotationItem,
     APIKey,
     Feedback,
+    OnlineEvalClaim,
     OnlineEvalRule,
     Run,
     Span,
     Webhook,
+    WebhookDelivery,
     now,
 )
 from si.retention import _purge_runs
@@ -244,6 +246,49 @@ def test_online_evaluation_scores_live_runs(client, database, queued):
         assert session.scalar(select(func.count()).select_from(OnlineEvalRule)) == 0
 
 
+def test_online_evaluation_followup_is_retained_when_enqueue_fails(client, database, monkeypatch):
+    agent = client.post("/v1/agents", json={"name": "Score"}).json()
+    client.post("/v1/online-evals", json={
+        "agent_id": agent["id"], "name": "Score", "scorer": "contains", "expected": "yes"})
+    with database() as session:
+        run = Run(project_id="test-one", agent_id=agent["id"], input="hello",
+                  status="completed", output="done")
+        session.add(run)
+        session.commit()
+        run_id = run.id
+
+    async def unavailable(*args):
+        raise OSError("Redis is unavailable")
+
+    monkeypatch.setattr(events, "enqueue", unavailable)
+    with database() as session:
+        asyncio.run(events.run_finished(session, session.get(Run, run_id)))
+        stored = session.get(Run, run_id)
+        assert stored.followup_processed is False
+        assert stored.followup_attempted_at is not None
+        assert session.scalar(select(func.count()).select_from(WebhookDelivery)) == 0
+
+
+def test_process_run_waits_for_an_overlapping_online_evaluation(client, database, monkeypatch):
+    agent, run = run_once(client)
+    rule = client.post("/v1/online-evals", json={
+        "agent_id": agent["id"], "name": "Score", "scorer": "contains", "expected": "yes"
+    }).json()
+    client.post("/v1/webhooks", json={
+        "url": "https://hooks.example/si", "events": ["run.completed"]})
+    with database() as session:
+        session.add(OnlineEvalClaim(rule_id=rule["id"], run_id=run["id"], token="other"))
+        session.commit()
+
+    async def skipped(session, result, redis=None):
+        return []
+
+    monkeypatch.setattr(events, "online_evaluate", skipped)
+    with database() as session:
+        asyncio.run(events.process_run(session, run["id"]))
+        assert session.scalar(select(func.count()).select_from(WebhookDelivery)) == 0
+
+
 def test_online_sampling_is_deterministic():
     decisions = [events.sampled("rule", f"run-{index}", 0.3) for index in range(2000)]
     assert decisions == [events.sampled("rule", f"run-{index}", 0.3) for index in range(2000)]
@@ -252,7 +297,8 @@ def test_online_sampling_is_deterministic():
     assert all(events.sampled("rule", f"run-{index}", 1) for index in range(100))
 
 
-def test_webhooks_are_admin_only_signed_and_delivered(client, database, deliveries, queued):
+def test_webhooks_are_admin_only_signed_and_delivered(
+        client, database, deliveries, queued, monkeypatch):
     assert client.get("/v1/webhooks", headers=DEVELOPER).status_code == 403
     body = {"url": "https://hooks.example/si", "events": ["run.completed", "run.completed"]}
     assert client.post("/v1/webhooks", json=body, headers=DEVELOPER).status_code == 403
@@ -266,7 +312,13 @@ def test_webhooks_are_admin_only_signed_and_delivered(client, database, deliveri
     assert all("secret" not in item for item in client.get("/v1/webhooks").json())
     assert client.get("/v1/webhooks", headers=OTHER).json() == []
 
+    attempt = events.attempt_delivery
+    async def concurrent_delivery(factory, delivery_id, *, reserved=False):
+        assert await events.deliver_due(database) == 0
+        return await attempt(factory, delivery_id, reserved=reserved)
+    monkeypatch.setattr(events, "attempt_delivery", concurrent_delivery)
     tested = client.post(f"/v1/webhooks/{hook['id']}/test").json()
+    monkeypatch.setattr(events, "attempt_delivery", attempt)
     assert tested == {"delivered": True, "status": 200, "error": None}
     sent = deliveries[-1]
     headers = sent["headers"]
@@ -297,6 +349,38 @@ def test_webhooks_are_admin_only_signed_and_delivered(client, database, deliveri
     assert client.delete(f"/v1/webhooks/{hook['id']}").status_code == 204
 
 
+async def test_worker_does_not_overlap_webhook_delivery_loops(monkeypatch):
+    from worker.main import deliver_webhooks
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Redis:
+        token = None
+
+        async def set(self, key, token, *, ex, nx):
+            if self.token is not None:
+                return None
+            self.token = token
+            return True
+
+        async def eval(self, script, count, key, token):
+            if self.token == token:
+                self.token = None
+
+    async def blocked(factory):
+        entered.set()
+        await release.wait()
+        return 1
+
+    monkeypatch.setattr(events, "deliver_due", blocked)
+    redis = Redis()
+    first = asyncio.create_task(deliver_webhooks({"redis": redis}))
+    await entered.wait()
+    assert await deliver_webhooks({"redis": redis}) == 0
+    release.set()
+    assert await first == 1
+
+
 def test_failed_runs_and_evals_emit_events(client, database, deliveries, queued):
     client.post("/v1/webhooks", json={"url": "https://hooks.example/", "events": ["*"]})
     with database() as session:
@@ -306,7 +390,7 @@ def test_failed_runs_and_evals_emit_events(client, database, deliveries, queued)
         session.commit()
         asyncio.run(events.run_finished(session, run))
         asyncio.run(events.process_run(session, run.id))
-    assert ("process_run", run.id) in queued
+    assert queued == []
     assert send_due(database) == 1
     assert json.loads(deliveries[-1]["content"])["event"] == "run.failed"
     client.post("/v1/prompts", json={"name": "echo", "template": "{input}"})

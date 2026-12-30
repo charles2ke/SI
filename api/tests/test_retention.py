@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 
 from si.config import settings
-from si.db import Agent, Audit, Feedback, Memory, Run, Span
+from si.db import Agent, Audit, Feedback, Memory, Run, Span, Webhook, WebhookDelivery
 from si.retention import _purge_runs, purge
 
 
@@ -52,6 +52,19 @@ def test_purge_removes_only_expired_records(database, monkeypatch):
             Audit(id="ancient-audit", project_id="test-one", key_id="k", action="a",
                   created_at=old - timedelta(days=400)),
         ])
+        hook = Webhook(id="hook", project_id="test-one", url="https://hooks.example",
+                       events=["*"], secret="secret", enabled=True)
+        session.add(hook)
+        session.add_all([
+            WebhookDelivery(id="pending", project_id="test-one", webhook_id=hook.id,
+                            event_id="pending-event", event="run.completed", body="{}",
+                            run_id="old-done", status="pending", max_attempts=3,
+                            next_attempt_at=old, created_at=old),
+            WebhookDelivery(id="delivered", project_id="test-one", webhook_id=hook.id,
+                            event_id="delivered-event", event="run.completed", body="{}",
+                            run_id="old-done", status="delivered", max_attempts=3,
+                            next_attempt_at=old, created_at=old),
+        ])
         session.flush()
         session.add_all([
             Feedback(id="old-feedback", project_id="test-one", run_id="old-done", key_id="k", score=1),
@@ -70,3 +83,4 @@ def test_purge_removes_only_expired_records(database, monkeypatch):
         assert set(session.scalars(select(Memory.id))) == {"old-long"}
         assert set(session.scalars(select(Audit.id))) == {"old-audit"}
         assert set(session.scalars(select(Feedback.id))) == {"new-feedback"}
+        assert set(session.scalars(select(WebhookDelivery.id))) == {"pending"}

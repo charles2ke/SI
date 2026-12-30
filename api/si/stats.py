@@ -135,7 +135,7 @@ def analyze(scores: Mapping[str, Sequence[float]], *, min_samples: int = MIN_SAM
         result = compare(samples[baseline], samples[other], len(pairs))
         result["significant"] = result["significant"] and enough
         if result["significant"]:
-            better[other if result["difference"] > 0 else baseline] += 1
+            better[other if samples[other].mean > samples[baseline].mean else baseline] += 1
         comparisons.append({"baseline": baseline, "variant": other, **result})
     winner = next((name for name, count in better.items()
                    if pairs and count == len(samples) - 1), None)

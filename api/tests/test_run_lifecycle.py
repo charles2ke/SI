@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -7,7 +8,7 @@ from sqlalchemy import func, select
 from si import agents
 from si.agents import AgentExecutor, cancel_run, recover_runs, resume_run
 from si.agents.tools import RegisteredTool
-from si.db import Agent, Audit, Memory, Run, Span, as_utc, now
+from si.db import Agent, Audit, Memory, Run, Span, Webhook, WebhookDelivery, as_utc, now
 from si.models import ChatResponse, ToolCall, ToolSpec
 
 
@@ -198,6 +199,51 @@ async def test_interrupted_executor_keeps_late_result_out_of_run(database, monke
         assert [message["role"] for message in result.messages] == ["system", "user"]
         # The call still happened, so it is traced even though the run ignores it.
         assert session.scalar(select(func.count()).select_from(Span).where(Span.run_id == run_id)) == 1
+
+
+async def test_worker_cancellation_persists_failure_webhook(database):
+    run_id = make_run(database, make_agent(database))
+    with database() as session:
+        session.add(Webhook(project_id="test-one", url="https://hooks.example/",
+                            events=["run.failed"], secret="secret"))
+        session.commit()
+    gateway = Blocked(response("late"))
+    with database() as session:
+        task = asyncio.create_task(AgentExecutor(session, gateway).run(run_id))
+        await gateway.entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    with database() as session:
+        run = session.get(Run, run_id)
+        delivery = session.scalar(select(WebhookDelivery).where(
+            WebhookDelivery.run_id == run_id))
+        assert run.status == "interrupted"
+        assert delivery.event == "run.failed"
+        assert json.loads(delivery.body)["data"]["status"] == "interrupted"
+
+
+async def test_recovery_requeues_unprocessed_terminal_followups(database, monkeypatch):
+    from worker.main import startup
+
+    monkeypatch.setattr("worker.main.SessionLocal", database)
+    run_id = make_run(database, make_agent(database), status="completed", output="done")
+    with database() as session:
+        session.add(Webhook(project_id="test-one", url="https://hooks.example/",
+                            events=["run.completed"], secret="secret"))
+        session.commit()
+    queued = []
+
+    async def enqueue(name, *args):
+        queued.append((name, *args))
+
+    monkeypatch.setattr("si.events.enqueue", enqueue)
+    await startup({"redis": Queue()})
+    assert queued == [("process_run", run_id)]
+    with database() as session:
+        run = session.get(Run, run_id)
+        assert run.followup_processed is False
+        assert run.followup_attempted_at is not None
 
 
 async def test_deleted_run_drops_late_trace_and_settlement(client, database, monkeypatch):

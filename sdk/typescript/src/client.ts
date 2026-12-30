@@ -367,11 +367,18 @@ export class SiClient {
   async waitForRun(run: string | Schemas['Run'], options: WaitOptions = {}): Promise<Schemas['Run']> {
     const { waitMs = 120_000, intervalMs = 250, ...call } = options;
     const deadline = Date.now() + waitMs;
-    let current = typeof run === 'string' ? await this.getRun(run, call) : run;
+    const request = (id: string) => {
+      const remaining = Math.max(1, deadline - Date.now());
+      const timeoutMs = Math.min(call.timeoutMs ?? this.timeoutMs, remaining);
+      return this.getRun(id, { ...call, timeoutMs });
+    };
+    let current = typeof run === 'string' ? await request(run) : run;
     while (PENDING.has(current.status)) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new SiError(`Run ${current.id} is still ${current.status}`);
+      await sleep(Math.min(intervalMs, remaining), call.signal);
       if (Date.now() >= deadline) throw new SiError(`Run ${current.id} is still ${current.status}`);
-      await new Promise((resolve) => setTimeout(resolve, intervalMs));
-      current = await this.getRun(current.id, call);
+      current = await request(current.id);
     }
     return current;
   }
@@ -511,6 +518,26 @@ export class SiClient {
 
 function messages(input: ChatInput): Exclude<ChatInput, string> {
   return typeof input === 'string' ? [{ role: 'user', content: input }] : input;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const finish = () => {
+      signal?.removeEventListener('abort', abort);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    const abort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      reject(signal?.reason);
+    };
+    signal?.addEventListener('abort', abort, { once: true });
+  });
 }
 
 function settled(run: Schemas['Run']): Schemas['Run'] {

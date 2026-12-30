@@ -7054,7 +7054,9 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    resourceSpans: Record<string, never>[];
+                    resourceSpans: {
+                        [key: string]: unknown;
+                    }[];
                 };
             };
         };

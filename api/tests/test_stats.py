@@ -42,6 +42,14 @@ def test_winner_must_beat_every_other_variant_after_correction():
     assert corrected["confidence_interval"][0] < single["confidence_interval"][0]
 
 
+def test_winner_uses_unrounded_difference():
+    baseline = [0.5, 0.50001] * 50
+    candidate = [0.50001, 0.50002] * 50
+    result = stats.analyze({"baseline": baseline, "candidate": candidate})
+    assert result["comparisons"][0]["difference"] == 0
+    assert result["winner"] == "candidate"
+
+
 def test_identical_scores_are_not_tested():
     result = stats.analyze({"a": [0.1] * 40, "b": [0.3] * 40})
     assert result["winner"] is None and result["comparisons"][0]["p_value"] is None
@@ -69,7 +77,7 @@ def test_results_count_subjects_and_report_caveats(client, database):
         # The same subject saw a later version too; another has no outcome yet.
         session.add_all([
             ExperimentExposure(project_id="test-one", experiment_id=item.id, variant="a", version=2,
-                               subject="a0", score=0.0),
+                               subject="a0", score=1.0),
             ExperimentExposure(project_id="test-one", experiment_id=item.id, variant="b", version=1,
                                subject="late")])
         session.commit()
@@ -77,6 +85,7 @@ def test_results_count_subjects_and_report_caveats(client, database):
     body = client.get(path).json()
     first = body["variants"][0]
     assert (first["exposures"], first["scored"], first["scored_subjects"]) == (41, 41, 40)
+    assert first["average_score"] == 0.1125
     assert first["confidence_interval"][0] < 0.1 < first["confidence_interval"][1]
     significance = body["significance"]
     assert (significance["winner"], significance["min_samples"]) == ("b", 30)

@@ -203,6 +203,8 @@ def resume_run(session: Any, run_id: str) -> Any:
     run.status = "queued"
     run.lease_expires_at = now() + QUEUE_GRACE
     run.error = None
+    run.followup_processed = False
+    run.followup_attempted_at = None
     append_event(run, "resumed", {"pending_tool": pending["name"] if pending else None})
     return run
 
@@ -297,6 +299,11 @@ class AgentExecutor:
             run.status = "interrupted"
             run.error = "Worker cancelled or timed out; inspect events before retrying"
             append_event(run, "interrupted", run.error)
+        if run.status in ("failed", "interrupted"):
+            from si.events import settle_failed_run
+
+            settle_failed_run(self.session, run)
+            run.followup_processed = True
         self.session.commit()
 
     def _trace(

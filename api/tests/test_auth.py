@@ -148,6 +148,15 @@ def test_allowed_providers_must_be_known(monkeypatch):
     assert len(typo) == 1 and typo[0].startswith("SI_ALLOWED_PROVIDERS names unknown providers: antropic;")
 
 
+def test_embedding_settings_are_validated_at_startup(monkeypatch):
+    invalid_dimensions = configure(
+        monkeypatch, EMBEDDING_MODEL="openai:text-embedding-3-small",
+        EMBEDDING_DIMENSIONS="20000").problems()
+    assert any("EMBEDDING_DIMENSIONS" in problem for problem in invalid_dimensions)
+    invalid_model = configure(monkeypatch, EMBEDDING_MODEL="unknown:model").problems()
+    assert any("EMBEDDING_MODEL" in problem for problem in invalid_model)
+
+
 def test_startup_refuses_unsafe_production_settings(monkeypatch):
     monkeypatch.setattr(main, "settings", replace(main.settings, environment="production"))
 
