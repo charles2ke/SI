@@ -1,5 +1,7 @@
 # Super Intelligence (SI)
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-charles2ke-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/charles2ke)
+
 A local-first MVP for building AI applications: a model gateway, project-scoped
 knowledge bases, tool-using agents, prompt versions, evaluations, and traces.
 Python 3.12+ / FastAPI / PostgreSQL 16 + pgvector / Redis 8 / Next.js 16.
