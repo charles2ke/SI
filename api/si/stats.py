@@ -159,7 +159,7 @@ def _mean_gap_unreliable(baseline: Sample, other: Sample) -> bool:
 def compare(baseline: Sample, other: Sample, comparisons: int) -> dict[str, Any]:
     """`other` minus `baseline`; p-value and interval are corrected for `comparisons` tests."""
     difference = other.mean - baseline.mean
-    result: dict[str, Any] = {"difference": round(difference, 4), "confidence_interval": None,
+    result: dict[str, Any] = {"difference": difference, "confidence_interval": None,
                               "p_value": None, "significant": False}
     if (min(baseline.count, other.count) < 2
             or not baseline.mean_reliable or not other.mean_reliable
@@ -183,8 +183,8 @@ def compare(baseline: Sample, other: Sample, comparisons: int) -> dict[str, Any]
     p_value = min(1.0, _t_p_value_from_log_statistic(log_statistic, freedom) * comparisons)
     error = math.exp(error_log)
     margin = t_critical((1 - CONFIDENCE) / comparisons, freedom) * error
-    return {"difference": round(difference, 4),
-            "confidence_interval": [round(difference - margin, 4), round(difference + margin, 4)],
+    return {"difference": difference,
+            "confidence_interval": [difference - margin, difference + margin],
             "p_value": float(f"{p_value:.4g}"), "significant": p_value < 1 - CONFIDENCE}
 
 

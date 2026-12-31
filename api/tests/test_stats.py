@@ -11,7 +11,7 @@ def test_welch_matches_reference_values():
     # scipy.stats.ttest_ind([1, 2, 3, 4, 7], [2, 4, 6, 9, 11, 12], equal_var=False)
     result = stats.compare(stats.Sample.of([1, 2, 3, 4, 7]), stats.Sample.of([2, 4, 6, 9, 11, 12]), 1)
     assert result["p_value"] == pytest.approx(0.0745153, rel=1e-3)
-    assert result["confidence_interval"] == [-0.4889, 8.3556]
+    assert result["confidence_interval"] == pytest.approx([-0.4889, 8.3556], abs=0.00005)
     assert result["significant"] is False
     assert stats.t_critical(0.05, 29) == pytest.approx(2.0452296, abs=1e-6)
     assert stats.t_p_value(0, 5) == 1
@@ -49,8 +49,18 @@ def test_winner_uses_unrounded_difference():
     baseline = [0.5, 0.50001] * 50
     candidate = [0.50001, 0.50002] * 50
     result = stats.analyze({"baseline": baseline, "candidate": candidate})
-    assert result["comparisons"][0]["difference"] == 0
+    comparison = result["comparisons"][0]
+    assert comparison["difference"] == pytest.approx(0.00001)
+    assert 0 < comparison["confidence_interval"][0] < comparison["difference"]
+    assert comparison["difference"] < comparison["confidence_interval"][1] < 0.00005
     assert result["winner"] == "candidate"
+
+
+def test_unestimated_comparison_preserves_small_difference():
+    result = stats.compare(stats.Sample.of([0.5]), stats.Sample.of([0.50001]), 1)
+    assert result["difference"] == pytest.approx(0.00001)
+    assert result["confidence_interval"] is None
+    assert result["p_value"] is None
 
 
 def test_identical_scores_are_not_tested():
