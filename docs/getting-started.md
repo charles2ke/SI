@@ -98,7 +98,9 @@ smoke test.
 
 The default mock embedding is suitable only for this deterministic demo; set `EMBEDDING_MODEL`
 for semantic search. After changing it, [re-embed](../README.md#changing-the-embedding-model) the
-stored documents.
+stored documents. Legacy vectors created before migration `0014` have an unknown model identity;
+setting `EMBEDDING_DIMENSIONS=64` alone does not make them current or safe for semantic search.
+You must re-embed those passages with the configured model.
 
 ## Knowledge documents
 

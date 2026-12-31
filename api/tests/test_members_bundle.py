@@ -1,3 +1,5 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import pytest
@@ -9,7 +11,7 @@ from test_platform import (
 )
 
 from si import bundle as bundle_module
-from si import projects, sso
+from si import members, projects, sso
 from si.db import (
     Agent,
     AgentRelease,
@@ -136,6 +138,110 @@ def test_removing_a_configured_sso_admin_blocks_sign_in(client, idp):  # noqa: F
     client.delete(f"/v1/members/{member['id']}")
     _, fragment, _ = sign_in(client, idp, email="boss@example.com")
     assert "removed" in fragment["si_error"]
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_sso_admission_rechecks_membership_after_insert_conflict(
+        database, monkeypatch, active):
+    monkeypatch.setattr(members, "is_admin", lambda _: False)
+    monkeypatch.setattr(members, "role_for", lambda _: "viewer")
+    with database() as session:
+        user = members.ensure_user(session, "ada@example.com")
+        row = Membership(project_id="test-one", user_id=user.id, role="developer",
+                         active=active, source="manual")
+        session.add(row)
+        session.commit()
+
+        lock_membership = members.lock_membership
+        missed_first_lock = True
+
+        def lock_after_race(session, project_id, user_id):
+            nonlocal missed_first_lock
+            if missed_first_lock:
+                missed_first_lock = False
+                return None
+            return lock_membership(session, project_id, user_id)
+
+        monkeypatch.setattr(members, "lock_membership", lock_after_race)
+        if active:
+            _, admitted = members.admit(session, "ada@example.com", "test-one")
+            assert (admitted.active, admitted.role, admitted.source) == (
+                True, "developer", "manual")
+        else:
+            with pytest.raises(sso.SSOError, match="access to this project was removed"):
+                members.admit(session, "ada@example.com", "test-one")
+            session.rollback()
+            assert lock_membership(session, "test-one", user.id).active is False
+
+
+@pytest.mark.parametrize("new_user,admin_action", [
+    (True, "create"), (True, "remove"), (False, "create"), (False, "remove")])
+def test_postgresql_first_sso_admission_races_admin(database, monkeypatch, new_user, admin_action):
+    with database() as session:
+        if session.get_bind().dialect.name != "postgresql":
+            pytest.skip("PostgreSQL concurrency regression")
+        if not new_user:
+            members.ensure_user(session, "ada@example.com")
+            session.commit()
+    monkeypatch.setattr(members, "is_admin", lambda _: False)
+    monkeypatch.setattr(members, "role_for", lambda _: "viewer")
+    paused, resume = threading.Event(), threading.Event()
+
+    with database() as sso_session, ThreadPoolExecutor(max_workers=1) as pool:
+        def pause():
+            if not paused.is_set():
+                paused.set()
+                assert resume.wait(10)
+
+        # Stop SSO just after it finds nothing: before it creates a new user, or, for an
+        # existing user, after its membership lock matches no row.
+        ensure_user, lock_membership = members.ensure_user, members.lock_membership
+
+        def pausing_ensure_user(session, email):
+            if new_user and session is sso_session:
+                pause()
+            return ensure_user(session, email)
+
+        def pausing_lock_membership(session, project_id, user_id):
+            member = lock_membership(session, project_id, user_id)
+            if not new_user and session is sso_session:
+                pause()
+            return member
+
+        monkeypatch.setattr(members, "ensure_user", pausing_ensure_user)
+        monkeypatch.setattr(members, "lock_membership", pausing_lock_membership)
+
+        def sign_in_with_sso():
+            sso_session.execute(text("SET LOCAL lock_timeout = '5s'"))
+            _, member = members.admit(sso_session, "ada@example.com", "test-one")
+            sso_session.commit()
+            return member.active, member.role, member.source
+
+        future = pool.submit(sign_in_with_sso)
+        try:
+            assert paused.wait(10)
+            with database() as admin_session:
+                admin_session.execute(text("SET LOCAL lock_timeout = '5s'"))
+                user = members.ensure_user(admin_session, "ada@example.com")
+                member = members.set_member(admin_session, "test-one", user, "developer")
+                admin_session.commit()
+                if admin_action == "remove":
+                    members.remove_member(admin_session, member)
+                    admin_session.commit()
+        finally:
+            resume.set()
+
+        if admin_action == "create":
+            # The admin's manual role wins over the configured SSO role.
+            assert future.result(timeout=10) == (True, "developer", "manual")
+        else:
+            with pytest.raises(sso.SSOError, match="access to this project was removed"):
+                future.result(timeout=10)
+
+    with database() as session:
+        row = session.scalars(select(Membership)).one()
+        assert (row.active, row.role, row.source) == (
+            admin_action == "create", "developer", "manual")
 
 
 def test_invited_people_reach_only_their_projects(client, idp):  # noqa: F811

@@ -89,21 +89,41 @@ def admit(session: Session, email: str, sso_project: str,
         user.last_login_at = now()
         return user, member
 
-    member = lock_membership(session, sso_project, user.id) if user else None
-    if member is not None and not member.active:
+    user = user or ensure_user(session, email)
+    member = _admit_sso_member(session, sso_project, user, email)
+    user.last_login_at = now()
+    return user, member
+
+
+def _admit_sso_member(session: Session, project_id: str, user: User, email: str) -> Membership:
+    """Create or lock a membership, then apply SSO policy without reviving removed access."""
+    member = lock_membership(session, project_id, user.id)
+    if member is None:
+        role = "admin" if is_admin(email) else role_for(email)
+        try:
+            with session.begin_nested():
+                member = Membership(project_id=project_id, user_id=user.id, role=role,
+                                    source="sso")
+                session.add(member)
+        except IntegrityError:
+            # A concurrent admin admission won the unique membership row.
+            member = lock_membership(session, project_id, user.id)
+            assert member is not None
+    if not member.active:
         raise SSOError("Your access to this project was removed")
+
     if is_admin(email):
         role = "admin"
-    elif member is not None and member.source == "manual":
+    elif member.source == "manual":
         role = member.role
     else:
         role = role_for(email)
-    user = user or ensure_user(session, email)
-    source = "manual" if member is not None and member.active and member.source == "manual" \
-        and member.role == role else "sso"
-    member = set_member(session, sso_project, user, role, source)
-    user.last_login_at = now()
-    return user, member
+    source = "manual" if member.source == "manual" and member.role == role else "sso"
+    member.role, member.source, member.updated_at = role, source, now()
+    session.execute(update(APIKey).where(
+        APIKey.project_id == project_id, APIKey.user_id == user.id).values(role=role)
+        .execution_options(synchronize_session=False))
+    return member
 
 
 def _open(session: Session, email: str, user: User | None, sso_project: str) -> bool:

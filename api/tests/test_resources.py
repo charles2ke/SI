@@ -424,6 +424,9 @@ def test_eval_metadata_migration_round_trip(tmp_path, monkeypatch):
         row = connection.execute(text("SELECT config, created_at FROM eval_runs")).one()
         # Chunks indexed before documents were tracked keep a null document.
         assert connection.execute(text("SELECT document_id FROM chunks")).scalar_one() is None
+        # Migration 0014 knows the old 64-dimensional size, but not the legacy model identity.
+        assert connection.execute(text(
+            "SELECT embedding_dimensions, embedding_model FROM chunks")).one() == (64, None)
     assert (json.loads(row.config), row.created_at) == ({}, None)
     command.downgrade(config, "0001")
     columns = {column["name"] for column in inspect(engine).get_columns("eval_runs")}

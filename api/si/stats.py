@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import combinations
@@ -14,8 +15,6 @@ POWER = 0.8
 # The normal approximations behind the test are unreliable for smaller groups.
 MIN_SAMPLES = 30
 METHOD = "Welch's t-test (two-sided) with Bonferroni correction"
-# Rounding noise in equal scores must not look like a tiny, highly significant variance.
-_NO_VARIANCE = 1e-12
 
 
 @dataclass(frozen=True)
@@ -23,14 +22,49 @@ class Sample:
     count: int
     mean: float
     variance: float
+    log_variance: float | None = None
+    identical: bool = False
+    mean_reliable: bool = True
 
     @classmethod
     def of(cls, values: Sequence[float]) -> Sample:
         count = len(values)
         mean = math.fsum(values) / count if count else 0.0
-        variance = (math.fsum((value - mean) ** 2 for value in values) / (count - 1)
-                    if count > 1 else 0.0)
-        return cls(count, mean, 0.0 if variance < _NO_VARIANCE else variance)
+        identical = count > 1 and not any(value != values[0] for value in values[1:])
+        if count < 2 or identical:
+            return cls(count, mean, 0.0, identical=identical)
+
+        deviations = [value - mean for value in values]
+        scale = max(abs(value) for value in deviations)
+        scaled_squares = math.fsum((value / scale) ** 2 for value in deviations)
+        log_variance = (2 * math.log(scale)
+                        + math.log(scaled_squares / (count - 1)))
+        variance = math.fsum(value**2 for value in deviations) / (count - 1)
+        # Preserve nonzero variance when its magnitude is below the float range.
+        variance = max(variance, math.ulp(0.0))
+        mean_reliable = mean >= sys.float_info.min
+        return cls(count, mean, variance, log_variance, mean_reliable=mean_reliable)
+
+
+def _sample_log_variance(sample: Sample) -> float | None:
+    if sample.log_variance is not None:
+        return sample.log_variance
+    return math.log(sample.variance) if sample.variance > 0 else None
+
+
+def _log_sum_exp(first: float, second: float) -> float:
+    maximum = max(first, second)
+    return maximum + math.log(math.exp(first - maximum) + math.exp(second - maximum))
+
+
+def _t_p_value_from_log_statistic(log_statistic: float, freedom: float) -> float:
+    if log_statistic == -math.inf:
+        return 1.0
+    log_ratio = 2 * log_statistic - math.log(freedom)
+    log_denominator = (log_ratio + math.log1p(math.exp(-log_ratio))
+                       if log_ratio > 0 else math.log1p(math.exp(log_ratio)))
+    x = math.exp(-log_denominator)
+    return min(1.0, _incomplete_beta(freedom / 2, 0.5, x))
 
 
 def _beta_fraction(a: float, b: float, x: float) -> float:
@@ -66,7 +100,8 @@ def _incomplete_beta(a: float, b: float, x: float) -> float:
 
 def t_p_value(statistic: float, freedom: float) -> float:
     """Two-sided p-value of a Student t statistic."""
-    return min(1.0, _incomplete_beta(freedom / 2, 0.5, freedom / (freedom + statistic**2)))
+    return _t_p_value_from_log_statistic(
+        math.log(abs(statistic)) if statistic else -math.inf, freedom)
 
 
 def t_critical(alpha: float, freedom: float) -> float:
@@ -82,28 +117,43 @@ def t_critical(alpha: float, freedom: float) -> float:
 
 def mean_interval(sample: Sample) -> tuple[float, float] | None:
     """The confidence interval of one variant's mean; None when it cannot be estimated."""
-    if sample.count < 2 or not sample.variance:
+    log_variance = _sample_log_variance(sample)
+    if sample.count < 2 or log_variance is None or not sample.mean_reliable:
         return None
     margin = (t_critical(1 - CONFIDENCE, sample.count - 1)
-              * math.sqrt(sample.variance / sample.count))
+              * math.exp((log_variance - math.log(sample.count)) / 2))
     return sample.mean - margin, sample.mean + margin
 
 
 def recommended_samples(samples: Sequence[Sample], minimum_effect: float) -> int | None:
     """Scored subjects per variant needed to detect `minimum_effect`, if representable."""
-    variances = [sample.variance for sample in samples if sample.count > 1]
-    if not variances or not max(variances):
+    contributing = [sample for sample in samples if sample.count > 1]
+    if any(not sample.mean_reliable for sample in contributing):
+        return None
+    log_variances: list[float] = []
+    for sample in contributing:
+        value = _sample_log_variance(sample)
+        if value is not None:
+            log_variances.append(value)
+    if not log_variances:
         return None
     comparisons = max(1, len(samples) * (len(samples) - 1) // 2)
     normal = NormalDist()
     factor = (normal.inv_cdf(1 - (1 - CONFIDENCE) / comparisons / 2) + normal.inv_cdf(POWER)) ** 2
-    denominator = minimum_effect**2
-    if not denominator:
+    if not minimum_effect:
         return None
-    estimate = 2 * factor * max(variances) / denominator
+    log_estimate = math.log(2 * factor) + max(log_variances) - 2 * math.log(abs(minimum_effect))
+    if log_estimate > math.log(float.fromhex("0x1.fffffffffffffp+1023")):
+        return None
+    estimate = math.exp(log_estimate)
     if not math.isfinite(estimate):
         return None
     return max(MIN_SAMPLES, math.ceil(estimate))
+
+
+def _mean_gap_unreliable(baseline: Sample, other: Sample) -> bool:
+    gap = abs(other.mean - baseline.mean)
+    return 0 < gap <= math.ulp(baseline.mean) + math.ulp(other.mean)
 
 
 def compare(baseline: Sample, other: Sample, comparisons: int) -> dict[str, Any]:
@@ -111,15 +161,27 @@ def compare(baseline: Sample, other: Sample, comparisons: int) -> dict[str, Any]
     difference = other.mean - baseline.mean
     result: dict[str, Any] = {"difference": round(difference, 4), "confidence_interval": None,
                               "p_value": None, "significant": False}
-    if min(baseline.count, other.count) < 2:
+    if (min(baseline.count, other.count) < 2
+            or not baseline.mean_reliable or not other.mean_reliable
+            or _mean_gap_unreliable(baseline, other)):
         return result
-    first, second = baseline.variance / baseline.count, other.variance / other.count
-    error = math.sqrt(first + second)
-    if not error:
+    baseline_log_variance = _sample_log_variance(baseline)
+    other_log_variance = _sample_log_variance(other)
+    if baseline_log_variance is None and other_log_variance is None:
         return result
-    freedom = (first + second) ** 2 / (
-        first**2 / (baseline.count - 1) + second**2 / (other.count - 1))
-    p_value = min(1.0, t_p_value(difference / error, freedom) * comparisons)
+    first_log = (baseline_log_variance - math.log(baseline.count)
+                 if baseline_log_variance is not None else -math.inf)
+    second_log = (other_log_variance - math.log(other.count)
+                  if other_log_variance is not None else -math.inf)
+    total_log = _log_sum_exp(first_log, second_log)
+    first_weight, second_weight = math.exp(first_log - total_log), math.exp(second_log - total_log)
+    freedom = 1 / (first_weight**2 / (baseline.count - 1)
+                   + second_weight**2 / (other.count - 1))
+    error_log = total_log / 2
+    log_statistic = (math.log(abs(difference)) - error_log
+                     if difference else -math.inf)
+    p_value = min(1.0, _t_p_value_from_log_statistic(log_statistic, freedom) * comparisons)
+    error = math.exp(error_log)
     margin = t_critical((1 - CONFIDENCE) / comparisons, freedom) * error
     return {"difference": round(difference, 4),
             "confidence_interval": [round(difference - margin, 4), round(difference + margin, 4)],
@@ -159,9 +221,16 @@ def analyze(scores: Mapping[str, Sequence[float]], *, min_samples: int = MIN_SAM
         caveats.append(f"Detecting a difference of {minimum_effect:g} with "
                        f"{POWER:.0%} probability takes about {recommended} scored subjects "
                        "per variant.")
-    if any(item.count > 1 and not item.variance for item in samples.values()):
+    if any(item.identical for item in samples.values()):
         caveats.append("All scores of at least one variant are identical, so its uncertainty is "
                        "underestimated.")
+    if any(not item.mean_reliable for item in samples.values()):
+        caveats.append("At least one sample mean may be rounded at subnormal scale, so "
+                       "significance is not assessed.")
+    if any(_mean_gap_unreliable(samples[baseline], samples[other])
+           for baseline, other in pairs):
+        caveats.append("At least one difference between sample means is too small relative to "
+                       "floating-point rounding to assess significance.")
     caveats.append("Decide the sample size before starting: checking repeatedly and stopping at "
                    "the first significant result makes false winners more likely.")
     return {

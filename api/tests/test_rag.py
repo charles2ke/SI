@@ -368,15 +368,28 @@ async def test_long_model_identities_do_not_collide_or_adopt_truncated_legacy(ra
     assert await rag.search("test-one", ["documents"], "fruit") == []
 
 
-async def test_unknown_embedding_provenance_is_only_accepted_for_local_hash(
-        rag, monkeypatch):
+async def test_unknown_embedding_provenance_is_always_stale(rag, monkeypatch):
     await rag.ingest("test-one", "documents", "a.txt", b"Apple harvest")
     chunk = rag.session.scalar(select(Chunk))
     chunk.embedding_model = None
     rag.session.commit()
+
+    # Unknown legacy vectors must not be adopted by the mock or a real provider.
+    assert rag.session.scalar(select(func.count()).select_from(Chunk).where(
+        stale_condition())) == 1
+    apple_hits = await rag.search("test-one", ["documents"], "Apple")
+    assert [hit["text"] for hit in apple_hits] == ["Apple harvest"]
+    assert await rag.search("test-one", ["documents"], "unmatched semantic query") == []
+    assert await rag.reembed("test-one", "documents") == 1
+    assert chunk.embedding_model == "local-hash"
+    semantic_hits = await rag.search("test-one", ["documents"], "unmatched semantic query")
+    assert [hit["text"] for hit in semantic_hits] == ["Apple harvest"]
+
     monkeypatch.setenv("EMBEDDING_MODEL", "openai:text-embedding-3-small")
     monkeypatch.setenv("EMBEDDING_DIMENSIONS", "64")
     rag.gateway = Sized(64)
+    chunk.embedding_model = None
+    rag.session.commit()
     assert rag.session.scalar(select(func.count()).select_from(Chunk).where(
         stale_condition())) == 1
     assert await rag.search("test-one", ["documents"], "unmatched query") == []

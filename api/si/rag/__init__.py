@@ -285,8 +285,7 @@ def stale_condition() -> Any:
     dimensions = embedding_dimensions()
     model = _model_name()
     stale = and_(Chunk.embedding_model.is_not(None), Chunk.embedding_model != model)
-    if model != "local-hash":
-        stale = or_(stale, Chunk.embedding_model.is_(None))
+    stale = or_(stale, Chunk.embedding_model.is_(None))
     if dimensions is not None:
         stale = or_(stale, Chunk.embedding_dimensions != dimensions)
     return stale
@@ -492,9 +491,7 @@ class RAGService:
         # Vectors of different models are not comparable. Skipped chunks are still found by
         # keyword until they are re-embedded.
         current_model = _model_name()
-        model_matches = (or_(Chunk.embedding_model == current_model, Chunk.embedding_model.is_(None))
-                         if current_model == "local-hash"
-                         else Chunk.embedding_model == current_model)
+        model_matches = Chunk.embedding_model == current_model
         comparable = and_(Chunk.embedding_dimensions == len(vector), model_matches)
         if self.session.get_bind().dialect.name == "postgresql":
             from pgvector.sqlalchemy import Vector
@@ -551,8 +548,7 @@ class RAGService:
 
             semantic = sorted((
                 row for row in rows if row.embedding_dimensions == len(vector)
-                and (row.embedding_model == _model_name()
-                     or (_model_name() == "local-hash" and row.embedding_model is None))
+                and row.embedding_model == current_model
             ), key=cosine, reverse=True)[:candidates]
             lexical = sorted(
                 (row for row in rows if lexical_score(row)), key=lexical_score, reverse=True

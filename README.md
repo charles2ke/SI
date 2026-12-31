@@ -517,8 +517,13 @@ finishes. Once the initial invalidation commits, rerun without `--force` to resu
 chunks in bounded batches. If interrupted before that commit, or unsure whether it committed,
 rerun with `--force`; this safely restarts the rebuild but may repeat completed work.
 Until a passage is re-embedded, only keyword search finds it. If you already used an
-`EMBEDDING_MODEL` before this version, its vectors have 64 dimensions: re-embed, or set
-`EMBEDDING_DIMENSIONS=64`.
+`EMBEDDING_MODEL` before migration `0014`, migration only records that the old vectors have
+64 dimensions; it cannot know which model produced them, so `embedding_model` remains
+unknown. Setting `EMBEDDING_DIMENSIONS=64` alone does not prove their origin or make them
+eligible for semantic search. Re-embed every legacy passage with the configured model and
+`EMBEDDING_DIMENSIONS=64` (for a 64-dimensional mock or provider) or with the provider's
+effective/native dimensions. This is mandatory even if the new model name happens to match
+a previous model: the migrated rows have no provenance that can safely establish that match.
 
 **Credentials.** SI reads static keys from the environment, which is fixed when a
 container starts. Bedrock also issues short-term API keys (up to 12 hours, e.g. from

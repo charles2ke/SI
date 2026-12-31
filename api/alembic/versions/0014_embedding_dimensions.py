@@ -11,7 +11,8 @@ depends_on = None
 
 
 def upgrade() -> None:
-    # Every earlier vector has 64 dimensions.
+    # Every earlier vector has 64 dimensions, but migration 0014 cannot infer which model
+    # produced it. Leave provenance unknown so it is re-embedded before semantic search.
     op.add_column("chunks", sa.Column("embedding_dimensions", sa.Integer(), nullable=False,
                                       server_default="64"))
     op.add_column("chunks", sa.Column("embedding_model", sa.String(200), nullable=True))

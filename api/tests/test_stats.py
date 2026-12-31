@@ -1,3 +1,6 @@
+import math
+import sys
+
 import pytest
 
 from si import stats
@@ -52,8 +55,95 @@ def test_winner_uses_unrounded_difference():
 
 def test_identical_scores_are_not_tested():
     result = stats.analyze({"a": [0.1] * 40, "b": [0.3] * 40})
+    assert stats.Sample.of([0.1] * 40).variance == 0
     assert result["winner"] is None and result["comparisons"][0]["p_value"] is None
     assert any("identical" in item for item in result["caveats"])
+
+
+def test_small_nonzero_variance_does_not_create_a_false_winner():
+    control = [value for _ in range(20) for value in (0.5 - 0.95e-6, 0.5 + 0.95e-6)]
+    candidate = [value for _ in range(20)
+                 for value in (0.50000037 - 1.05e-6, 0.50000037 + 1.05e-6)]
+    assert 0 < stats.Sample.of(control).variance < 1e-12
+    assert stats.Sample.of(candidate).variance > 1e-12
+
+    result = stats.analyze({"control": control, "candidate": candidate})
+    assert result["winner"] is None
+    assert result["comparisons"][0]["significant"] is False
+
+
+@pytest.mark.parametrize("scale", [1e-155, 1e-200])
+def test_welch_handles_tiny_finite_score_variations(scale):
+    control = [value * scale for _ in range(20) for value in (0.0, 1.0)]
+    candidate = [value * scale for _ in range(20) for value in (1.0, 2.0)]
+    sample = stats.Sample.of(control)
+    assert sample.variance > 0
+    assert sample.log_variance is not None
+    assert stats.Sample.of([scale] * 40).identical
+    assert stats.mean_interval(sample) is not None
+
+    result = stats.analyze({"control": control, "candidate": candidate})
+    reference = stats.analyze({
+        "control": [value for _ in range(20) for value in (0.0, 1.0)],
+        "candidate": [value for _ in range(20) for value in (1.0, 2.0)],
+    })
+    assert result["winner"] == "candidate"
+    assert result["comparisons"][0]["p_value"] == reference["comparisons"][0]["p_value"]
+
+
+def test_subnormal_rounded_means_cannot_create_a_false_winner():
+    smallest = 5e-324
+    control = [0.0] * 20 + [smallest] * 10
+    candidate = [0.0] * 10 + [smallest] * 20
+    assert stats.Sample.of(control).mean == 0
+    assert stats.Sample.of(candidate).mean == smallest
+    assert not stats.Sample.of(control).mean_reliable
+    assert not stats.Sample.of(candidate).mean_reliable
+
+    result = stats.analyze({"control": control, "candidate": candidate})
+    assert result["winner"] is None
+    assert result["comparisons"][0]["p_value"] is None
+    assert result["comparisons"][0]["confidence_interval"] is None
+    assert result["comparisons"][0]["significant"] is False
+    assert stats.mean_interval(stats.Sample.of(control)) is None
+    assert stats.recommended_samples(
+        [stats.Sample.of(control), stats.Sample.of(candidate)], 0.05) is None
+    assert any("subnormal" in item for item in result["caveats"])
+
+
+def test_mean_reliability_at_normal_boundary():
+    minimum_normal = sys.float_info.min
+    below = stats.Sample.of([minimum_normal / 4, minimum_normal / 2] * 20)
+    at_boundary = stats.Sample.of([
+        minimum_normal * (1 - 2**-10), minimum_normal * (1 + 2**-10)
+    ] * 20)
+    assert 0 < below.mean < minimum_normal
+    assert not below.mean_reliable
+    assert at_boundary.mean == minimum_normal
+    assert at_boundary.mean_reliable
+
+    control = [0.9e-307, 1.1e-307] * 20
+    candidate = [1.1e-307, 1.3e-307] * 20
+    assert stats.Sample.of(control).mean_reliable
+    result = stats.analyze({"control": control, "candidate": candidate})
+    assert result["winner"] == "candidate"
+    assert result["comparisons"][0]["p_value"] is not None
+    assert result["recommended_samples"] is not None
+
+
+@pytest.mark.parametrize("count", [10, 30])
+def test_adjacent_scores_do_not_create_a_false_winner(count):
+    low = 0.5
+    high = math.nextafter(low, math.inf)
+    control = [low] * (2 * count) + [high] * count
+    candidate = [low] * count + [high] * (2 * count)
+    result = stats.analyze({"control": control, "candidate": candidate})
+    assert result["winner"] is None
+    assert result["comparisons"][0]["significant"] is False
+    if count == 30:
+        assert result["comparisons"][0]["p_value"] is None
+        assert result["comparisons"][0]["confidence_interval"] is None
+        assert any("floating-point rounding" in caveat for caveat in result["caveats"])
 
 
 def test_recommended_samples():
