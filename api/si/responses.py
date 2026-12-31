@@ -103,9 +103,38 @@ class Profile(BaseModel):
 Collection = _record("Collection", db.Collection)
 CollectionDetail = _record("CollectionDetail", db.Collection, chunks=int, documents=int,
                            stale_chunks=int)
+Member = _record("Member", db.Membership, email=str)
 Document = _record("Document", db.Document)
 Ingested = create_model("Ingested", chunks=(int, ...), document=(Document, ...))
 Reembedded = create_model("Reembedded", reembedded=(int, ...), remaining=(int, ...))
+
+
+class BundleCounts(BaseModel):
+    collections: int
+    agents: int
+    prompts: int
+    datasets: int
+
+
+class BundleSkipped(BaseModel):
+    collections: list[str]
+    agents: list[str]
+    prompts: list[str]
+    datasets: list[str]
+
+
+class BundleDocumentsToUpload(BaseModel):
+    collection_id: str
+    collection: str
+    documents: list[str]
+
+
+class BundleImport(BaseModel):
+    dry_run: bool
+    created: BundleCounts
+    skipped: BundleSkipped
+    documents_to_upload: list[BundleDocumentsToUpload]
+
 
 _AGENT: dict[str, Any] = {"tools": list[str], "collection_ids": list[str]}
 Agent = _record("Agent", db.Agent, **_AGENT)

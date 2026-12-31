@@ -2,12 +2,13 @@ import json
 import re
 from dataclasses import replace
 
+import pytest
 from fastapi.testclient import TestClient
 from starlette.responses import PlainTextResponse
 
 from si.config import settings
 from si.db import get_session
-from si.main import app
+from si.main import UPLOAD_LIMIT, app, request_body_limit
 from si.middleware import RequestContextMiddleware
 
 GENERATED_ID = re.compile(r"[0-9a-f]{32}")
@@ -50,6 +51,20 @@ def test_request_bodies_over_the_limit_are_rejected(client, monkeypatch):
     upload = client.post(f"/v1/collections/{collection['id']}/documents",
                          files={"file": ("notes.txt", b"words " * 100, "text/plain")})
     assert upload.status_code == 200, upload.text
+
+
+@pytest.mark.parametrize("limit", [100, 2 * UPLOAD_LIMIT, 0])
+def test_project_import_uses_configured_request_bound(client, monkeypatch, limit):
+    monkeypatch.setattr("si.main.settings", replace(settings, max_request_bytes=limit))
+    assert request_body_limit({"method": "POST", "path": "/v1/project/import"}) == limit
+    bundle = client.get("/v1/project/export").json()
+    body = json.dumps(bundle).encode()
+    body += b" " * (100 if limit == 100 else UPLOAD_LIMIT + 1)
+    headers = {"content-type": "application/json"}
+    for content in (body, iter([body])):
+        response = client.post("/v1/project/import", params={"dry_run": True},
+                               content=content, headers=headers)
+        assert response.status_code == (413 if limit == 100 else 200)
 
 
 def test_unhandled_errors_return_json_with_the_request_id(client):

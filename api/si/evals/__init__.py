@@ -168,6 +168,7 @@ async def evaluate(
     metadata: dict[str, Any] | None = None,
     template: str | None = None,
     release_version: int | None = None,
+    on_complete: Any = None,
 ) -> Any:
     from si import releases
     from si.agents import AgentExecutor
@@ -178,7 +179,8 @@ async def evaluate(
         options.setdefault("model", model)
         return await evaluate(
             session, project_id, gateway=gateway, executor_factory=executor_factory,
-            before_call=before_call, after_call=after_call, redis=redis, **options,
+            before_call=before_call, after_call=after_call, redis=redis,
+            on_complete=on_complete, **options,
         )
     evaluator = TEMPLATES[template] if template else None
     if evaluator:
@@ -296,5 +298,7 @@ async def evaluate(
         evaluation.score = sum(scores) / len(scores)
         session.commit()
     evaluation.status = "completed"
+    if on_complete:
+        on_complete(evaluation)
     session.commit()
     return evaluation

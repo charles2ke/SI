@@ -39,6 +39,28 @@ test('identifies the key and reports errors', async () => {
   await assert.rejects(viewer.createAgent({ name: 'x' }), { name: 'SiError', status: 403 });
 });
 
+test('types members and round-trips an exported bundle', async () => {
+  const member = await si.request('post', '/v1/members', {
+    body: { email: 'member@example.com', role: 'viewer' },
+  });
+  assert.equal(member.email, 'member@example.com');
+  const updated = await si.request('patch', '/v1/members/{member_id}', {
+    params: { member_id: member.id }, body: { role: 'developer' },
+  });
+  assert.equal(updated.role, 'developer');
+  assert.ok((await si.request('get', '/v1/members')).some((item) => item.id === member.id));
+
+  const exported = await si.request('get', '/v1/project/export');
+  assert.equal(exported.format, 'si-project');
+  const preview = await si.request('post', '/v1/project/import', {
+    query: { on_conflict: 'skip', dry_run: true }, body: exported,
+  });
+  assert.equal(preview.dry_run, true);
+  assert.equal(typeof preview.created.agents, 'number');
+  assert.ok(Array.isArray(preview.skipped.agents));
+  assert.ok(Array.isArray(preview.documents_to_upload));
+});
+
 test('chats, and streams the same answer', async () => {
   const answer = await si.chat('héllo wörld');
   const text = answer.choices[0]!.message.content;

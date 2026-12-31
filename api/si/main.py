@@ -160,8 +160,7 @@ UPLOAD_LIMIT = 11 * 1024 * 1024
 
 
 def request_body_limit(scope: Scope) -> int:
-    if scope["method"] == "POST" and (
-            UPLOAD_PATH.fullmatch(scope["path"]) or scope["path"] == "/v1/project/import"):
+    if scope["method"] == "POST" and UPLOAD_PATH.fullmatch(scope["path"]):
         return UPLOAD_LIMIT
     return settings.max_request_bytes
 
@@ -274,14 +273,14 @@ def member_view(member: Membership, user: User) -> dict[str, Any]:
     return {**serialize(member), "email": user.email}
 
 
-@app.get("/v1/members")
+@app.get("/v1/members", responses=responses.returns(list[responses.Member]))
 def list_members(session: DB, key: Admin):
     rows = session.execute(select(Membership, User).join(User, User.id == Membership.user_id)
                            .where(Membership.project_id == key.project_id).order_by(User.email))
     return [member_view(member, user) for member, user in rows]
 
 
-@app.post("/v1/members", status_code=201)
+@app.post("/v1/members", status_code=201, responses=responses.returns(responses.Member, 201))
 def add_member(body: MemberCreate, session: DB, key: Admin):
     """Add a person, or restore a removed one. Their earlier keys stay revoked."""
     user = members.ensure_user(session, body.email)
@@ -292,7 +291,7 @@ def add_member(body: MemberCreate, session: DB, key: Admin):
     return member_view(member, user)
 
 
-@app.patch("/v1/members/{member_id}")
+@app.patch("/v1/members/{member_id}", responses=responses.returns(responses.Member))
 def update_member(member_id: str, body: MemberPatch, session: DB, key: Admin):
     member = owned(session, Membership, member_id, key.project_id)
     member = members.lock_membership(session, key.project_id, member.user_id)
@@ -318,7 +317,7 @@ def delete_member(member_id: str, session: DB, key: Admin):
 
 # A portable copy of the project's definitions, without keys, secrets or documents.
 
-@app.get("/v1/project/export")
+@app.get("/v1/project/export", responses=responses.returns(bundle.Bundle))
 def export_project(session: DB, key: Admin):
     result = bundle.export_snapshot(session, key.project_id)
     audit(session, key, "project.export", key.project_id)
@@ -326,7 +325,7 @@ def export_project(session: DB, key: Admin):
     return result
 
 
-@app.post("/v1/project/import")
+@app.post("/v1/project/import", responses=responses.returns(responses.BundleImport))
 def import_project(body: bundle.Bundle, session: DB, key: Admin,
                    on_conflict: Literal["fail", "skip"] = "fail", dry_run: bool = False):
     """Create everything in the bundle, or nothing. ``skip`` keeps existing same-named items."""
@@ -793,7 +792,7 @@ def delete_agent(agent_id: str, session: DB, key: Key):
     session.execute(delete(AgentRelease).where(AgentRelease.agent_id == item.id))
     session.execute(delete(WebhookDelivery).where(
         WebhookDelivery.run_id.in_(select(Run.id).where(Run.agent_id == item.id)),
-        WebhookDelivery.status != "pending"))
+        WebhookDelivery.status == "delivered"))
     session.execute(delete(Run).where(Run.agent_id == item.id))
     session.delete(item)
     audit(session, key, "agent.delete", item.id)
@@ -1487,6 +1486,9 @@ def compare_evals(eval_id: str, baseline_id: str, session: DB, key: Key):
     names = ("scorer", "template", "threshold")
     if any(candidate.config.get(name) != baseline.config.get(name) for name in names):
         raise HTTPException(422, "Both evaluations must use the same scorer and threshold")
+    if (candidate.config.get("scorer") == "llm_judge"
+            and candidate.config.get("model") != baseline.config.get("model")):
+        raise HTTPException(422, "Both llm_judge evaluations must use the same judge model")
     try:
         result = regressions(baseline.results, candidate.results)
     except ValueError as exc:
@@ -1541,7 +1543,11 @@ async def pairwise_eval(eval_id: str, body: PairwiseCreate, session: DB, key: Ke
         f"{side}_wins" if side != "tie" else "ties":
         sum(result["winner"] == side for result in judged) for side in points}}
     item.status = "completed" if judged else "failed"
+    queued = events.queue_event(session, key.project_id, "eval.completed", {
+        "eval_id": item.id, "score": item.score, "status": item.status, "config": item.config})
     session.commit()
+    if queued:
+        await events.nudge()
     return serialize(item)
 
 
@@ -1591,17 +1597,26 @@ async def create_eval(body: EvalCreate, session: DB, key: Key, redis: RedisDep):
         metadata["prompt_label"] = body.prompt_label
     if metadata:
         options["metadata"] = metadata
+    queued = False
+
+    def finish_evaluation(item: EvalRun) -> None:
+        nonlocal queued
+        audit(session, key, "eval.create")
+        queued = bool(events.queue_event(session, key.project_id, "eval.completed", {
+            "eval_id": item.id, "score": item.score, "status": item.status,
+            "config": item.config}))
+
     try:
-        result = await evaluate(session, key.project_id, options, redis=redis)
+        result = await evaluate(
+            session, key.project_id, options, redis=redis, on_complete=finish_evaluation)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    if isinstance(result, EvalRun):
+        if queued:
+            await events.nudge()
+        return serialize(result)
     audit(session, key, "eval.create")
     session.commit()
-    if isinstance(result, EvalRun):
-        await events.emit(session, key.project_id, "eval.completed", {
-            "eval_id": result.id, "score": result.score, "status": result.status,
-            "config": result.config})
-        return serialize(result)
     return result
 
 

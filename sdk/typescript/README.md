@@ -49,7 +49,8 @@ for await (const event of si.runEvents(run.id)) console.log(event.type);
 
 `runAgent` needs a running worker, and rejects unless the run completes or waits for approval.
 
-Every endpoint is reachable, with typed paths, queries, bodies and answers, through `request`:
+Endpoints are reachable through `request`, with types generated from the OpenAPI document.
+Some responses, including alerts, are not yet documented and are typed as `unknown`:
 
 ```ts
 const alerts = await si.request('get', '/v1/alerts');

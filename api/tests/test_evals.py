@@ -4,7 +4,7 @@ import pytest
 from jsonschema import ValidationError
 
 from si import events
-from si.db import Agent, AgentRelease, Collection, OnlineEvalRule, Run
+from si.db import Agent, AgentRelease, Collection, EvalRun, OnlineEvalRule, Run
 from si.evals import evaluate, regex_match, score
 from si.models import ChatResponse
 
@@ -204,3 +204,21 @@ def test_eval_http_api_dataset(client, redis):
     assert response.json()["status"] == "completed"
     assert response.json()["score"] == 1
     assert redis.usage[0] > 0
+
+
+def test_eval_completion_and_outbox_share_commit(client, database, monkeypatch):
+    client.post("/v1/prompts", json={"name": "echo", "template": "{input}"})
+
+    def reject_outbox(*args, **kwargs):
+        raise RuntimeError("outbox unavailable")
+
+    monkeypatch.setattr(events, "queue_event", reject_outbox)
+    with pytest.raises(RuntimeError, match="outbox unavailable"):
+        client.post("/v1/evals", json={
+            "dataset": [{"input": "hello", "expected": "Mock response: hello"}],
+            "scorer": "exact_match", "prompt_name": "echo", "prompt_version": 1,
+        })
+
+    with database() as session:
+        evaluation = session.query(EvalRun).one()
+        assert evaluation.status == "running"

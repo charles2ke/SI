@@ -2090,6 +2090,46 @@ export interface components {
             /** Datasets */
             datasets?: components["schemas"]["DatasetCreate"][];
         };
+        /** BundleCounts */
+        BundleCounts: {
+            /** Collections */
+            collections: number;
+            /** Agents */
+            agents: number;
+            /** Prompts */
+            prompts: number;
+            /** Datasets */
+            datasets: number;
+        };
+        /** BundleDocumentsToUpload */
+        BundleDocumentsToUpload: {
+            /** Collection Id */
+            collection_id: string;
+            /** Collection */
+            collection: string;
+            /** Documents */
+            documents: string[];
+        };
+        /** BundleImport */
+        BundleImport: {
+            /** Dry Run */
+            dry_run: boolean;
+            created: components["schemas"]["BundleCounts"];
+            skipped: components["schemas"]["BundleSkipped"];
+            /** Documents To Upload */
+            documents_to_upload: components["schemas"]["BundleDocumentsToUpload"][];
+        };
+        /** BundleSkipped */
+        BundleSkipped: {
+            /** Collections */
+            collections: string[];
+            /** Agents */
+            agents: string[];
+            /** Prompts */
+            prompts: string[];
+            /** Datasets */
+            datasets: string[];
+        };
         /** Case */
         Case: {
             /** Index */
@@ -2702,6 +2742,33 @@ export interface components {
             id: string;
             /** Labels */
             labels: string[];
+        };
+        /** Member */
+        Member: {
+            /** User Id */
+            user_id: string;
+            /** Role */
+            role: string;
+            /** Active */
+            active: boolean;
+            /** Source */
+            source: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Project Id */
+            project_id: string;
+            /** Id */
+            id: string;
+            /** Email */
+            email: string;
         };
         /** MemberCreate */
         MemberCreate: {
@@ -3498,7 +3565,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Member"][];
                 };
             };
         };
@@ -3522,7 +3589,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Member"];
                 };
             };
             /** @description Validation Error */
@@ -3586,7 +3653,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Member"];
                 };
             };
             /** @description Validation Error */
@@ -3615,7 +3682,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Bundle"];
                 };
             };
         };
@@ -3642,7 +3709,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["BundleImport"];
                 };
             };
             /** @description Validation Error */

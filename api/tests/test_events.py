@@ -9,9 +9,21 @@ import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.sql.dml import Update
 
 from si import evals, events
-from si.db import AlertRule, Feedback, OnlineEvalClaim, OnlineEvalRule, Run, Span, Webhook, now
+from si.db import (
+    AlertRule,
+    Feedback,
+    OnlineEvalClaim,
+    OnlineEvalRule,
+    Run,
+    Span,
+    Webhook,
+    WebhookDelivery,
+    now,
+)
 from si.retention import _purge_runs
 
 
@@ -91,6 +103,161 @@ async def test_online_claim_prevents_simultaneous_judges_and_failure_can_retry(
         assert session.get(OnlineEvalClaim, (rule_id, run_id)) is None
         monkeypatch.setattr(evals, "score", slow_score)
         assert len(await events.online_evaluate(session, session.get(Run, run_id))) == 1
+
+
+@pytest.mark.parametrize("failure_site", ["completion_update", "feedback_commit"])
+async def test_online_eval_persistence_failure_propagates_and_retries(
+        client, database, monkeypatch, failure_site):
+    agent = client.post("/v1/agents", json={"name": "agent"}).json()
+    with database() as setup:
+        run = Run(project_id="test-one", agent_id=agent["id"], input="x", output="x",
+                  status="completed")
+        rule = OnlineEvalRule(project_id="test-one", agent_id=agent["id"], name="rule",
+                              scorer="contains", expected="x", sample_rate=1, enabled=True)
+        setup.add_all([run, rule])
+        setup.commit()
+        run_id, rule_id = run.id, rule.id
+
+    async def score(*args, **kwargs):
+        return 1.0
+
+    dispatched = []
+
+    async def capture_dispatch(session, project_id, event, data, **kwargs):
+        dispatched.append((event, data))
+        session.commit()
+
+    monkeypatch.setattr(evals, "score", score)
+    monkeypatch.setattr(events, "dispatch", capture_dispatch)
+    with database() as session:
+        if failure_site == "completion_update":
+            execute = session.execute
+
+            def fail_completion_update(statement, *args, **kwargs):
+                if (isinstance(statement, Update)
+                        and statement.table.name == OnlineEvalClaim.__tablename__):
+                    raise SQLAlchemyError("completion update failed")
+                return execute(statement, *args, **kwargs)
+
+            monkeypatch.setattr(session, "execute", fail_completion_update)
+            failure = "completion update failed"
+        else:
+            commit = session.commit
+            commits = 0
+
+            def fail_feedback_commit():
+                nonlocal commits
+                commits += 1
+                if commits == 2:
+                    raise SQLAlchemyError("feedback commit failed")
+                commit()
+
+            monkeypatch.setattr(session, "commit", fail_feedback_commit)
+            failure = "feedback commit failed"
+
+        with pytest.raises(SQLAlchemyError, match=failure):
+            await events.process_run(session, run_id)
+        session.rollback()
+
+    with database() as check:
+        assert check.get(Run, run_id).followup_processed is False
+        assert check.scalar(select(func.count()).select_from(Feedback)) == 0
+        claim = check.get(OnlineEvalClaim, (rule_id, run_id))
+        assert claim is not None and claim.completed is False
+        claim.claimed_at = now() - events.ONLINE_LEASE - timedelta(seconds=1)
+        check.commit()
+
+        await events.process_run(check, run_id)
+        assert check.get(Run, run_id).followup_processed is True
+        feedback = list(check.scalars(select(Feedback).where(Feedback.run_id == run_id)))
+        assert [(item.source, item.score) for item in feedback] == [(f"online:{rule_id}", 1.0)]
+        assert [(event, data["online_scores"]) for event, data in dispatched] == [
+            ("run.completed", [{"rule_id": rule_id, "name": "rule", "score": 1.0}])
+        ]
+
+
+async def test_online_eval_database_error_from_scorer_propagates_and_keeps_run_pending(
+        client, database, monkeypatch):
+    agent = client.post("/v1/agents", json={"name": "agent"}).json()
+    with database() as setup:
+        run = Run(project_id="test-one", agent_id=agent["id"], input="x", output="x",
+                  status="completed")
+        rule = OnlineEvalRule(project_id="test-one", agent_id=agent["id"], name="rule",
+                              scorer="llm_judge", expected="x", sample_rate=1, enabled=True)
+        setup.add_all([run, rule])
+        setup.commit()
+        run_id = run.id
+
+    async def fail_database(*args, **kwargs):
+        raise SQLAlchemyError("gateway span commit failed")
+
+    monkeypatch.setattr(evals, "score", fail_database)
+    with database() as session, pytest.raises(SQLAlchemyError, match="gateway span commit failed"):
+        await events.process_run(session, run_id)
+
+    with database() as check:
+        assert check.get(Run, run_id).followup_processed is False
+        assert check.scalar(select(func.count()).select_from(Feedback)) == 0
+        claim = check.get(OnlineEvalClaim, (rule.id, run_id))
+        assert claim is not None and claim.completed is False
+
+
+async def test_run_finished_fallback_failure_is_logged_and_rolled_back(
+        client, database, monkeypatch, caplog):
+    async def unavailable(*args):
+        raise OSError("Redis is unavailable")
+
+    def fail_automation(*args, **kwargs):
+        raise RuntimeError("fallback persistence failed")
+
+    apply = events.automation.apply
+    monkeypatch.setattr(events, "enqueue", unavailable)
+    monkeypatch.setattr(events.automation, "apply", fail_automation)
+    agent = client.post("/v1/agents", json={"name": "agent"}).json()
+    with database() as session:
+        run = Run(project_id="test-one", agent_id=agent["id"], input="x", status="completed")
+        hook = Webhook(project_id="test-one", url="https://hooks.example/", events=["run.completed"],
+                       secret="test", enabled=True)
+        session.add_all([run, hook])
+        session.commit()
+        run_id = run.id
+
+        await events.run_finished(session, session.get(Run, run_id))
+        assert session.get(Run, run_id).followup_processed is False
+        assert session.scalar(select(func.count()).select_from(WebhookDelivery)) == 0
+        monkeypatch.setattr(events.automation, "apply", apply)
+        await events.run_finished(session, session.get(Run, run_id))
+        assert session.get(Run, run_id).followup_processed is True
+        await events.run_finished(session, session.get(Run, run_id))
+        assert session.scalar(select(func.count()).select_from(WebhookDelivery)) == 1
+    assert "run_followup_fallback_failed" in caplog.text
+
+
+async def test_failed_run_followup_failure_is_logged_and_rolled_back(
+        client, database, monkeypatch, caplog):
+    def fail_automation(*args, **kwargs):
+        raise RuntimeError("failed-run followup persistence failed")
+
+    apply = events.automation.apply
+    monkeypatch.setattr(events.automation, "apply", fail_automation)
+    agent = client.post("/v1/agents", json={"name": "agent"}).json()
+    with database() as session:
+        run = Run(project_id="test-one", agent_id=agent["id"], input="x", status="failed")
+        hook = Webhook(project_id="test-one", url="https://hooks.example/", events=["run.failed"],
+                       secret="test", enabled=True)
+        session.add_all([run, hook])
+        session.commit()
+        run_id = run.id
+
+        await events.run_finished(session, session.get(Run, run_id))
+        assert session.get(Run, run_id).followup_processed is False
+        assert session.scalar(select(func.count()).select_from(WebhookDelivery)) == 0
+        monkeypatch.setattr(events.automation, "apply", apply)
+        await events.run_finished(session, session.get(Run, run_id))
+        assert session.get(Run, run_id).followup_processed is True
+        await events.run_finished(session, session.get(Run, run_id))
+        assert session.scalar(select(func.count()).select_from(WebhookDelivery)) == 1
+    assert "run_followup_failed" in caplog.text
 
 
 async def test_crashed_online_claim_is_reclaimed_and_old_owner_cannot_finish(

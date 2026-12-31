@@ -23,6 +23,7 @@ from si.db import (
     Project,
     PromptVersion,
 )
+from si.main import app
 
 VIEWER = {"x-api-key": "viewer"}
 OTHER = {"x-api-key": "other"}
@@ -34,6 +35,21 @@ def me(client, key):
 
 def add(client, email, role="developer", **headers):
     return client.post("/v1/members", json={"email": email, "role": role}, headers=headers)
+
+
+def test_member_and_bundle_openapi_responses():
+    paths = app.openapi()["paths"]
+
+    def schema(path, method, status):
+        return paths[path][method]["responses"][status]["content"]["application/json"]["schema"]
+
+    assert schema("/v1/members", "get", "200")["items"]["$ref"].endswith("/Member")
+    assert schema("/v1/members", "post", "201")["$ref"].endswith("/Member")
+    assert schema("/v1/members/{member_id}", "patch", "200")["$ref"].endswith("/Member")
+    assert schema("/v1/project/export", "get", "200")["$ref"] == (
+        paths["/v1/project/import"]["post"]["requestBody"]["content"]["application/json"]
+        ["schema"]["$ref"])
+    assert schema("/v1/project/import", "post", "200")["$ref"].endswith("/BundleImport")
 
 
 def test_member_keys_follow_the_membership(client):

@@ -85,7 +85,7 @@ def test_agent_delete_waits_for_terminal_followups(client, database, status):
     assert client.delete(f"/v1/agents/{agent['id']}").status_code == 204
 
 
-def test_agent_delete_preserves_pending_deliveries(client, database):
+def test_agent_delete_preserves_replayable_deliveries(client, database):
     agent = client.post("/v1/agents", json={"name": "A"}).json()
     with database() as session:
         run = Run(project_id="test-one", agent_id=agent["id"], input="x", status="cancelled",
@@ -94,7 +94,7 @@ def test_agent_delete_preserves_pending_deliveries(client, database):
                        secret="secret", enabled=True)
         session.add_all([run, hook])
         session.flush()
-        for status in ("pending", "dead", "replay"):
+        for status in ("pending", "dead", "delivered", "replay"):
             session.add(WebhookDelivery(
                 id=f"delivery-{status}", project_id="test-one", webhook_id=hook.id,
                 event_id=f"event-{status}", event="run.completed", body="{}", run_id=run.id,
@@ -118,7 +118,12 @@ def test_agent_delete_preserves_pending_deliveries(client, database):
         assert session.get(Run, run_id) is None
         assert session.get(WebhookDelivery, "delivery-pending") is not None
         assert session.get(WebhookDelivery, "delivery-replay").status == "pending"
-        assert session.get(WebhookDelivery, "delivery-dead") is None
+        assert session.get(WebhookDelivery, "delivery-dead").status == "dead"
+        assert session.get(WebhookDelivery, "delivery-delivered") is None
+    replay = client.post("/v1/webhook-deliveries/delivery-dead/replay")
+    assert replay.status_code == 200
+    with database() as session:
+        assert session.get(WebhookDelivery, "delivery-dead").status == "pending"
 
 
 def test_agents_reject_tools_that_can_never_resolve(client):

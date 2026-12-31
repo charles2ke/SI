@@ -10,7 +10,16 @@ from sqlalchemy import event, func, select
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
 from si import automation, events
-from si.db import AnnotationItem, AutomationMatch, AutomationRule, EvalRun, Feedback, Run, new_id
+from si.db import (
+    AnnotationItem,
+    AutomationMatch,
+    AutomationRule,
+    EvalRun,
+    Feedback,
+    Run,
+    WebhookDelivery,
+    new_id,
+)
 from si.evals.compare import pairwise, regressions
 from si.evals.templates import TEMPLATES, retrieved_context
 
@@ -869,6 +878,37 @@ def test_compare_evaluations(client, database):
         f"/v1/evals/{edited['id']}/compare/{failed['id']}").status_code == 422
 
 
+def test_compare_requires_same_model_only_for_llm_judge(client, database):
+    results = [{"index": 0, "input": "question", "expected": "reference",
+                "score": 0.5, "passed": False}]
+
+    def add_pair(scorer, baseline_model, candidate_model):
+        config = {"scorer": scorer, "threshold": 1}
+        with database() as session:
+            baseline = EvalRun(
+                project_id="test-one", status="completed", results=results, score=0.5,
+                config={**config, "model": baseline_model})
+            candidate = EvalRun(
+                project_id="test-one", status="completed", results=results, score=0.5,
+                config={**config, "model": candidate_model})
+            session.add_all([baseline, candidate])
+            session.commit()
+            return candidate.id, baseline.id
+
+    llm_candidate, llm_baseline = add_pair("llm_judge", "judge-a", "judge-b")
+    assert client.get(
+        f"/v1/evals/{llm_candidate}/compare/{llm_baseline}").status_code == 422
+    same_judge_candidate, same_judge_baseline = add_pair(
+        "llm_judge", "judge-a", "judge-a")
+    assert client.get(
+        f"/v1/evals/{same_judge_candidate}/compare/{same_judge_baseline}").status_code == 200
+
+    deterministic_candidate, deterministic_baseline = add_pair(
+        "exact_match", "model-a", "model-b")
+    assert client.get(
+        f"/v1/evals/{deterministic_candidate}/compare/{deterministic_baseline}").status_code == 200
+
+
 def test_compare_rejects_different_expected_answers_for_same_inputs():
     before = [{"input": "same", "expected": "answer A"}]
     after = [{"input": "same", "expected": "answer B"}]
@@ -923,3 +963,59 @@ def test_pairwise_endpoint_stores_win_rate(client, monkeypatch):
     result = client.post(path, json={"baseline_id": one["id"], "model": "judge"}).json()
     assert result["status"] == "completed" and result["score"] == 1
     assert result["config"]["candidate_wins"] == 1 and result["config"]["judged"] == 1
+
+
+def test_pairwise_completion_emits_event(client, database, queued, monkeypatch):
+    monkeypatch.setenv("HTTP_ALLOWED_HOSTS", "hooks.example")
+    hook = client.post("/v1/webhooks", json={
+        "url": "https://hooks.example/", "events": ["eval.completed"]})
+    assert hook.status_code == 201, hook.text
+    client.post("/v1/prompts", json={"name": "p", "template": "{input}"})
+    body = {"prompt_name": "p", "scorer": "contains", "dataset": [
+        {"input": "alpha", "expected": "a"}]}
+    baseline = client.post("/v1/evals", json=body).json()
+    candidate = client.post("/v1/evals", json=body).json()
+
+    result = client.post(
+        f"/v1/evals/{candidate['id']}/pairwise",
+        json={"baseline_id": baseline["id"], "model": "mock"},
+    ).json()
+
+    with database() as session:
+        delivery = session.query(WebhookDelivery).filter(
+            WebhookDelivery.event == "eval.completed",
+            WebhookDelivery.body.contains(result["id"]),
+        ).one()
+        assert delivery.status == "pending"
+        assert result["id"] in delivery.body
+        assert result["status"] == "completed"
+    assert queued[-1] == ("deliver_webhooks",)
+
+
+def test_pairwise_completion_rolls_back_if_outbox_fails(client, database, monkeypatch):
+    client.post("/v1/prompts", json={"name": "p", "template": "{input}"})
+    body = {"prompt_name": "p", "scorer": "contains", "dataset": [
+        {"input": "alpha", "expected": "a"}]}
+    baseline = client.post("/v1/evals", json=body).json()
+    candidate = client.post("/v1/evals", json=body).json()
+    monkeypatch.setenv("HTTP_ALLOWED_HOSTS", "hooks.example")
+    hook = client.post("/v1/webhooks", json={
+        "url": "https://hooks.example/", "events": ["eval.completed"]})
+    assert hook.status_code == 201, hook.text
+    queue_event = events.queue_event
+
+    def reject_outbox(*args, **kwargs):
+        queue_event(*args, **kwargs)
+        raise RuntimeError("outbox unavailable")
+
+    monkeypatch.setattr(events, "queue_event", reject_outbox)
+    with pytest.raises(RuntimeError, match="outbox unavailable"):
+        client.post(f"/v1/evals/{candidate['id']}/pairwise",
+                    json={"baseline_id": baseline["id"], "model": "mock"})
+
+    with database() as session:
+        items = session.scalars(select(EvalRun).where(
+            EvalRun.id.not_in([baseline["id"], candidate["id"]]))).all()
+        assert len(items) == 1
+        assert items[0].status == "running"
+        assert session.scalar(select(func.count()).select_from(WebhookDelivery)) == 0

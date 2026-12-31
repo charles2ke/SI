@@ -1805,6 +1805,9 @@ test("refreshing webhook deliveries discards an older pagination response", asyn
     last_status: 200, last_error: null, created_at: "2025-01-01T08:00:00",
   }));
   let firstPageRequests = 0;
+  let resolveFirstPage!: (items: Record<string, unknown>[]) => void;
+  let markRefreshStarted!: () => void;
+  const refreshStarted = new Promise<void>(resolve => { markRefreshStarted = resolve; });
   let resolveOlder!: (items: Record<string, unknown>[]) => void;
   let markOlderStarted!: () => void;
   const olderStarted = new Promise<void>(resolve => { markOlderStarted = resolve; });
@@ -1818,7 +1821,9 @@ test("refreshing webhook deliveries discards an older pagination response", asyn
         return new Promise(resolve => { resolveOlder = resolve; });
       }
       firstPageRequests += 1;
-      return firstPageRequests === 1 ? firstPage : [firstPage[0]];
+      if (firstPageRequests === 1) return firstPage;
+      markRefreshStarted();
+      return new Promise(resolve => { resolveFirstPage = resolve; });
     }
   });
   await connect(page); await go(page, "Settings");
@@ -1826,6 +1831,9 @@ test("refreshing webhook deliveries discards an older pagination response", asyn
   await panel.getByRole("button", { name: "Load older" }).click();
   await olderStarted;
   await panel.getByRole("button", { name: "Refresh ↻" }).click();
+  await refreshStarted;
+  await expect(panel.getByRole("button", { name: "Load older" })).toBeDisabled();
+  resolveFirstPage([firstPage[0]]);
   await expect(panel.getByRole("row")).toHaveCount(2);
   resolveOlder([{
     ...firstPage[0], id: "stale-page", event_id: "stale-page",

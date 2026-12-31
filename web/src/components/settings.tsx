@@ -290,6 +290,7 @@ function Deliveries({ api, hooks }: { api: Api; hooks: Row[] }) {
   function restart() { generation.current += 1; setOlder([]); setMore(true); }
   async function reload() { restart(); await deliveries.refresh(); }
   function next() {
+    if (deliveries.loading) return;
     const request = generation.current;
     void action.perform(async () => {
       try {
@@ -326,7 +327,7 @@ function Deliveries({ api, hooks }: { api: Api; hooks: Row[] }) {
         <td className="fit">{state !== "pending" && <button type="button" aria-label={`Replay ${String(item.event)} ${String(item.event_id)}`} disabled={action.busy} onClick={() => replay(item)}>Replay</button>}</td>
       </tr>; })}</tbody>
     </table></div>}
-    {more && deliveries.rows.length === PAGE && <button type="button" disabled={action.busy} onClick={next}>Load older</button>}
+    {more && deliveries.rows.length === PAGE && <button type="button" disabled={action.busy || deliveries.loading} onClick={next}>Load older</button>}
   </section>;
 }
 

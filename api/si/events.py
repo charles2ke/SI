@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 import httpx2
 from arq.connections import ArqRedis
 from sqlalchemy import delete, func, insert, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from si import automation
@@ -142,6 +142,13 @@ def _add_delivery(session: Session, hook: Webhook, event: str, event_id: str, bo
         project_id=hook.project_id, webhook_id=hook.id, event_id=event_id, event=event, body=body,
         run_id=run_id, max_attempts=max_attempts, next_attempt_at=now())
     try:
+        connection = session.connection()
+        if connection.dialect.name == "sqlite":
+            driver = connection.connection.driver_connection
+            assert driver is not None
+            if not driver.in_transaction:
+                # Legacy sqlite mode does not start a DB transaction for SELECTs before SAVEPOINT.
+                connection.exec_driver_sql("BEGIN")
         with session.begin_nested():
             session.add(delivery)
             session.flush()
@@ -391,10 +398,16 @@ async def run_finished(session: Session, run: Any) -> None:
     """Queue online evaluation and webhooks for a run that just reached a final state."""
     if run is None or run.followup_processed or run.status not in ("completed", *FAILED):
         return
+    run_id = run.id
     if run.status in FAILED:
-        settle_failed_run(session, run)
-        run.followup_processed = True
-        session.commit()
+        try:
+            settle_failed_run(session, run)
+            run.followup_processed = True
+            session.commit()
+        except Exception as exc:  # noqa: BLE001 - keep failed-run followups retryable
+            session.rollback()
+            log.warning(json.dumps({"event": "run_followup_failed", "run_id": run_id,
+                                    "error": str(exc)[:200]}))
         return
     try:
         if _has_followup(session, run):
@@ -405,8 +418,8 @@ async def run_finished(session: Session, run: Any) -> None:
         session.commit()
     except Exception:  # noqa: BLE001 - follow-up work must not fail the run
         session.rollback()
-        log.warning(json.dumps({"event": "run_followup_enqueue_failed", "run_id": run.id}))
-        run = session.get(Run, run.id)
+        log.warning(json.dumps({"event": "run_followup_enqueue_failed", "run_id": run_id}))
+        run = session.get(Run, run_id)
         if run is None:
             return
         if run.status == "completed" and session.scalar(select(OnlineEvalRule.id).where(
@@ -424,8 +437,10 @@ async def run_finished(session: Session, run: Any) -> None:
             automation.apply(session, run)
             run.followup_processed = True
             session.commit()
-        except Exception:  # noqa: BLE001 - as above
+        except Exception as exc:  # noqa: BLE001 - keep failed fallback work retryable
             session.rollback()
+            log.warning(json.dumps({"event": "run_followup_fallback_failed",
+                                    "run_id": run_id, "error": str(exc)[:200]}))
 
 
 def sampled(rule_id: str, run_id: str, rate: float) -> bool:
@@ -494,16 +509,9 @@ async def online_evaluate(session: Session, run: Run, redis: Any = None,
                         rule.scorer, run.output or "", expected,
                         gateway=gateway or ProjectGateway(session, run.project_id, redis),
                         model=rule.model or "mock", project_id=run.project_id)
-            completed = session.execute(update(OnlineEvalClaim).where(
-                OnlineEvalClaim.rule_id == rule.id, OnlineEvalClaim.run_id == run.id,
-                OnlineEvalClaim.token == token, OnlineEvalClaim.completed.is_(False),
-            ).values(completed=True).returning(OnlineEvalClaim.token))
-            if completed.scalar_one_or_none() is None:
-                session.rollback()
-                continue
-            session.add(Feedback(project_id=run.project_id, run_id=run.id, key_id=ONLINE_KEY,
-                                 score=min(max(value, 0.0), 1.0), comment=rule.name, source=source))
-            session.commit()
+        except SQLAlchemyError:
+            session.rollback()
+            raise
         except (Exception, asyncio.CancelledError) as exc:
             session.rollback()
             budget_expired = isinstance(exc, TimeoutError) and budget_timeout.expired()
@@ -530,6 +538,16 @@ async def online_evaluate(session: Session, run: Run, redis: Any = None,
             log.warning(json.dumps({"event": "online_eval_failed", "rule_id": rule.id,
                                     "run_id": run.id, "error": str(exc)[:200]}))
             continue
+        completed = session.execute(update(OnlineEvalClaim).where(
+            OnlineEvalClaim.rule_id == rule.id, OnlineEvalClaim.run_id == run.id,
+            OnlineEvalClaim.token == token, OnlineEvalClaim.completed.is_(False),
+        ).values(completed=True).returning(OnlineEvalClaim.token))
+        if completed.scalar_one_or_none() is None:
+            session.rollback()
+            continue
+        session.add(Feedback(project_id=run.project_id, run_id=run.id, key_id=ONLINE_KEY,
+                             score=min(max(value, 0.0), 1.0), comment=rule.name, source=source))
+        session.commit()
         results.append({"rule_id": rule.id, "name": rule.name, "score": value})
     return results
 
