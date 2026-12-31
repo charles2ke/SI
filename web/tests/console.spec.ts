@@ -1576,6 +1576,7 @@ test("prompt experiments split traffic between versions and compare outcomes", a
   const created: Body[] = [];
   const patched: Body[] = [];
   let enough = false;
+  let tiny = false;
   const deleted: string[] = [];
   await mock(page, (path, method, body) => {
     if (path === "/v1/prompts") return { data: [{ id: "p1", name: "greeting", version: 1, template: "Hi {input}", labels: ["production"] }, { id: "p2", name: "greeting", version: 2, template: "Hello there, {input}! Lovely to see you.", labels: [] }] };
@@ -1591,13 +1592,15 @@ test("prompt experiments split traffic between versions and compare outcomes", a
     if (path === "/v1/experiments/exp-1/results") return {
       experiment: experiments.find(item => item.id === "exp-1"),
       variants: [
-        { name: "control", ref: "production", weight: 1, exposures: 120, scored: 99, scored_subjects: enough ? 96 : 12, average_score: 0.7125, confidence_interval: [0.6821, 0.7429] },
-        { name: "warm", ref: "2", weight: 1, exposures: 118, scored: 90, scored_subjects: enough ? 90 : 11, average_score: 0.8333, confidence_interval: [0.8049, 0.8617] },
+        { name: "control", ref: "production", weight: 1, exposures: 120, scored: 99, scored_subjects: enough ? 96 : 12, average_score: tiny ? 0.712501 : 0.7125, confidence_interval: tiny ? [0.7125006, 0.7125014] : [0.7122, 0.7128] },
+        { name: "warm", ref: "2", weight: 1, exposures: 118, scored: 90, scored_subjects: enough ? 90 : 11, average_score: tiny ? 0.7125 : 0.7155, confidence_interval: tiny ? [0.7124996, 0.7125004] : [0.7152, 0.7158] },
       ],
       significance: {
         method: "Welch's t-test (two-sided) with Bonferroni correction", confidence_level: 0.95, min_samples: 30, minimum_effect: 0.05, recommended_samples: 134,
-        status: enough ? "significant" : "insufficient_data", winner: enough ? "warm" : null,
-        comparisons: [{ baseline: "control", variant: "warm", difference: 0.1208, confidence_interval: [0.0796, 0.162], p_value: 0.00000004, significant: enough }],
+        status: enough ? "significant" : "insufficient_data", winner: enough ? (tiny ? "control" : "warm") : null,
+        comparisons: [tiny
+          ? { baseline: "control", variant: "warm", difference: -0.000001, confidence_interval: [-0.0000012, -0.0000008], p_value: 0.00000004, significant: true }
+          : { baseline: "control", variant: "warm", difference: 0.003, confidence_interval: [0.002, 0.004], p_value: 0.00000004, significant: enough }],
         caveats: enough ? ["Decide the sample size before starting."] : ["Not enough data to name a winner: every variant needs at least 30 scored subjects (control has 12, warm has 11)."],
       },
     };
@@ -1610,8 +1613,8 @@ test("prompt experiments split traffic between versions and compare outcomes", a
   const results = panel.getByRole("region", { name: "Results for Warmer greeting" });
   await expect(results.getByRole("row")).toHaveCount(5);
   // The better average is not called a winner before there is enough data.
-  await expect(results.getByRole("row").nth(1)).toContainText(/control\s*production\s*1\s*120\s*12\s*0\.71\s*0\.68 to 0\.74/);
-  await expect(results.getByRole("row").nth(2)).toContainText(/warm\s*v2\s*1\s*118\s*11\s*0\.83/);
+  await expect(results.getByRole("row").nth(1)).toContainText(/control\s*production\s*1\s*120\s*12\s*0\.7125\s*0\.7122 to 0\.7128/);
+  await expect(results.getByRole("row").nth(2)).toContainText(/warm\s*v2\s*1\s*118\s*11\s*0\.7155/);
   await expect(results.getByText("Winner", { exact: true })).toHaveCount(0);
   await expect(results).toContainText("Not enough data to name a winner.");
   await expect(results).toContainText("control has 12, warm has 11");
@@ -1620,9 +1623,15 @@ test("prompt experiments split traffic between versions and compare outcomes", a
   await panel.getByRole("button", { name: "Hide results for Warmer greeting" }).click();
   await panel.getByRole("button", { name: "Show results for Warmer greeting" }).click();
   await expect(results.getByRole("row").nth(2)).toContainText(/warm Winner\s*v2/);
-  await expect(results.getByRole("row").nth(4)).toContainText(/warm vs control\s*\+0\.12\s*\+0\.08 to \+0\.16\s*< 0\.001\s*Yes/);
+  await expect(results.getByRole("row").nth(4)).toContainText(/warm vs control\s*\+0\.003\s*\+0\.002 to \+0\.004\s*< 0\.001\s*Yes/);
   await expect(results).toContainText("Welch's t-test (two-sided) with Bonferroni correction. Needs at least 30 scored subjects per variant; about 134 to detect a difference of 0.05.");
   await results.screenshot({ path: testInfo.outputPath("experiment-significance.png") });
+  tiny = true;
+  await panel.getByRole("button", { name: "Hide results for Warmer greeting" }).click();
+  await panel.getByRole("button", { name: "Show results for Warmer greeting" }).click();
+  await expect(results.getByRole("row").nth(1)).toContainText(/0\.712501\s*0\.7125006 to 0\.7125014/);
+  await expect(results.getByRole("row").nth(2)).toContainText(/0\.7125\s*0\.7124996 to 0\.7125004/);
+  await expect(results.getByRole("row").nth(4)).toContainText(/warm vs control\s*-0\.000001\s*-0\.0000012 to -8e-7\s*< 0\.001\s*Yes/);
 
   await panel.getByLabel("Experiment name").fill("Short vs long");
   await expect(panel.getByRole("combobox", { name: "Prompt to test" })).toHaveValue("greeting");

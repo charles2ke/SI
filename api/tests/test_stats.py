@@ -199,3 +199,27 @@ def test_results_count_subjects_and_report_caveats(client, database):
         response = client.get(path, params={"minimum_effect": effect})
         assert response.status_code == 200
         assert response.json()["significance"]["recommended_samples"] is None
+
+
+def test_results_preserve_small_differences_in_variant_statistics(client, database):
+    variants = [{"name": "a", "ref": "1", "weight": 1}, {"name": "b", "ref": "2", "weight": 1}]
+    with database() as session:
+        item = Experiment(project_id="test-one", name="E", prompt_name="p", variants=variants)
+        session.add(item)
+        session.flush()
+        for index in range(40):
+            for name, base in (("a", 0.5), ("b", 0.50001)):
+                session.add(ExperimentExposure(
+                    project_id="test-one", experiment_id=item.id, variant=name, version=1,
+                    subject=f"{name}{index}", score=base + (index % 2) * 0.000002))
+        session.commit()
+        path = f"/v1/experiments/{item.id}/results"
+    body = client.get(path).json()
+    first, second = body["variants"]
+    assert first["average_score"] == pytest.approx(0.500001, abs=1e-12)
+    assert second["average_score"] == pytest.approx(0.500011, abs=1e-12)
+    assert first["confidence_interval"][0] < first["average_score"] < first["confidence_interval"][1]
+    comparison = body["significance"]["comparisons"][0]
+    assert comparison["difference"] == pytest.approx(0.00001)
+    assert 0 < comparison["confidence_interval"][0] < comparison["confidence_interval"][1]
+    assert body["significance"]["winner"] == "b"

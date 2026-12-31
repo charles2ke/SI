@@ -187,12 +187,15 @@ Saved datasets keep every version of their cases (`dataset_versions`); evals can
 
 ## Follow-up work after a run
 
-When a run completes or fails, the API or worker queues a `process_run` job only if the
-project has a matching webhook, an enabled automation rule or an enabled online evaluation rule
-for the agent. That
-job scores a deterministic sample of completed runs (`sha256(rule id, run id)` against the
-rule's `sample_rate`), stores each score as feedback once, then delivers `run.completed`
-or `run.failed` webhooks. An event is first stored as one `webhook_deliveries` row per receiver,
+For a completed run, the API or worker queues a `process_run` job if the project has a
+matching webhook or an enabled online evaluation rule for the agent. The job scores a
+deterministic sample (`sha256(rule id, run id)` against the rule's `sample_rate`), stores
+each score as feedback once, applies automations and queues `run.completed` webhooks.
+An automation rule alone does not queue the job. For a failed or interrupted run, failure
+webhooks and `run_failed` automations are persisted directly; interruption and recovery
+settle them in the same transaction as the status change. Recovery revisits unprocessed
+terminal-run follow-ups, including lost jobs.
+An event is stored as one `webhook_deliveries` row per receiver,
 with an ID derived from the event, so repeating the job adds nothing. Workers lease due rows, send
 them, and either finish them, schedule the next attempt or, after the last one, mark them `dead`.
 Deliveries use the same public-host allowlist and DNS checks as HTTP tools, and every attempt is
@@ -216,8 +219,8 @@ which browsers do not send to servers.
   it integrates with the open-source Workflow Builder instead (`integrations/workflowbuilder`).
 - Users belong to projects, and SSO issues them project-scoped API keys; there is no SCIM or SAML.
   ID-token signatures are not verified (the token comes directly from the provider over TLS).
-- Webhook delivery is at least once and unordered. A worker that dies between finishing a run
-  and queueing `process_run` loses that run's webhooks and scores.
+- Webhook delivery is at least once and unordered; exhausted delivery attempts are marked
+  `dead` and require replay.
 - SI's own spans have no parent links, and the console lists received spans without a tree.
 - Releases, automations, evaluator templates, comparisons, members and bundles have no console pages.
 - The gateway handles text and images as input; there is no audio or image generation.

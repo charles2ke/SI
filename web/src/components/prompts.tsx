@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import type { Api, Row } from "@/lib/api";
-import { ConfirmButton, ErrorBox, Notice, ResourceStatus, StatusBadge, placeholders, plural, rows, score, segment, time, useAction, useResource } from "@/components/common";
+import { ConfirmButton, ErrorBox, Notice, ResourceStatus, StatusBadge, placeholders, plural, rows, segment, time, useAction, useResource } from "@/components/common";
 
 const labelsOf = (row: Row | undefined) => Array.isArray(row?.labels) ? row.labels.map(String) : [];
 
@@ -224,8 +224,9 @@ function Experiments({ api, entries }: { api: Api; entries: { name: string; vers
   </section>;
 }
 
-const signed = (value: unknown) => typeof value === "number" ? `${value > 0 ? "+" : ""}${value.toFixed(2)}` : "—";
-const interval = (value: unknown, format = score) => Array.isArray(value) ? `${format(value[0])} to ${format(value[1])}` : "—";
+const signed = (value: unknown) => typeof value === "number" ? `${value > 0 ? "+" : ""}${Number(value.toPrecision(4))}` : "—";
+const precise = (value: unknown) => typeof value === "number" ? String(value) : "—";
+const interval = (value: unknown, format = precise) => Array.isArray(value) ? `${format(value[0])} to ${format(value[1])}` : "—";
 
 function ExperimentResults({ api, experiment }: { api: Api; experiment: Row }) {
   const results = useResource(api, `/v1/experiments/${segment(experiment.id)}/results`);
@@ -243,7 +244,7 @@ function ExperimentResults({ api, experiment }: { api: Api; experiment: Row }) {
         <td className="fit">{String(item.weight)}</td>
         <td className="fit">{Number(item.exposures) || 0}</td>
         <td className="fit">{Number(item.scored_subjects) || 0}</td>
-        <td className="fit">{score(item.average_score)}</td>
+        <td className="fit">{precise(item.average_score)}</td>
         <td className="fit">{interval(item.confidence_interval)}</td>
       </tr>)}</tbody>
     </table>}

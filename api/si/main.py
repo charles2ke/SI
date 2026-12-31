@@ -2206,13 +2206,13 @@ def experiment_results(
     variants = []
     for variant in item.variants:
         name = variant["name"]
-        interval = stats.mean_interval(stats.Sample.of(scores[name]))
+        sample = stats.Sample.of(scores[name])
+        interval = stats.mean_interval(sample)
         variants.append({
             **variant, "exposures": exposures.get(name, 0), "scored": scored.get(name, 0),
-            "average_score": round(stats.Sample.of(scores[name]).mean, 4)
-            if scores[name] else None,
+            "average_score": sample.mean if scores[name] else None,
             "scored_subjects": len(scores[name]),
-            "confidence_interval": [round(value, 4) for value in interval] if interval else None})
+            "confidence_interval": list(interval) if interval else None})
     significance = stats.analyze(scores, min_samples=min_samples, minimum_effect=minimum_effect)
     if any(scored.get(name, 0) < count for name, count in exposures.items()):
         significance["caveats"].append("Some exposures have no outcome. If missing outcomes "
