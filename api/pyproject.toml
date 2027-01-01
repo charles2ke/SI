@@ -12,7 +12,7 @@ dependencies = [
   # arq 0.28.0 requires redis<6; upgrade together with arq.
   "redis==5.3.1",
   "arq==0.28.0",
-  "httpx2==2.18.2",
+  "httpx2==2.18.4",
   "python-multipart==0.0.37",
   "pypdf==7.4.2",
   "beautifulsoup4==4.15.0",
