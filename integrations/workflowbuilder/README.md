@@ -195,7 +195,7 @@ pnpm build       # tsc -p tsconfig.build.json -> dist/
 Verified:
 
 - The types against the real published packages: `@workflowbuilder/sdk` 4.0.0,
-  `@workflowbuilder/temporal` 0.4.0 and `@temporalio/activity` 1.23.0.
+  `@workflowbuilder/temporal` 0.4.0 and `@temporalio/activity` 1.28.0.
   - The palette items type-check as `PaletteItem<Schema>`. `defaultPropertiesData` is
     `Required<NodeDataProperties<…>>`, and the 4.0 `outputSchema` shape is used.
   - A compile-time check keeps each palette schema in step with the executor's config type.
