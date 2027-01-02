@@ -260,6 +260,57 @@ async def test_failed_run_followup_failure_is_logged_and_rolled_back(
     assert "run_followup_failed" in caplog.text
 
 
+@pytest.mark.parametrize("status,claim", [
+    ("queued", "old"), ("running", "new"), ("completed", "new"), ("interrupted", "new"),
+])
+async def test_failed_followup_does_not_settle_a_resumed_execution(
+        client, database, status, claim):
+    from si.agents import resume_run
+
+    agent = client.post("/v1/agents", json={"name": "agent"}).json()
+    with database() as setup:
+        run = Run(project_id="test-one", agent_id=agent["id"], input="x",
+                  status="interrupted", claim_id="old")
+        setup.add_all([run, Webhook(project_id="test-one", url="https://hooks.example/",
+                                   events=["*"], secret="test", enabled=True)])
+        setup.commit()
+        run_id = run.id
+    with database() as recovery:
+        stale = recovery.get(Run, run_id)
+        with database() as other:
+            resumed = resume_run(other, run_id)
+            resumed.status, resumed.claim_id = status, claim
+            other.commit()
+        await events.run_finished(recovery, stale)
+    with database() as check:
+        run = check.get(Run, run_id)
+        assert (run.status, run.claim_id, run.followup_processed) == (status, claim, False)
+        assert check.scalar(select(func.count()).select_from(WebhookDelivery)) == 0
+
+
+async def test_failed_followup_refreshes_payload_under_settlement_lock(client, database):
+    agent = client.post("/v1/agents", json={"name": "agent"}).json()
+    with database() as setup:
+        run = Run(project_id="test-one", agent_id=agent["id"], input="x",
+                  status="failed", error="old", claim_id="claim")
+        setup.add_all([run, Webhook(project_id="test-one", url="https://hooks.example/",
+                                   events=["run.failed"], secret="test", enabled=True)])
+        setup.commit()
+        run_id = run.id
+    with database() as recovery:
+        stale = recovery.get(Run, run_id)
+        with database() as other:
+            other.get(Run, run_id).error = "current"
+            other.commit()
+        await events.run_finished(recovery, stale)
+    with database() as check:
+        import json
+
+        delivery = check.scalars(select(WebhookDelivery)).one()
+        assert json.loads(delivery.body)["data"]["error"] == "current"
+        assert check.get(Run, run_id).followup_processed is True
+
+
 async def test_crashed_online_claim_is_reclaimed_and_old_owner_cannot_finish(
         client, database, monkeypatch):
     agent = client.post("/v1/agents", json={"name": "agent"}).json()

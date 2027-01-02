@@ -401,6 +401,16 @@ async def run_finished(session: Session, run: Any) -> None:
     run_id = run.id
     if run.status in FAILED:
         try:
+            with session.no_autoflush:
+                locked = session.execute(update(Run).where(
+                    Run.id == run_id, Run.status == run.status,
+                    Run.claim_id == run.claim_id, Run.followup_processed.is_(False)
+                ).values(status=run.status).returning(Run.id),
+                    execution_options=UNSYNCED).scalar_one_or_none()
+            if locked is None:
+                session.rollback()
+                return
+            run = session.get(Run, run_id, populate_existing=True)
             settle_failed_run(session, run)
             run.followup_processed = True
             session.commit()
