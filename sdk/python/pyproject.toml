@@ -9,10 +9,10 @@ dependencies = ["httpx==0.29.0"]
 si = "si_sdk.cli:main"
 
 [dependency-groups]
-dev = ["pytest==9.2.0", "ruff==0.17.6", "mypy==2.4.1"]
+dev = ["pytest==9.2.0", "ruff==0.17.8", "mypy==2.5.0"]
 
 [build-system]
-requires = ["uv_build==0.13.10"]
+requires = ["uv_build==0.14.0"]
 build-backend = "uv_build"
 
 [tool.ruff]

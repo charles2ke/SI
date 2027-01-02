@@ -1,7 +1,7 @@
 FROM node:26-alpine AS base
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
-RUN npm install -g pnpm@12.23.0
+RUN npm install -g pnpm@12.31.0
 WORKDIR /app
 
 FROM base AS dependencies

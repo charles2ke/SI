@@ -2042,7 +2042,10 @@ export interface components {
         };
         /** Body_ingest_document_v1_collections__collection_id__documents_post */
         Body_ingest_document_v1_collections__collection_id__documents_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
         };
         /** BrowserActions */

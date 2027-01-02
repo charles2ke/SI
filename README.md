@@ -6,6 +6,8 @@ A local-first MVP for building AI applications: a model gateway, project-scoped
 knowledge bases, tool-using agents, prompt versions, evaluations, and traces.
 Python 3.12+ / FastAPI / PostgreSQL 16 + pgvector / Redis 8 / Next.js 16.
 Licensed under the existing **AGPL-3.0** [LICENSE](LICENSE).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for
+contribution checks and private vulnerability reporting.
 
 ## Quickstart — no model keys required
 
@@ -649,6 +651,8 @@ deployment without reissuing keys, set `SI_KEY_HASH_SECRET` to the current
 Toolchain: [uv](https://docs.astral.sh/uv/), Python 3.12+ (CI tests 3.12 and 3.15;
 Docker images use 3.15), Node.js 20.19+, 22.13+, or 24+ (CI and images use 26), and pnpm 12.
 `web/package.json` pins pnpm through `packageManager`; recent pnpm releases switch to it.
+The web project remains on TypeScript 6 because its Next.js ESLint tooling does not
+yet support TypeScript 7.
 
 ```sh
 cd api
@@ -683,6 +687,14 @@ GitHub Actions runs these checks with Postgres/Redis services, builds Docker ima
 and uploads browser reports/screenshots. Health: `/health`; readiness:
 `/health/ready` checks database and Redis.
 
+The repository is an MVP, not a production-readiness certification. Before a
+production rollout, operators still need to establish monitoring and alerting,
+backups and recovery, secret management and rotation, an incident response process,
+load testing, and a release and rollback process. CI and dependency/code scanning
+results must be reviewed for each release; lockfiles do not pin container image
+digests or guarantee a reproducible image. A separate staging environment must be
+provisioned and configured by the operator.
+
 ## Demo site (GitHub Pages)
 
 `.github/workflows/pages.yml` builds the console as a static export and publishes it to
@@ -706,10 +718,10 @@ python3 -m http.server 8080 -d /tmp/site   # open http://localhost:8080/SI/
 ## Security boundaries
 
 Projects separate data by API key, but SI is **not a hostile multi-tenant security
-boundary**: there is no SSO or per-user identity, and data at rest is protected only
-as well as your Postgres and Redis. Use TLS, rotate demo keys, protect Redis/Postgres,
-restrict ingress/egress, and set retention before deploying. Traces, runs and memory
-can contain sensitive application data. Redaction of model responses and added
+boundary**: optional OIDC SSO issues short-lived project keys, and data at rest is
+protected only as well as your Postgres and Redis. Use TLS, rotate demo keys,
+protect Redis/Postgres, restrict ingress/egress, and set retention before deploying.
+Traces, runs and memory can contain sensitive application data. Redaction of model responses and added
 memories covers email addresses, phone numbers, payment card numbers (Luhn-checked),
 US Social Security numbers and common credential formats (private keys, JWTs, AWS
 access key IDs, and SI, OpenAI/Anthropic-style, GitHub, Slack and Google keys), but

@@ -51,13 +51,15 @@ jobs:
       - run: pip install uv==0.13.10
       - run: uv sync --frozen
         working-directory: api
+      - run: uv audit --frozen
+        working-directory: api
       - run: uv run ruff check si tests
         working-directory: api
       - run: uv run mypy si
         working-directory: api
       - run: uv run alembic upgrade head && uv run pytest -q
         working-directory: api
-      - run: uv sync --frozen && uv run ruff check . && uv run mypy src && uv run pytest -q
+      - run: uv sync --frozen && uv audit --frozen && uv run ruff check . && uv run mypy src && uv run pytest -q
         working-directory: sdk/python
 
   web:
@@ -70,8 +72,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "26"
-      - run: npm install -g pnpm@12.23.0
+      - run: npm install -g pnpm@12.31.0
       - run: pnpm install --frozen-lockfile
+      - run: pnpm audit --audit-level high
       - run: pnpm lint && pnpm typecheck && pnpm build
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test
@@ -105,6 +108,21 @@ jobs:
       - run: pnpm generate && git diff --exit-code src/openapi.ts
       - run: pnpm typecheck && pnpm build
       - run: pnpm test
+
+  workflowbuilder:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: integrations/workflowbuilder
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - run: npm install -g pnpm@12.23.0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm audit --audit-level high
+      - run: pnpm typecheck && pnpm build && pnpm test
 
   docker:
     runs-on: ubuntu-latest
