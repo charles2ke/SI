@@ -35,7 +35,7 @@ def lock_collections(session: Session, project_id: str, ids: list[str]) -> bool:
 def resolve(session: Session, agent_id: str, ref: str) -> AgentRelease | None:
     """Find a release by version number, ``latest``, or a label such as ``production``."""
     statement = select(AgentRelease).where(AgentRelease.agent_id == agent_id)
-    if re.fullmatch(r"[0-9]{1,9}", ref):
+    if re.fullmatch(r"[0-9]{1,10}", ref) and int(ref) <= 2**31 - 1:
         statement = statement.where(AgentRelease.version == int(ref))
     elif ref != "latest":
         statement = statement.where(AgentRelease.version == select(AgentLabel.version).where(

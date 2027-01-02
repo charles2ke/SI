@@ -11,6 +11,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
 from si import automation, events
 from si.db import (
+    AgentRelease,
     AnnotationItem,
     AutomationMatch,
     AutomationRule,
@@ -22,6 +23,8 @@ from si.db import (
 )
 from si.evals.compare import pairwise, regressions
 from si.evals.templates import TEMPLATES, retrieved_context
+from si.releases import effective_agent
+from si.releases import resolve as resolve_release
 
 VIEWER = {"x-api-key": "viewer"}
 OTHER = {"x-api-key": "other"}
@@ -98,6 +101,24 @@ def test_releases_freeze_config_and_labels_roll_back(client, database):
     assert client.delete(f"{path}/labels/production").status_code == 204
     assert client.delete(f"{path}/labels/production").status_code == 404
     assert client.delete(path).status_code == 204
+
+
+def test_release_resolution_accepts_full_integer_column_range(client, database):
+    agent = make_agent(client)
+    version = 1_000_000_000
+    with database() as session:
+        release = AgentRelease(project_id="test-one", agent_id=agent["id"], version=version,
+                               config={key: agent[key] for key in (
+                                   "name", "system_prompt", "model", "tools", "collection_ids",
+                                   "max_steps")})
+        session.add(release)
+        session.commit()
+        assert resolve_release(session, agent["id"], str(version)).version == version
+        run = SimpleNamespace(project_id="test-one", agent_id=agent["id"],
+                              release_version=version)
+        assert effective_agent(session, run).name == agent["name"]
+    response = client.get(f"/v1/agents/{agent['id']}/releases/{version}")
+    assert response.status_code == 200 and response.json()["version"] == version
 
 
 def test_labelled_release_keeps_its_collection(client):
@@ -930,6 +951,24 @@ def test_regressions_count_candidate_errors_when_scores_match():
               "score": 0.0, "passed": False, "error": "timeout"}]
     compared = regressions(before, after)
     assert compared["cases"][0]["change"] == "regressed"
+
+
+def test_regressions_classify_pass_transitions_before_score_tolerance():
+    before = [{"index": 0, "input": "a", "expected": None,
+               "score": 1.0, "passed": True}]
+    failing = [{"index": 0, "input": "a", "expected": None,
+                "score": 0.9999999995, "passed": False}]
+    regressed = regressions(before, failing)
+    assert regressed["cases"][0]["change"] == "regressed"
+    assert regressed["newly_failing"] == regressed["regressed"] == 1
+
+    improving = [{"index": 0, "input": "a", "expected": None,
+                  "score": 0.9999999995, "passed": False}]
+    newly_passing = [{"index": 0, "input": "a", "expected": None,
+                      "score": 1.0, "passed": True}]
+    improved = regressions(improving, newly_passing)
+    assert improved["cases"][0]["change"] == "improved"
+    assert improved["newly_passing"] == improved["improved"] == 1
 
 
 def test_compare_rejects_unrecorded_legacy_references():

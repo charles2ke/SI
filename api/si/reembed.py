@@ -12,13 +12,22 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sys
 from collections.abc import Callable
 from typing import Any
 
+from fastapi import HTTPException
 from sqlalchemy import select, update
 
 from .db import Chunk, Collection, SessionLocal
 from .rag import RAGService, stale_condition
+
+
+class ReembedQuotaError(RuntimeError):
+    def __init__(self, failures: dict[str, str], embedded_chunks: int):
+        self.failures = failures
+        self.embedded_chunks = embedded_chunks
+        super().__init__("Quota limits prevented re-embedding for " + ", ".join(failures))
 
 
 async def reembed(session_factory: Callable[[], Any], redis: Any = None,
@@ -41,14 +50,27 @@ async def reembed(session_factory: Callable[[], Any], redis: Any = None,
             statement = statement.where(Collection.project_id == project)
         collections = session.execute(statement).all()
         session.commit()
+        failures: dict[str, str] = {}
         for project_id, collection_id, name in collections:
+            if project_id in failures:
+                continue
             service = RAGService(session, ProjectGateway(session, project_id, redis))
             count = 0
-            while done := await service.reembed(project_id, collection_id):
-                count += done
+            try:
+                while done := await service.reembed(project_id, collection_id):
+                    count += done
+            except HTTPException as exc:
+                if exc.status_code != 429:
+                    raise
+                session.rollback()
+                failures[project_id] = str(exc.detail)
+                total += count
+                continue
             session.commit()
             total += count
             print(json.dumps({"project_id": project_id, "collection": name, "chunks": count}))
+        if failures:
+            raise ReembedQuotaError(failures, total)
     return total
 
 
@@ -60,4 +82,9 @@ if __name__ == "__main__":
     parser.add_argument("--force", action="store_true",
                         help="rebuild every chunk, even chunks not detected as stale")
     args = parser.parse_args()
-    asyncio.run(reembed(SessionLocal, get_redis(), args.project, force=args.force))
+    try:
+        asyncio.run(reembed(SessionLocal, get_redis(), args.project, force=args.force))
+    except ReembedQuotaError as exc:
+        for project_id, detail in exc.failures.items():
+            print(json.dumps({"project_id": project_id, "error": detail}), file=sys.stderr)
+        raise SystemExit(1) from exc

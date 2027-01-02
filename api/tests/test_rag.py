@@ -419,6 +419,41 @@ async def test_reembed_endpoint_and_command(client, database, rag, monkeypatch, 
     assert await reembed(database, redis) == 0
 
 
+async def test_reembed_continues_after_one_project_exceeds_quota(
+        database, rag, monkeypatch, redis):
+    from fastapi import HTTPException
+
+    from si.db import Collection
+    from si.reembed import ReembedQuotaError, reembed
+
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    await rag.ingest("test-one", "documents", "one.txt", b"first project")
+    with database() as session:
+        session.add(Collection(id="second-project-docs", project_id="test-two", name="Second"))
+        session.commit()
+        await RAGService(session, Embeddings()).ingest(
+            "test-two", "second-project-docs", "two.txt", b"second project")
+    with database() as session:
+        for chunk in session.scalars(select(Chunk)):
+            chunk.embedding_model = "old-model"
+        session.commit()
+
+    async def embed(self, texts):
+        if self.project_id == "test-one":
+            raise HTTPException(429, "Monthly token budget exceeded")
+        return [[1.0, *([0.0] * 63)] for _ in texts]
+
+    monkeypatch.setattr("si.agents.runtime.ProjectGateway.embed", embed)
+    with pytest.raises(ReembedQuotaError) as error:
+        await reembed(database, redis)
+    assert error.value.failures == {"test-one": "Monthly token budget exceeded"}
+    assert error.value.embedded_chunks == 1
+    with database() as session:
+        chunks = {chunk.project_id: chunk for chunk in session.scalars(select(Chunk))}
+        assert chunks["test-one"].embedding_model == "old-model"
+        assert chunks["test-two"].embedding_model == "local-hash"
+
+
 async def test_interrupted_forced_reembed_resumes_every_collection(database, redis, monkeypatch):
     from si.reembed import reembed
 

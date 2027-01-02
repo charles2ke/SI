@@ -21,8 +21,20 @@ export type ResponseOf<M extends Method, P extends PathOf<M>> =
     : never;
 export type BodyOf<M extends Method, P extends PathOf<M>> =
   Operation<M, P> extends { requestBody?: infer B } ? Json<NonNullable<B>> : never;
+type RequestBodyOf<M extends Method, P extends PathOf<M>> =
+  Operation<M, P> extends { requestBody?: infer B } ? NonNullable<B> : never;
+type FormBodyOf<M extends Method, P extends PathOf<M>> =
+  RequestBodyOf<M, P> extends { content: { 'multipart/form-data': unknown } } ? FormData : never;
 export type QueryOf<M extends Method, P extends PathOf<M>> =
   Operation<M, P> extends { parameters: { query?: infer Q } } ? NonNullable<Q> : never;
+type PathParamsOf<M extends Method, P extends PathOf<M>> =
+  Operation<M, P> extends { parameters: { path: infer Params } } ? Params : never;
+type HasBody<M extends Method, P extends PathOf<M>> =
+  [RequestBodyOf<M, P>] extends [never] ? false : true;
+type RequiredBody<M extends Method, P extends PathOf<M>> =
+  Operation<M, P> extends { requestBody: unknown } ? true : false;
+type RequiresOptions<M extends Method, P extends PathOf<M>> =
+  [PathParamsOf<M, P>] extends [never] ? RequiredBody<M, P> : true;
 
 export type CallOptions = {
   /** Aborts the request, or stops reading a stream. */
@@ -31,11 +43,15 @@ export type CallOptions = {
   timeoutMs?: number;
 };
 
-export type RequestOptions<M extends Method, P extends PathOf<M>> = CallOptions & {
-  /** Values for the `{placeholders}` in the path. */
-  params?: Record<string, string | number>;
+export type RequestOptions<M extends Method, P extends PathOf<M>> = CallOptions
+  & ([PathParamsOf<M, P>] extends [never] ? { params?: never } : { params: PathParamsOf<M, P> })
+  & (HasBody<M, P> extends true
+    ? RequiredBody<M, P> extends true
+      ? { body: BodyOf<M, P> | FormBodyOf<M, P> }
+      : { body?: BodyOf<M, P> | FormBodyOf<M, P> }
+    : { body?: never })
+  & {
   query?: QueryOf<M, P>;
-  body?: BodyOf<M, P> | FormData;
 };
 
 export type SiClientOptions = {
@@ -126,12 +142,23 @@ export class SiClient {
 
   /** Call any endpoint: `si.request('get', '/v1/runs/{run_id}', { params: { run_id } })`. */
   async request<M extends Method, P extends PathOf<M>>(
-    method: M, path: P, options: RequestOptions<M, P> = {},
+    method: M, path: P,
+    ...args: RequiresOptions<M, P> extends true
+      ? [options: RequestOptions<M, P>]
+      : [options?: RequestOptions<M, P>]
   ): Promise<ResponseOf<M, P>> {
+    const options = (args[0] ?? {}) as RequestOptions<M, P>;
+    const body = options.body as unknown;
+    if (method === 'post' && path === '/v1/chat/completions'
+        && body !== undefined && !(body instanceof FormData)
+        && typeof body === 'object' && body !== null
+        && 'stream' in body && body.stream === true) {
+      throw new SiError('Streaming chat requests must use stream()');
+    }
     const controller = new AbortController();
     const stop = this.#deadline(controller, options);
     try {
-      const response = await this.#send(method, path, options, controller.signal);
+      const response = await this.#send(method, path, options as RawOptions, controller.signal);
       const text = await response.text();
       return (text ? JSON.parse(text) : undefined) as ResponseOf<M, P>;
     } catch (error) {
@@ -462,7 +489,7 @@ export class SiClient {
   /** `ref` is a version number, `latest` or a label such as `production`. */
   renderPrompt(name: string, ref: string | number, variables: Variables = {}) {
     return this.request('post', '/v1/prompts/{name}/{version}/render', {
-      params: { name, version: ref }, body: { variables },
+      params: { name, version: String(ref) }, body: { variables },
     });
   }
 

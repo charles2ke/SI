@@ -171,6 +171,30 @@ test('rejects dot path segments before sending a request', async () => {
   assert.equal(requests, 0);
 });
 
+test('rejects streaming chat through request before sending', async () => {
+  let requests = 0;
+  const si = client(() => { requests++; return Response.json({}); });
+  await assert.rejects(
+    si.request('post', '/v1/chat/completions', {
+      body: { messages: [{ role: 'assistant', tool_calls: [] }], stream: true },
+    }),
+    /must use stream/,
+  );
+  assert.equal(requests, 0);
+});
+
+if (false) {
+  const si = new SiClient({ apiKey: 'key' });
+  // @ts-expect-error POST /v1/agents requires a request body.
+  void si.request('post', '/v1/agents');
+  // @ts-expect-error A run path requires its path parameter.
+  void si.request('get', '/v1/runs/{run_id}');
+  // @ts-expect-error Path parameter names come from the operation schema.
+  void si.request('get', '/v1/runs/{run_id}', { params: { run_id: 'r1', misspelled: 'x' } });
+  // @ts-expect-error Tool-call messages can omit content, but still require role.
+  void si.request('post', '/v1/chat/completions', { body: { messages: [{ tool_calls: [] }] } });
+}
+
 test('runAgent rejects failed runs and waitForRun times out', async () => {
   const run = (status: string) => client(() => Response.json({ id: 'r1', status, error: 'boom' }));
   await assert.rejects(run('failed').runAgent('a', 'x'), /Run r1 failed: boom/);

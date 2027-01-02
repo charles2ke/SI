@@ -117,3 +117,23 @@ def test_unusual_attributes_are_stored_as_text(client):
     stored = client.get("/v1/traces", params={"run_id": TRACE}).json()[0]
     assert stored["inputs"]["attributes"] == {
         "bad": "many", "nan": "NaN", "half": "?", "list": [], "map": {"x": 1}}
+
+
+def test_oversized_integer_attributes_fall_back_to_text(client):
+    oversized = 2**1000
+    body = payload(span())
+    body["resourceSpans"][0]["resource"]["attributes"] = [
+        {"key": "service.name", "value": {"intValue": oversized}}]
+    response = client.post(URL, json=body)
+    assert response.status_code == 200
+    stored = client.get("/v1/traces", params={"run_id": TRACE}).json()[0]
+    assert stored["inputs"]["service"] == str(oversized)[:200]
+
+
+def test_otlp_int_values_observe_signed_64_bit_range():
+    from si.otel_ingest import _value
+
+    assert _value({"intValue": str(2**63 - 1)}) == 2**63 - 1
+    assert _value({"intValue": str(-(2**63))}) == -(2**63)
+    assert _value({"intValue": str(2**63)}) == str(2**63)
+    assert _value({"intValue": str(-(2**63) - 1)}) == str(-(2**63) - 1)

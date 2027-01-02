@@ -28,11 +28,13 @@ docker compose stop api worker
 docker compose exec postgres dropdb -U si si      # deletes the current data
 docker compose exec postgres createdb -U si si
 docker compose exec -T postgres pg_restore -U si --exit-on-error -d si < si-2026-01-31.dump
-docker compose start api worker
+docker compose start api
 ```
 
 The API applies any newer migrations when it starts, so an older dump works with a newer SI. Check
-`/health/ready`, then sign in. Runs that were executing when the dump was taken become
+`/health/ready`, then inspect queued runs and reconcile or cancel them before starting workers.
+A run captured as queued may have started after the dump was taken; starting a worker can run it
+again and repeat external tool side effects. Runs that were executing when the dump was taken become
 `interrupted`; look at their events before resuming them. Webhook deliveries that were waiting are
 sent, so receivers may see an event ID again. Practise a restore before you need one.
 

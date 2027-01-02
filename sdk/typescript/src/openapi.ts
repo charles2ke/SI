@@ -3836,7 +3836,7 @@ export interface operations {
                     messages: {
                         /** @enum {string} */
                         role: "system" | "user" | "assistant" | "tool";
-                        content: string | null;
+                        content?: string | null;
                         tool_calls?: {
                             [key: string]: unknown;
                         }[];

@@ -38,7 +38,9 @@ def regressions(baseline: list[dict[str, Any]],
         delta = after["score"] - before["score"]
         error = after.get("error")
         change = (
-            "regressed" if error and not before.get("error")
+            "regressed" if before["passed"] and not after["passed"]
+            else "improved" if after["passed"] and not before["passed"]
+            else "regressed" if error and not before.get("error")
             else "improved" if delta > 1e-9
             else "regressed" if delta < -1e-9
             else "unchanged"

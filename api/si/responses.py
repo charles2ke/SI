@@ -323,7 +323,7 @@ CHAT_REQUEST: Mapping[str, Any] = {"requestBody": {"required": True, "content": 
             "model": {"type": "string", "default": "mock"},
             "messages": {"type": "array", "items": {
                 "type": "object",
-                "required": ["role", "content"],
+                "required": ["role"],
                 "properties": {
                     "role": {"type": "string", "enum": ["system", "user", "assistant", "tool"]},
                     "content": {"type": ["string", "null"]},

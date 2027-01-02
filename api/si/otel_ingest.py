@@ -52,9 +52,22 @@ def _value(wrapped: Any, depth: int = 0) -> Any:
         if name == "kvlistValue":
             return _attributes(values, depth + 1)
         return [_value(item, depth + 1) for item in _items(values)[:MAX_ITEMS]]
-    if name == "intValue" and re.fullmatch(r"-?\d{1,19}", str(value)):
-        return int(value)
-    if isinstance(value, bool) or isinstance(value, int | float) and isfinite(value):
+    if name == "intValue":
+        text = str(value)
+        if re.fullmatch(r"-?\d+", text):
+            negative = text.startswith("-")
+            digits = text[1:] if negative else text
+            digits = digits.lstrip("0") or "0"
+            maximum = "9223372036854775808" if negative else "9223372036854775807"
+            if len(digits) < len(maximum) or (
+                    len(digits) == len(maximum) and digits <= maximum):
+                return int(("-" if negative else "") + digits)
+        return _text(value, MAX_ATTRIBUTE)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value if -(2**63) <= value < 2**63 else _text(value, MAX_ATTRIBUTE)
+    if isinstance(value, float) and isfinite(value):
         return value
     return _text(value, MAX_ATTRIBUTE)
 
