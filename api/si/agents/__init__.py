@@ -96,7 +96,7 @@ async def heartbeat(session: Any, run_id: str, claim: str) -> AsyncIterator[None
         await asyncio.gather(task, return_exceptions=True)
 
 
-def recover_runs(session: Any) -> tuple[list[Any], list[str]]:
+def recover_runs(session: Any) -> tuple[list[Any], list[tuple[str, datetime]]]:
     """Settle runs whose executor is gone; return them and the queued runs to enqueue again.
 
     Safe to call from any number of workers: runs with a live lease are left alone, and
@@ -146,7 +146,7 @@ def recover_runs(session: Any) -> tuple[list[Any], list[str]]:
         # Claiming a run is atomic, so an extra job is harmless; this only limits repeats.
         run.lease_expires_at = current + REQUEUE_INTERVAL
     session.commit()
-    return list(settled), [run.id for run in queued]
+    return list(settled), [(run.id, current + REQUEUE_INTERVAL) for run in queued]
 
 
 async def release_browser(run: Any) -> None:

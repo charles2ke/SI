@@ -3,6 +3,7 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from redis.exceptions import RedisError
 from sqlalchemy import func, select
 
 from si import agents
@@ -527,6 +528,65 @@ async def test_worker_startup_recovers_each_status(database, monkeypatch):
         assert session.get(Run, waiting).status == "waiting_approval"
 
 
+@pytest.mark.parametrize("error", [RedisError("unavailable"), OSError("unavailable")])
+async def test_recovery_continues_after_queue_error(database, monkeypatch, error):
+    from worker.main import startup
+
+    monkeypatch.setattr("worker.main.SessionLocal", database)
+    agent_id = make_agent(database)
+    old = now() - timedelta(minutes=2)
+    failed = make_run(database, agent_id, created_at=old)
+    later = make_run(database, agent_id, created_at=old + timedelta(seconds=1))
+    completed = make_run(database, agent_id, status="completed", output="done")
+    with database() as session:
+        session.add(Webhook(project_id="test-one", url="https://hooks.example/",
+                            events=["run.completed"], secret="secret"))
+        session.commit()
+    followups = []
+
+    async def enqueue(name, *args):
+        followups.append((name, *args))
+
+    monkeypatch.setattr("si.events.enqueue", enqueue)
+
+    class FailingQueue(Queue):
+        async def enqueue_job(self, name, run_id, **options):
+            if run_id == failed:
+                raise error
+            await super().enqueue_job(name, run_id, **options)
+
+    queue = FailingQueue()
+    await startup({"redis": queue})
+    assert [job[1] for job in queue.jobs] == [later]
+    assert followups == [("process_run", completed)]
+    with database() as session:
+        assert session.get(Run, failed).lease_expires_at is None
+        assert session.get(Run, later).lease_expires_at is not None
+    retry = Queue()
+    await startup({"redis": retry})
+    assert [job[1] for job in retry.jobs] == [failed]
+
+
+async def test_failed_enqueue_preserves_a_newer_recovery_lease(database, monkeypatch):
+    from worker.main import startup
+
+    monkeypatch.setattr("worker.main.SessionLocal", database)
+    run_id = make_run(database, make_agent(database),
+                      created_at=now() - timedelta(minutes=2))
+    newer = now() + timedelta(minutes=10)
+
+    class ChangedLeaseQueue:
+        async def enqueue_job(self, name, queued_id, **options):
+            with database() as session:
+                session.get(Run, queued_id).lease_expires_at = newer
+                session.commit()
+            raise RedisError("unavailable")
+
+    await startup({"redis": ChangedLeaseQueue()})
+    with database() as session:
+        assert as_utc(session.get(Run, run_id).lease_expires_at) == newer
+
+
 async def test_recovery_leaves_runs_with_a_live_lease_alone(database, monkeypatch):
     from worker.main import startup
 
@@ -616,7 +676,7 @@ async def test_concurrent_recovery_settles_each_run_once(database):
     def recover():
         with database() as session:
             settled, queued = recover_runs(session)
-            return [run.id for run in settled], queued
+            return [run.id for run in settled], [run_id for run_id, _ in queued]
 
     results = await asyncio.gather(*(asyncio.to_thread(recover) for _ in range(4)))
     assert sorted(item for settled, _ in results for item in settled) == sorted(abandoned)

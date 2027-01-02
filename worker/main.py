@@ -1,9 +1,11 @@
 import asyncio
+import logging
 from datetime import timedelta
 
 from arq.connections import RedisSettings
 from arq.cron import cron
-from sqlalchemy import bindparam, or_, select
+from redis.exceptions import RedisError
+from sqlalchemy import bindparam, or_, select, update
 
 from si.agents import recover_runs, release_browser, run_finished
 from si.config import settings
@@ -11,11 +13,11 @@ from si.db import Run, SessionLocal, new_id, now
 from si.quotas import get_redis
 from si.retention import purge
 
-
 # arq applies this timeout to both the queued and cron delivery jobs.
 JOB_TIMEOUT = 300
 # Leave time after cancellation for the job to unwind before the lock can expire.
 WEBHOOK_LOCK_TTL = JOB_TIMEOUT + 60
+log = logging.getLogger("si.worker")
 
 
 async def execute_agent(ctx, run_id: str):
@@ -88,10 +90,17 @@ async def recover(ctx):
         for run in settled:
             await release_browser(run)
             await run_finished(session, run)
-        for run_id in queued:
+        for run_id, lease in queued:
             # arq ignores a job ID it has seen recently, so each recovery needs its own.
-            await ctx["redis"].enqueue_job("execute_agent", run_id,
-                                           _job_id=f"recover:{run_id}:{new_id()}")
+            try:
+                await ctx["redis"].enqueue_job("execute_agent", run_id,
+                                               _job_id=f"recover:{run_id}:{new_id()}")
+            except (RedisError, OSError):
+                log.warning("could not re-enqueue run %s", run_id, exc_info=True)
+                session.execute(update(Run).where(
+                    Run.id == run_id, Run.status == "queued", Run.lease_expires_at == lease
+                ).values(lease_expires_at=None))
+                session.commit()
     with SessionLocal() as session:
         retry_before = now() - timedelta(minutes=5)
         pending = session.scalars(select(Run).where(
