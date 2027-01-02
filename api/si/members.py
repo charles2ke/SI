@@ -10,12 +10,23 @@ from si.db import APIKey, Membership, User, now
 from si.sso import SSOError, is_admin, role_for
 
 
+def _begin_sqlite_transaction(session: Session) -> None:
+    connection = session.connection()
+    if connection.dialect.name == "sqlite":
+        driver = connection.connection.driver_connection
+        assert driver is not None
+        if not driver.in_transaction:
+            # Legacy sqlite mode does not start a DB transaction for SELECTs before SAVEPOINT.
+            connection.exec_driver_sql("BEGIN")
+
+
 def ensure_user(session: Session, email: str) -> User:
     email = email.strip().lower()
     statement = select(User).where(User.email == email)
     user = session.scalar(statement)
     if user is None:
         try:
+            _begin_sqlite_transaction(session)
             with session.begin_nested():
                 user = User(email=email)
                 session.add(user)
@@ -38,6 +49,7 @@ def set_member(session: Session, project_id: str, user: User, role: str,
     member = lock_membership(session, project_id, user.id)
     if member is None:
         try:
+            _begin_sqlite_transaction(session)
             with session.begin_nested():
                 member = Membership(project_id=project_id, user_id=user.id, role=role,
                                     source=source)
@@ -101,6 +113,7 @@ def _admit_sso_member(session: Session, project_id: str, user: User, email: str)
     if member is None:
         role = "admin" if is_admin(email) else role_for(email)
         try:
+            _begin_sqlite_transaction(session)
             with session.begin_nested():
                 member = Membership(project_id=project_id, user_id=user.id, role=role,
                                     source="sso")

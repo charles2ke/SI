@@ -22,6 +22,7 @@ from si.db import (
     Membership,
     Project,
     PromptVersion,
+    User,
 )
 from si.main import app
 
@@ -154,6 +155,33 @@ def test_removing_a_configured_sso_admin_blocks_sign_in(client, idp):  # noqa: F
     client.delete(f"/v1/members/{member['id']}")
     _, fragment, _ = sign_in(client, idp, email="boss@example.com")
     assert "removed" in fragment["si_error"]
+
+
+@pytest.mark.parametrize("operation", ["user", "member", "sso_new", "sso_existing"])
+def test_new_membership_work_rolls_back_with_caller(database, monkeypatch, operation):
+    email = "rollback@example.com"
+    monkeypatch.setattr(members, "is_admin", lambda _: False)
+    monkeypatch.setattr(members, "role_for", lambda _: "viewer")
+    existing = operation in {"member", "sso_existing"}
+    if existing:
+        with database() as session:
+            session.add(User(email=email))
+            session.commit()
+
+    with database() as session:
+        if operation == "user":
+            members.ensure_user(session, email)
+        elif operation == "member":
+            user = session.scalar(select(User).where(User.email == email))
+            members.set_member(session, "test-one", user, "viewer")
+        else:
+            members.admit(session, email, "test-one")
+        session.rollback()
+
+    with database() as session:
+        user = session.scalar(select(User).where(User.email == email))
+        assert (user is not None) == existing
+        assert session.scalar(select(func.count()).select_from(Membership)) == 0
 
 
 @pytest.mark.parametrize("active", [True, False])
