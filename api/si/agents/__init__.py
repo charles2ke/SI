@@ -6,11 +6,13 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
+from sqlalchemy.orm import sessionmaker
 
 from si.models import ChatRequest, Message
 
@@ -27,6 +29,14 @@ UNTRUSTED_POLICY = (
 
 ACTIVE_RUN_STATUSES = ("queued", "running", "waiting_approval", "cancelling")
 CANCEL_REASON = "Cancelled by request"
+# An executor renews its lease every HEARTBEAT_SECONDS, so several renewals may fail before
+# another worker treats the run as abandoned.
+LEASE = timedelta(seconds=120)
+HEARTBEAT_SECONDS = 20
+# How long a queued run may wait before its queue job is assumed lost and sent again.
+QUEUE_GRACE = timedelta(seconds=60)
+REQUEUE_INTERVAL = timedelta(minutes=5)
+RECOVERY_BATCH = 100
 
 
 class RunStateError(ValueError):
@@ -49,6 +59,94 @@ def mark_cancelled(run: Any, previous_status: str) -> None:
     run.error = CANCEL_REASON
     run.pending_tool = None
     append_event(run, "cancelled", {"previous_status": previous_status})
+
+
+def renew_lease(factory: Any, run_id: str, claim: str) -> bool:
+    """Extend the lease while `claim` still owns the run; False once it does not."""
+    from si.db import Run, now
+
+    with factory.begin() as session:
+        return bool(session.execute(
+            update(Run)
+            .where(Run.id == run_id, Run.claim_id == claim,
+                   Run.status.in_(("running", "cancelling")))
+            .values(lease_expires_at=now() + LEASE)
+        ).rowcount)
+
+
+@asynccontextmanager
+async def heartbeat(session: Any, run_id: str, claim: str) -> AsyncIterator[None]:
+    """Keep the run's lease alive from a separate session while the executor works."""
+    factory = sessionmaker(session.get_bind())
+
+    async def beat() -> None:
+        while True:
+            await asyncio.sleep(HEARTBEAT_SECONDS)
+            try:
+                if not await asyncio.to_thread(renew_lease, factory, run_id, claim):
+                    return
+            except Exception:
+                log.warning("could not renew the lease of run %s", run_id, exc_info=True)
+
+    task = asyncio.create_task(beat())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def recover_runs(session: Any) -> tuple[list[Any], list[tuple[str, datetime]]]:
+    """Settle runs whose executor is gone; return them and the queued runs to enqueue again.
+
+    Safe to call from any number of workers: runs with a live lease are left alone, and
+    SKIP LOCKED gives each abandoned run to one caller.
+    """
+    from si.db import Run, now
+
+    current = now()
+    settled = session.scalars(
+        select(Run)
+        .where(Run.status.in_(("running", "cancelling")),
+               or_(Run.lease_expires_at.is_(None), Run.lease_expires_at < current))
+        .order_by(Run.created_at).limit(RECOVERY_BATCH).with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    ).all()
+    for run in settled:
+        if run.status == "cancelling":
+            mark_cancelled(run, "running")
+        else:
+            # Never blindly replay a tool which might have executed before a worker crash.
+            run.status = "interrupted"
+            run.error = "Worker interrupted; inspect persisted events before retrying"
+            append_event(run, "interrupted", run.error)
+    from si import automation
+
+    routing = {run.id: automation.matching_rules(session, run) for run in settled
+               if run.status in ("failed", "interrupted") and not run.followup_processed}
+    # Recovery settles a batch in one transaction; lock the whole batch's destinations
+    # together so later runs cannot acquire a target earlier in the global order.
+    automation.lock_targets(session, [rule for rules in routing.values() for rule in rules])
+    for run in settled:
+        if run.status in ("failed", "interrupted") and not run.followup_processed:
+            from si.events import settle_failed_run
+
+            settle_failed_run(session, run, prepared_rules=routing[run.id])
+            run.followup_processed = True
+    session.commit()
+    queued = session.scalars(
+        select(Run)
+        .where(Run.status == "queued", or_(
+            and_(Run.lease_expires_at.is_(None), Run.created_at < current - QUEUE_GRACE),
+            Run.lease_expires_at < current))
+        .order_by(Run.created_at).limit(RECOVERY_BATCH).with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    ).all()
+    for run in queued:
+        # Claiming a run is atomic, so an extra job is harmless; this only limits repeats.
+        run.lease_expires_at = current + REQUEUE_INTERVAL
+    session.commit()
+    return list(settled), [(run.id, current + REQUEUE_INTERVAL) for run in queued]
 
 
 async def release_browser(run: Any) -> None:
@@ -113,8 +211,13 @@ def resume_run(session: Any, run_id: str) -> Any:
     if pending:
         # The in-flight call may already have run once: sensitive tools need fresh approval.
         run.pending_tool = {**pending, "approved": None}
+    from si.db import now
+
     run.status = "queued"
+    run.lease_expires_at = now() + QUEUE_GRACE
     run.error = None
+    run.followup_processed = False
+    run.followup_attempted_at = None
     append_event(run, "resumed", {"pending_tool": pending["name"] if pending else None})
     return run
 
@@ -209,6 +312,11 @@ class AgentExecutor:
             run.status = "interrupted"
             run.error = "Worker cancelled or timed out; inspect events before retrying"
             append_event(run, "interrupted", run.error)
+        if run.status in ("failed", "interrupted") and not run.followup_processed:
+            from si.events import settle_failed_run
+
+            settle_failed_run(self.session, run)
+            run.followup_processed = True
         self.session.commit()
 
     def _trace(
@@ -272,7 +380,7 @@ class AgentExecutor:
         return messages
 
     async def approve(self, run_id: str, approved: bool) -> Any:
-        from si.db import Run
+        from si.db import Run, now
 
         run = self.session.get(Run, run_id, populate_existing=True)
         if run is None or run.status != "waiting_approval" or not run.pending_tool:
@@ -291,6 +399,7 @@ class AgentExecutor:
             .values(
                 pending_tool={**pending, "approved": approved},
                 status="queued",
+                lease_expires_at=now() + QUEUE_GRACE,
                 events=[
                     *(run.events or []),
                     {"type": "approval", "data": approval,
@@ -359,8 +468,7 @@ class AgentExecutor:
         return result
 
     async def _run(self, run_id: str) -> Any:
-        from si.db import Agent, Run, new_id
-        from si.rag import RAGService
+        from si.db import Run, new_id, now
 
         run = self.session.get(Run, run_id)
         if run is None:
@@ -371,17 +479,23 @@ class AgentExecutor:
         claimed = self.session.execute(
             update(Run)
             .where(Run.id == run_id, Run.status == "queued")
-            .values(status="running", claim_id=claim)
+            .values(status="running", claim_id=claim, lease_expires_at=now() + LEASE)
         )
         self.session.commit()
         self.session.refresh(run)
         if not claimed.rowcount:
             return run
         self._claims[run_id] = claim
+        async with heartbeat(self.session, run_id, claim):
+            return await self._execute(run)
+
+    async def _execute(self, run: Any) -> Any:
+        from si.rag import RAGService
+        from si.releases import effective_agent
+
+        run_id = run.id
         try:
-            agent = self.session.scalar(
-                select(Agent).where(Agent.id == run.agent_id, Agent.project_id == run.project_id)
-            )
+            agent = effective_agent(self.session, run)
             if agent is None:
                 raise ValueError("Agent not found in project")
             RAGService(self.session, self.gateway)._collections(run.project_id, agent.collection_ids)

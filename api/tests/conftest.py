@@ -1,7 +1,9 @@
 import os
 
 import pytest
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -61,6 +63,21 @@ class FakeRedis:
         return 0
 
 
+class CheckedClient(TestClient):
+    """Fails when a response does not match the schema its route documents."""
+
+    def request(self, method, url, **kwargs):
+        response = super().request(method, url, **kwargs)
+        if response.is_success and response.headers.get("content-type") == "application/json":
+            path = response.request.url.path
+            route = next(item for item in app.routes if isinstance(item, APIRoute)
+                         and method in item.methods and item.path_regex.match(path))
+            documented = route.responses.get(response.status_code)
+            if documented:
+                TypeAdapter(documented["model"]).validate_python(response.json(), extra="forbid")
+        return response
+
+
 @pytest.fixture
 def database():
     url = os.getenv("SI_TEST_DATABASE_URL", os.getenv("DATABASE_URL", "sqlite://"))
@@ -102,7 +119,7 @@ def client(database, redis):
     app.dependency_overrides[get_session] = session_dependency
     app.dependency_overrides[get_redis] = lambda: redis
     # Schema migration/bootstrap are tested separately; lifespan is deliberately not entered.
-    client = TestClient(app, headers={"x-api-key": "admin"})
+    client = CheckedClient(app, headers={"x-api-key": "admin"})
     yield client
     client.close()
     app.dependency_overrides.clear()

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -41,6 +42,42 @@ def test_late_span_and_legacy_cursor_are_not_skipped(database, redis, collector_
         assert asyncio.run(otel.push(session, redis, transport)) == 0
     assert len(recorded) == 2
     assert otel.span_id("late").encode() in recorded[1]
+
+
+def test_ingestion_request_spans_are_not_pushed_back(database, redis, collector_settings):
+    recorded = []
+    transport = httpx2.MockTransport(
+        lambda request: recorded.append(request.content) or httpx2.Response(200)
+    )
+    with database() as session:
+        session.add_all([
+            Span(id="ingest-request", project_id="test-one", kind="request",
+                 name="POST /v1/otel/traces"),
+            Span(id="work", project_id="test-one", kind="gateway", name="chat"),
+        ])
+        session.commit()
+        assert asyncio.run(otel.push(session, redis, transport)) == 1
+        assert [span["name"] for span in json.loads(recorded[0])["resourceSpans"][0]
+                ["scopeSpans"][0]["spans"]] == ["gateway chat"]
+        assert session.get(Span, "ingest-request").otlp_exported is True
+
+
+def test_ingestion_request_alone_is_marked_exported(database, redis, collector_settings):
+    recorded = []
+    transport = httpx2.MockTransport(
+        lambda request: recorded.append(request.content) or httpx2.Response(200)
+    )
+    with database() as session:
+        session.add(Span(id="only-ingest-request", project_id="test-one", kind="request",
+                         name="POST /v1/otel/traces"))
+        session.commit()
+
+        assert asyncio.run(otel.push(session, redis, transport)) == 0
+        assert session.get(Span, "only-ingest-request").otlp_exported is True
+        session.rollback()
+        assert asyncio.run(otel.push(session, redis, transport)) == 0
+
+    assert recorded == []
 
 
 def test_retries_and_rollback_on_transport_error(database, redis, collector_settings):

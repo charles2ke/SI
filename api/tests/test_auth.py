@@ -21,7 +21,8 @@ def test_me_reports_the_calling_key(client):
     me = client.get("/v1/me", headers={"x-api-key": "viewer"})
     assert me.status_code == 200
     assert me.json() == {"id": "viewer-key", "name": "viewer", "role": "viewer",
-                         "project_id": "test-one", "project_name": "One", "expires_at": None}
+                         "project_id": "test-one", "project_name": "One", "expires_at": None,
+                         "user": None, "projects": []}
     assert client.get("/v1/me", headers={"x-api-key": "other"}).json()["project_name"] == "Two"
     assert client.get("/v1/me", headers={"x-api-key": "invalid"}).status_code == 401
 
@@ -145,6 +146,51 @@ def test_allowed_providers_must_be_known(monkeypatch):
     assert (allowed.allowed_providers, allowed.problems()) == (("anthropic", "compatible"), [])
     typo = configure(monkeypatch, **PRODUCTION, SI_ALLOWED_PROVIDERS="antropic,compatible").problems()
     assert len(typo) == 1 and typo[0].startswith("SI_ALLOWED_PROVIDERS names unknown providers: antropic;")
+
+
+def test_embedding_settings_are_validated_at_startup(monkeypatch):
+    invalid_dimensions = configure(
+        monkeypatch, EMBEDDING_MODEL="openai:text-embedding-3-small",
+        EMBEDDING_DIMENSIONS="20000").problems()
+    assert any("EMBEDDING_DIMENSIONS" in problem for problem in invalid_dimensions)
+    invalid_model = configure(monkeypatch, EMBEDDING_MODEL="unknown:model").problems()
+    assert any("EMBEDDING_MODEL" in problem for problem in invalid_model)
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["gemini:gemini-embedding-001", "anthropic:embed", "ergo:embed", "mock:embed"],
+)
+def test_unsupported_embedding_providers_fail_startup_validation(monkeypatch, model):
+    monkeypatch.setenv("EMBEDDING_MODEL", model)
+    monkeypatch.delenv("EMBEDDING_DIMENSIONS", raising=False)
+    monkeypatch.delenv("OPENAI_COMPATIBLE_BASE_URL", raising=False)
+
+    problems = Settings(environment="development").problems()
+
+    expected = "Invalid EMBEDDING_MODEL" if model == "mock:embed" else "openai or compatible"
+    assert any(expected in item and "EMBEDDING_MODEL" in item for item in problems)
+
+
+@pytest.mark.parametrize(
+    ("model", "base_url"),
+    [
+        ("openai:text-embedding-3-small", None),
+        ("compatible:nomic-embed-text", None),
+        ("nomic-embed-text", "https://embeddings.example/v1"),
+    ],
+)
+def test_supported_embedding_providers_pass_startup_validation(monkeypatch, model, base_url):
+    monkeypatch.setenv("EMBEDDING_MODEL", model)
+    monkeypatch.delenv("EMBEDDING_DIMENSIONS", raising=False)
+    if base_url:
+        monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", base_url)
+    else:
+        monkeypatch.delenv("OPENAI_COMPATIBLE_BASE_URL", raising=False)
+
+    problems = Settings(environment="development").problems()
+
+    assert not any("EMBEDDING_MODEL" in item for item in problems)
 
 
 def test_startup_refuses_unsafe_production_settings(monkeypatch):

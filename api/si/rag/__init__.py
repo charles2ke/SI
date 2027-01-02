@@ -2,19 +2,204 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
+import hashlib
+import importlib
 import io
 import math
+import os
+import threading
 import time
+import weakref
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from typing import cast as type_cast
 
-from sqlalchemy import cast, select
+from sqlalchemy import and_, cast, create_engine, func, or_, select, text, update
+from sqlalchemy.engine import URL, Engine
+from sqlalchemy.exc import TimeoutError as SQLAlchemyPoolTimeout
 
 from .network import allowed_hosts, safe_fetch
 
 MAX_DOCUMENT_BYTES = 5_000_000
 MAX_DOCUMENT_CHARACTERS = 2_000_000
+
+
+class _LocalReembedMutex:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_IN_MEMORY_REEMBED_LOCKS: weakref.WeakValueDictionary[
+    tuple[Any, str, str], _LocalReembedMutex
+] = weakref.WeakValueDictionary()
+_IN_MEMORY_REEMBED_LOCKS_GUARD = threading.Lock()
+
+_POSTGRES_REEMBED_LOCK_ENGINES: dict[URL, Engine] = {}
+_POSTGRES_REEMBED_LOCK_ENGINES_GUARD = threading.Lock()
+
+
+def _postgres_reembed_lock_engine(bind_url: URL) -> Engine:
+    """One connection per process is enough for an advisory lock; never use NullPool here."""
+    with _POSTGRES_REEMBED_LOCK_ENGINES_GUARD:
+        engine = _POSTGRES_REEMBED_LOCK_ENGINES.get(bind_url)
+        if engine is None:
+            engine = create_engine(
+                bind_url,
+                pool_size=1,
+                max_overflow=0,
+                pool_timeout=0,
+                pool_pre_ping=True,
+            )
+            _POSTGRES_REEMBED_LOCK_ENGINES[bind_url] = engine
+        return engine
+
+
+def _sqlite_reembed_lock_path(bind: Any, project_id: str, collection_id: str) -> Path | None:
+    database = bind.url.database
+    if not database or database == ":memory:":
+        return None
+    if database.startswith("file:"):
+        database = database.removeprefix("file:")
+        if database == ":memory:" or bind.url.query.get("mode") == "memory":
+            return None
+        database = database.split("?", 1)[0]
+    path = Path(database).expanduser().resolve()
+    identity = hashlib.sha256(f"{project_id}\0{collection_id}".encode()).hexdigest()[:24]
+    return path.with_name(f".{path.name}.si-reembed-{identity}.lock")
+
+
+@asynccontextmanager
+async def _local_reembed_lock(bind: Any, project_id: str, collection_id: str):
+    with _IN_MEMORY_REEMBED_LOCKS_GUARD:
+        key = (bind, project_id, collection_id)
+        mutex = _IN_MEMORY_REEMBED_LOCKS.get(key)
+        if mutex is None:
+            mutex = _LocalReembedMutex()
+            _IN_MEMORY_REEMBED_LOCKS[key] = mutex
+    acquired = False
+    try:
+        while not acquired:
+            acquired = mutex.lock.acquire(blocking=False)
+            if not acquired:
+                await asyncio.sleep(0.05)
+        yield
+    finally:
+        if acquired:
+            mutex.lock.release()
+
+
+@asynccontextmanager
+async def _sqlite_file_reembed_lock(descriptor: int, platform: str | None = None):
+    platform = platform or os.name
+    if platform == "posix":
+        import fcntl
+
+        def acquire() -> None:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def release() -> None:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+    elif platform == "nt":
+        msvcrt = type_cast(Any, importlib.import_module("msvcrt"))
+
+        def acquire() -> None:
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+
+        def release() -> None:
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+
+    else:
+        raise RuntimeError(f"File-backed SQLite locks are unsupported on {platform}")
+
+    acquired = False
+    try:
+        while not acquired:
+            try:
+                acquire()
+                acquired = True
+            except BlockingIOError:
+                await asyncio.sleep(0.05)
+            except OSError as exc:
+                if platform != "nt" or exc.errno != errno.EACCES:
+                    raise
+                await asyncio.sleep(0.05)
+        yield
+    finally:
+        if acquired:
+            release()
+
+
+@asynccontextmanager
+async def _reembed_lock(session: Any, project_id: str, collection_id: str):
+    """Serialize a collection's re-embedding across processes and gateway commits."""
+    bind = session.get_bind()
+    if bind.dialect.name == "postgresql":
+        # A transaction-scoped lock stays pinned to its backend through gateway commits and
+        # works with transaction-pooling PgBouncer. This shared one-connection pool bounds
+        # lock waiters and leaves the application's separate pool headroom for ordinary work.
+        lock_engine = _postgres_reembed_lock_engine(bind.url)
+        connection = None
+        lock_key = int.from_bytes(
+            hashlib.sha256(f"si:rag:reembed:{project_id}\0{collection_id}".encode())
+            .digest()[:8],
+            byteorder="big",
+            signed=True,
+        )
+        acquired = False
+        try:
+            while connection is None:
+                try:
+                    connection = lock_engine.connect()
+                except SQLAlchemyPoolTimeout:
+                    await asyncio.sleep(0.05)
+            while not acquired:
+                acquired = bool(connection.execute(
+                    text("SELECT pg_try_advisory_xact_lock(:lock_key)"),
+                    {"lock_key": lock_key},
+                ).scalar_one())
+                if not acquired:
+                    connection.commit()
+                    await asyncio.sleep(0.05)
+            yield
+        finally:
+            try:
+                if connection is not None and acquired:
+                    connection.rollback()
+            except BaseException:
+                if connection is not None:
+                    connection.invalidate()
+                raise
+            finally:
+                if connection is not None:
+                    try:
+                        connection.close()
+                    except BaseException:
+                        connection.invalidate()
+                        raise
+        return
+
+    if bind.dialect.name == "sqlite":
+        async with _local_reembed_lock(bind, project_id, collection_id):
+            lock_path = _sqlite_reembed_lock_path(bind, project_id, collection_id)
+            if lock_path is None:
+                yield
+                return
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                async with _sqlite_file_reembed_lock(descriptor):
+                    yield
+            finally:
+                os.close(descriptor)
+        return
+
+    raise RuntimeError(f"Re-embedding locks are unsupported for {bind.dialect.name}")
 
 
 def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 150) -> list[str]:
@@ -79,6 +264,33 @@ def reciprocal_rank_fusion(
     return sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:limit]
 
 
+def _model_name() -> str:
+    from si.models import embedding_dimensions, embedding_model
+
+    model = embedding_model()
+    if model == "local-hash":
+        return model
+    dimensions = embedding_dimensions()
+    # Older identities truncated at 160 characters; do not adopt ambiguous legacy vectors.
+    if len(model) >= 160:
+        model = f"sha256:{hashlib.sha256(model.encode('utf-8')).hexdigest()}"
+    return f"{model}:dimensions={dimensions or 'native'}"
+
+
+def stale_condition() -> Any:
+    """Matches chunks that searches by meaning skip because another model embedded them."""
+    from si.db import Chunk
+    from si.models import embedding_dimensions
+
+    dimensions = embedding_dimensions()
+    model = _model_name()
+    stale = and_(Chunk.embedding_model.is_not(None), Chunk.embedding_model != model)
+    stale = or_(stale, Chunk.embedding_model.is_(None))
+    if dimensions is not None:
+        stale = or_(stale, Chunk.embedding_dimensions != dimensions)
+    return stale
+
+
 class RAGService:
     def __init__(
         self,
@@ -109,7 +321,7 @@ class RAGService:
         if not getattr(self.gateway, "records_embedding_spans", False):
             self._span(
                 project_id, "embedding", "rag_embedding", started,
-                {"count": len(texts)}, {"dimensions": 64, "count": len(vectors)},
+                {"count": len(texts)}, {"dimensions": len(vectors[0]) if vectors else 0, "count": len(vectors)},
             )
         return vectors
 
@@ -148,6 +360,9 @@ class RAGService:
             for piece, vector in zip(batch, vectors, strict=True):
                 self._validate_vector(vector)
                 embedded.append((piece, vector))
+        if len({len(vector) for _, vector in embedded}) > 1:
+            raise ValueError("Embedding lengths differ within the document")
+        model = _model_name()
         document = Document(
             project_id=project_id, collection_id=collection_id, name=name or filename,
             source=source, bytes=len(data), chunks=len(embedded),
@@ -162,6 +377,8 @@ class RAGService:
                 document_id=document.id,
                 text=piece,
                 embedding=vector,
+                embedding_dimensions=len(vector),
+                embedding_model=model,
             )
             for piece, vector in embedded
         )
@@ -198,8 +415,45 @@ class RAGService:
 
     @staticmethod
     def _validate_vector(vector: list[float]) -> None:
-        if len(vector) != 64 or not all(math.isfinite(value) for value in vector):
-            raise ValueError("Expected a finite 64-dimensional embedding")
+        from si.models import embedding_dimensions
+
+        expected = embedding_dimensions()
+        if (not vector or (expected and len(vector) != expected)
+                or not all(math.isfinite(value) for value in vector)):
+            raise ValueError(f"Expected a finite {expected or 'non-empty'}"
+                             f"{'-dimensional' if expected else ''} embedding")
+
+    async def reembed(self, project_id: str, collection_id: str, limit: int = 256) -> int:
+        """Embed up to `limit` stale chunks again from their stored text; returns how many.
+
+        Each batch commits on its own, so an interrupted run continues where it stopped.
+        """
+        from si.db import Chunk
+
+        async with _reembed_lock(self.session, project_id, collection_id):
+            self._collections(project_id, [collection_id])
+            done = 0
+            while done < limit:
+                rows = self.session.execute(
+                    select(Chunk.id, Chunk.text)
+                    .where(Chunk.project_id == project_id, Chunk.collection_id == collection_id,
+                           stale_condition())
+                    .order_by(Chunk.id).limit(min(64, limit - done))
+                ).all()
+                if not rows:
+                    break
+                vectors = await self._embed(project_id, [row.text for row in rows])
+                if len(vectors) != len(rows):
+                    raise ValueError("Embedding count does not match input")
+                for vector in vectors:
+                    self._validate_vector(vector)
+                for row, vector in zip(rows, vectors, strict=True):
+                    self.session.execute(update(Chunk).where(Chunk.id == row.id).values(
+                        embedding=vector, embedding_dimensions=len(vector),
+                        embedding_model=_model_name()))
+                self.session.commit()
+                done += len(rows)
+            return done
 
     def _document_names(self, document_ids: set[Any]) -> dict[Any, str]:
         from si.db import Document
@@ -234,6 +488,11 @@ class RAGService:
         vector = vectors[0]
         self._validate_vector(vector)
         candidates = max(limit * 4, 20)
+        # Vectors of different models are not comparable. Skipped chunks are still found by
+        # keyword until they are re-embedded.
+        current_model = _model_name()
+        model_matches = Chunk.embedding_model == current_model
+        comparable = and_(Chunk.embedding_dimensions == len(vector), model_matches)
         if self.session.get_bind().dialect.name == "postgresql":
             from pgvector.sqlalchemy import Vector
             # Separate indexed rankings; combine with RRF rather than adding
@@ -243,11 +502,11 @@ class RAGService:
                 .where(
                     Chunk.project_id == project_id,
                     Chunk.collection_id.in_(collection_ids),
+                    comparable,
                 )
-                .order_by(cast(Chunk.embedding, Vector(64)).cosine_distance(vector))
+                .order_by(cast(Chunk.embedding, Vector(len(vector))).cosine_distance(vector))
                 .limit(candidates)
             ).all()
-            from sqlalchemy import func
 
             tsquery = func.plainto_tsquery("english", query)
             document = func.to_tsvector("english", Chunk.text)
@@ -287,7 +546,10 @@ class RAGService:
             def lexical_score(row: Any) -> int:
                 return sum(row.text.lower().count(term) for term in terms)
 
-            semantic = sorted(rows, key=cosine, reverse=True)[:candidates]
+            semantic = sorted((
+                row for row in rows if row.embedding_dimensions == len(vector)
+                and row.embedding_model == current_model
+            ), key=cosine, reverse=True)[:candidates]
             lexical = sorted(
                 (row for row in rows if lexical_score(row)), key=lexical_score, reverse=True
             )[:candidates]

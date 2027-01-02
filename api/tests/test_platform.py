@@ -17,10 +17,12 @@ from si.db import (
     AnnotationItem,
     APIKey,
     Feedback,
+    OnlineEvalClaim,
     OnlineEvalRule,
     Run,
     Span,
     Webhook,
+    WebhookDelivery,
     now,
 )
 from si.retention import _purge_runs
@@ -59,6 +61,11 @@ def deliveries(monkeypatch):
     monkeypatch.setattr(events, "safe_fetch", fetch)
     monkeypatch.setenv("HTTP_ALLOWED_HOSTS", "hooks.example,fail.example,large.example")
     return sent
+
+
+def send_due(database):
+    """Do what the worker's delivery job does."""
+    return asyncio.run(events.deliver_due(database))
 
 
 def run_once(client, agent=None, text="hi"):
@@ -163,6 +170,8 @@ def test_prompt_experiments_assign_deterministically(client):
     experiment = client.post("/v1/experiments", json=body)
     assert experiment.status_code == 201, experiment.text
     experiment = experiment.json()
+    assert [item["id"] for item in client.get("/v1/experiments").json()] == [experiment["id"]]
+    assert client.get(f"/v1/experiments/{experiment['id']}").json()["variants"] == experiment["variants"]
     render = f"/v1/experiments/{experiment['id']}/render"
 
     seen = {}
@@ -184,6 +193,10 @@ def test_prompt_experiments_assign_deterministically(client):
     by_name = {item["name"]: item for item in results["variants"]}
     assert sum(item["exposures"] for item in by_name.values()) == 16
     assert by_name["treatment"]["average_score"] == 1 and by_name["control"]["average_score"] == 0
+    # Sixteen subjects are too few, however large the difference.
+    assert results["significance"]["status"] == "insufficient_data"
+    assert results["significance"]["winner"] is None
+    assert "Welch" in results["significance"]["method"]
     assert client.get(f"/v1/experiments/{experiment['id']}/results", headers=OTHER).status_code == 404
 
     assert client.patch(f"/v1/experiments/{experiment['id']}", json={"status": "stopped"}).json()["status"] == "stopped"
@@ -233,6 +246,49 @@ def test_online_evaluation_scores_live_runs(client, database, queued):
         assert session.scalar(select(func.count()).select_from(OnlineEvalRule)) == 0
 
 
+def test_online_evaluation_followup_is_retained_when_enqueue_fails(client, database, monkeypatch):
+    agent = client.post("/v1/agents", json={"name": "Score"}).json()
+    client.post("/v1/online-evals", json={
+        "agent_id": agent["id"], "name": "Score", "scorer": "contains", "expected": "yes"})
+    with database() as session:
+        run = Run(project_id="test-one", agent_id=agent["id"], input="hello",
+                  status="completed", output="done")
+        session.add(run)
+        session.commit()
+        run_id = run.id
+
+    async def unavailable(*args):
+        raise OSError("Redis is unavailable")
+
+    monkeypatch.setattr(events, "enqueue", unavailable)
+    with database() as session:
+        asyncio.run(events.run_finished(session, session.get(Run, run_id)))
+        stored = session.get(Run, run_id)
+        assert stored.followup_processed is False
+        assert stored.followup_attempted_at is not None
+        assert session.scalar(select(func.count()).select_from(WebhookDelivery)) == 0
+
+
+def test_process_run_waits_for_an_overlapping_online_evaluation(client, database, monkeypatch):
+    agent, run = run_once(client)
+    rule = client.post("/v1/online-evals", json={
+        "agent_id": agent["id"], "name": "Score", "scorer": "contains", "expected": "yes"
+    }).json()
+    client.post("/v1/webhooks", json={
+        "url": "https://hooks.example/si", "events": ["run.completed"]})
+    with database() as session:
+        session.add(OnlineEvalClaim(rule_id=rule["id"], run_id=run["id"], token="other"))
+        session.commit()
+
+    async def skipped(session, result, redis=None, *, progress=None):
+        return []
+
+    monkeypatch.setattr(events, "online_evaluate", skipped)
+    with database() as session:
+        asyncio.run(events.process_run(session, run["id"]))
+        assert session.scalar(select(func.count()).select_from(WebhookDelivery)) == 0
+
+
 def test_online_sampling_is_deterministic():
     decisions = [events.sampled("rule", f"run-{index}", 0.3) for index in range(2000)]
     assert decisions == [events.sampled("rule", f"run-{index}", 0.3) for index in range(2000)]
@@ -241,7 +297,8 @@ def test_online_sampling_is_deterministic():
     assert all(events.sampled("rule", f"run-{index}", 1) for index in range(100))
 
 
-def test_webhooks_are_admin_only_signed_and_delivered(client, database, deliveries, queued):
+def test_webhooks_are_admin_only_signed_and_delivered(
+        client, database, deliveries, queued, monkeypatch):
     assert client.get("/v1/webhooks", headers=DEVELOPER).status_code == 403
     body = {"url": "https://hooks.example/si", "events": ["run.completed", "run.completed"]}
     assert client.post("/v1/webhooks", json=body, headers=DEVELOPER).status_code == 403
@@ -255,7 +312,13 @@ def test_webhooks_are_admin_only_signed_and_delivered(client, database, deliveri
     assert all("secret" not in item for item in client.get("/v1/webhooks").json())
     assert client.get("/v1/webhooks", headers=OTHER).json() == []
 
+    attempt = events.attempt_delivery
+    async def concurrent_delivery(factory, delivery_id, *, reserved=False):
+        assert await events.deliver_due(database) == 0
+        return await attempt(factory, delivery_id, reserved=reserved)
+    monkeypatch.setattr(events, "attempt_delivery", concurrent_delivery)
     tested = client.post(f"/v1/webhooks/{hook['id']}/test").json()
+    monkeypatch.setattr(events, "attempt_delivery", attempt)
     assert tested == {"delivered": True, "status": 200, "error": None}
     sent = deliveries[-1]
     headers = sent["headers"]
@@ -267,6 +330,10 @@ def test_webhooks_are_admin_only_signed_and_delivered(client, database, deliveri
     assert queued == [("process_run", run["id"])]
     with database() as session:
         asyncio.run(events.process_run(session, run["id"]))
+        # The job may run twice, for example after a worker crash; the event is stored once.
+        asyncio.run(events.process_run(session, run["id"]))
+    assert ("deliver_webhooks",) in queued
+    assert send_due(database) == 1
     payload = json.loads(deliveries[-1]["content"])
     assert payload["event"] == "run.completed" and payload["data"]["run_id"] == run["id"]
     assert payload["data"]["agent_id"] == agent["id"]
@@ -282,6 +349,38 @@ def test_webhooks_are_admin_only_signed_and_delivered(client, database, deliveri
     assert client.delete(f"/v1/webhooks/{hook['id']}").status_code == 204
 
 
+async def test_worker_does_not_overlap_webhook_delivery_loops(monkeypatch):
+    from worker.main import deliver_webhooks
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Redis:
+        token = None
+
+        async def set(self, key, token, *, ex, nx):
+            if self.token is not None:
+                return None
+            self.token = token
+            return True
+
+        async def eval(self, script, count, key, token):
+            if self.token == token:
+                self.token = None
+
+    async def blocked(factory):
+        entered.set()
+        await release.wait()
+        return 1
+
+    monkeypatch.setattr(events, "deliver_due", blocked)
+    redis = Redis()
+    first = asyncio.create_task(deliver_webhooks({"redis": redis}))
+    await entered.wait()
+    assert await deliver_webhooks({"redis": redis}) == 0
+    release.set()
+    assert await first == 1
+
+
 def test_failed_runs_and_evals_emit_events(client, database, deliveries, queued):
     client.post("/v1/webhooks", json={"url": "https://hooks.example/", "events": ["*"]})
     with database() as session:
@@ -291,13 +390,16 @@ def test_failed_runs_and_evals_emit_events(client, database, deliveries, queued)
         session.commit()
         asyncio.run(events.run_finished(session, run))
         asyncio.run(events.process_run(session, run.id))
-    assert ("process_run", run.id) in queued
+    assert queued == []
+    assert send_due(database) == 1
     assert json.loads(deliveries[-1]["content"])["event"] == "run.failed"
     client.post("/v1/prompts", json={"name": "echo", "template": "{input}"})
     evaluation = client.post("/v1/evals", json={"dataset": [{"input": "x", "expected": "x"}],
                                                 "prompt_name": "echo", "scorer": "exact_match"})
     assert evaluation.status_code == 201
-    assert queued[-1][0:3] == ("deliver_event", "test-one", "eval.completed")
+    assert queued[-1] == ("deliver_webhooks",)
+    assert send_due(database) == 1
+    assert json.loads(deliveries[-1]["content"])["event"] == "eval.completed"
 
 
 def test_alerts_measure_fire_and_cool_down(client, database, deliveries, queued):
@@ -322,8 +424,9 @@ def test_alerts_measure_fire_and_cool_down(client, database, deliveries, queued)
         session.commit()
     fired = client.post(check).json()
     assert fired["fired"] is True and fired["value"] == 0.5
-    assert queued[-1][0:3] == ("deliver_event", "test-one", "alert.triggered")
-    assert queued[-1][3]["value"] == 0.5
+    assert queued[-1] == ("deliver_webhooks",)
+    assert send_due(database) == 1
+    assert json.loads(deliveries[-1]["content"])["data"]["value"] == 0.5
     # Within the cooldown it does not fire again.
     assert client.post(check).json()["fired"] is False
     with database() as session:
@@ -331,6 +434,7 @@ def test_alerts_measure_fire_and_cool_down(client, database, deliveries, queued)
         stored.last_triggered_at = now() - timedelta(hours=2)
         session.commit()
         assert asyncio.run(events.check_alerts(session)) == 1
+    assert send_due(database) == 1
     assert json.loads(deliveries[-1]["content"])["event"] == "alert.triggered"
 
     cost = client.post("/v1/alerts", json={"name": "Spend", "metric": "cost", "threshold": 1}).json()

@@ -30,18 +30,33 @@ from starlette.concurrency import run_in_threadpool
 from starlette.types import Scope
 
 from alembic import command
-from si import events, otel, sso
+from si import (
+    automation,
+    bundle,
+    events,
+    members,
+    otel,
+    otel_ingest,
+    releases,
+    responses,
+    sso,
+    stats,
+)
 from si.auth import audit, bootstrap, hash_key, issue_key, require_admin, require_key
 from si.browser import BrowserClient, BrowserError, BrowserSessionNotFound
 from si.browser import parse_actions as parse_browser_actions
 from si.config import settings
 from si.db import (
     Agent,
+    AgentLabel,
+    AgentRelease,
     AlertRule,
     AnnotationItem,
     AnnotationQueue,
     APIKey,
     Audit,
+    AutomationMatch,
+    AutomationRule,
     Chunk,
     Collection,
     Dataset,
@@ -51,6 +66,7 @@ from si.db import (
     Experiment,
     ExperimentExposure,
     Feedback,
+    Membership,
     Memory,
     OnlineEvalClaim,
     OnlineEvalRule,
@@ -59,7 +75,9 @@ from si.db import (
     PromptVersion,
     Run,
     Span,
+    User,
     Webhook,
+    WebhookDelivery,
     engine,
     get_session,
     new_id,
@@ -71,12 +89,15 @@ from si.quotas import usage as quota_usage
 from si.schemas import (
     AgentCreate,
     AgentPatch,
+    AgentReleaseCreate,
     AlertCreate,
     AlertPatch,
     AnnotationEnqueue,
     AnnotationQueueCreate,
     AnnotationSubmit,
     Approval,
+    AutomationCreate,
+    AutomationPatch,
     BrowserActions,
     BrowserSessionCreate,
     CollectionCreate,
@@ -91,9 +112,12 @@ from si.schemas import (
     ExposureOutcome,
     FeedbackCreate,
     KeyCreate,
+    MemberCreate,
+    MemberPatch,
     MemoryCreate,
     OnlineEvalCreate,
     OnlineEvalPatch,
+    PairwiseCreate,
     PromptCreate,
     PromptLabelSet,
     Render,
@@ -172,7 +196,9 @@ def owned(session: Session, model: Any, identity: str, project_id: str):
     return obj
 
 
-INTERNAL_COLUMNS = frozenset({"claim_id"})
+INTERNAL_COLUMNS = frozenset({
+    "claim_id", "lease_expires_at", "followup_processed", "followup_attempted_at",
+})
 
 
 def serialize(obj: Any) -> dict[str, Any]:
@@ -217,8 +243,14 @@ def keys(session: DB, key: Admin):
 def create_key(body: KeyCreate, session: DB, key: Admin):
     raw = issue_key()
     expires_at = now() + timedelta(days=body.expires_in_days) if body.expires_in_days else None
+    role: str = body.role
+    if body.user_id:
+        member = members.lock_membership(session, key.project_id, body.user_id)
+        if member is None or not member.active:
+            raise HTTPException(404, "Member not found")
+        role = member.role
     item = APIKey(project_id=key.project_id, key_hash=hash_key(raw), name=body.name,
-                  role=body.role, expires_at=expires_at)
+                  role=role, expires_at=expires_at, user_id=body.user_id)
     session.add(item)
     session.flush()
     audit(session, key, "api_key.create", item.id)
@@ -235,11 +267,101 @@ def revoke_key(key_id: str, session: DB, key: Admin):
     session.commit()
 
 
-@app.get("/v1/me")
+# Members: people with a role in this project. Their keys follow the membership.
+
+def member_view(member: Membership, user: User) -> dict[str, Any]:
+    return {**serialize(member), "email": user.email}
+
+
+@app.get("/v1/members", responses=responses.returns(list[responses.Member]))
+def list_members(session: DB, key: Admin):
+    rows = session.execute(select(Membership, User).join(User, User.id == Membership.user_id)
+                           .where(Membership.project_id == key.project_id).order_by(User.email))
+    return [member_view(member, user) for member, user in rows]
+
+
+@app.post("/v1/members", status_code=201, responses=responses.returns(responses.Member, 201))
+def add_member(body: MemberCreate, session: DB, key: Admin):
+    """Add a person, or restore a removed one. Their earlier keys stay revoked."""
+    user = members.ensure_user(session, body.email)
+    member = members.set_member(session, key.project_id, user, body.role)
+    session.flush()
+    audit(session, key, "member.add", member.id)
+    session.commit()
+    return member_view(member, user)
+
+
+@app.patch("/v1/members/{member_id}", responses=responses.returns(responses.Member))
+def update_member(member_id: str, body: MemberPatch, session: DB, key: Admin):
+    member = owned(session, Membership, member_id, key.project_id)
+    member = members.lock_membership(session, key.project_id, member.user_id)
+    if member is None:
+        raise HTTPException(404, "Resource not found")
+    if not member.active:
+        raise HTTPException(409, "This member was removed; add them again first")
+    user = session.get_one(User, member.user_id)
+    member = members.set_member(session, key.project_id, user, body.role)
+    audit(session, key, "member.update", member.id)
+    session.commit()
+    return member_view(member, user)
+
+
+@app.delete("/v1/members/{member_id}", status_code=204)
+def delete_member(member_id: str, session: DB, key: Admin):
+    """Remove a person and revoke every key they hold in this project."""
+    member = owned(session, Membership, member_id, key.project_id)
+    members.remove_member(session, member)
+    audit(session, key, "member.remove", member.id)
+    session.commit()
+
+
+# A portable copy of the project's definitions, without keys, secrets or documents.
+
+@app.get("/v1/project/export", responses=responses.returns(bundle.Bundle))
+def export_project(session: DB, key: Admin):
+    result = bundle.export_snapshot(session, key.project_id)
+    audit(session, key, "project.export", key.project_id)
+    session.commit()
+    return result
+
+
+@app.post("/v1/project/import", responses=responses.returns(responses.BundleImport))
+def import_project(body: bundle.Bundle, session: DB, key: Admin,
+                   on_conflict: Literal["fail", "skip"] = "fail", dry_run: bool = False):
+    """Create everything in the bundle, or nothing. ``skip`` keeps existing same-named items."""
+    for agent in body.agents:
+        for tools in (agent.config.tools, *(release.config.tools for release in agent.releases)):
+            check_tools(tools)
+    # Serialize with prompt versioning and other imports.
+    session.execute(select(Project).where(Project.id == key.project_id)
+                    .with_for_update(key_share=True))
+    try:
+        result = bundle.load(session, key.project_id, body, skip=on_conflict == "skip")
+    except bundle.Conflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if dry_run:
+        session.rollback()
+        return {"dry_run": True, **result}
+    audit(session, key, "project.import", key.project_id)
+    session.commit()
+    return {"dry_run": False, **result}
+
+
+@app.get("/v1/me", responses=responses.returns(responses.Profile))
 def me(session: DB, key: Key):
     project = session.get(Project, key.project_id)
+    user = session.get(User, key.user_id) if key.user_id else None
+    memberships = [member for member in members.projects(session, user.id)
+                   if member.project_id == key.project_id] if user else []
+    names = {row.id: row.name for row in session.execute(select(Project.id, Project.name).where(
+        Project.id.in_([member.project_id for member in memberships])))}
     return {"id": key.id, "name": key.name, "role": key.role, "project_id": key.project_id,
             "project_name": project.name if project else None,
+            "user": {"id": user.id, "email": user.email} if user else None,
+            "projects": [{"id": member.project_id, "name": names[member.project_id],
+                          "role": member.role} for member in memberships],
             "expires_at": jsonable_encoder(key.expires_at)}
 
 
@@ -291,7 +413,8 @@ def models(key: Key):
         for model in Gateway().list_models() if model["available"]]}
 
 
-@app.post("/v1/chat/completions")
+@app.post("/v1/chat/completions",
+          responses=responses.returns(responses.ChatCompletion), openapi_extra=dict(responses.CHAT_REQUEST))
 async def chat(request: Request, session: DB, key: Key, redis: RedisDep):
     from si.guardrails import GuardrailError, Guardrails
     from si.models import ChatRequest, Gateway
@@ -441,19 +564,28 @@ def collection_detail(session: Session, item: Collection) -> dict[str, Any]:
     def count(model: Any) -> int:
         return session.scalar(
             select(func.count()).select_from(model).where(model.collection_id == item.id)) or 0
-    return {**serialize(item), "chunks": count(Chunk), "documents": count(Document)}
+    from si.rag import stale_condition
+    stale = session.scalar(select(func.count()).select_from(Chunk).where(
+        Chunk.collection_id == item.id, stale_condition())) or 0
+    return {**serialize(item), "chunks": count(Chunk), "documents": count(Document),
+            "stale_chunks": stale}
 
 
-@app.get("/v1/collections")
+@app.get("/v1/collections", responses=responses.returns(list[responses.CollectionDetail]))
 def collections(session: DB, key: Key):
     chunks = counts_by_collection(session, Chunk, key.project_id)
     documents = counts_by_collection(session, Document, key.project_id)
-    return [{**item, "chunks": chunks.get(item["id"], 0),
+    from si.rag import stale_condition
+    stale = {collection: count for collection, count in session.execute(
+        select(Chunk.collection_id, func.count()).where(
+            Chunk.project_id == key.project_id, stale_condition()).group_by(Chunk.collection_id))}
+    return [{**item, "stale_chunks": stale.get(item["id"], 0), "chunks": chunks.get(item["id"], 0),
              "documents": documents.get(item["id"], 0)}
             for item in list_owned(session, Collection, key.project_id)]
 
 
-@app.post("/v1/collections", status_code=201)
+@app.post("/v1/collections", status_code=201,
+          responses=responses.returns(responses.Collection, 201))
 def create_collection(body: CollectionCreate, session: DB, key: Key):
     item = Collection(project_id=key.project_id, **body.model_dump())
     session.add(item)
@@ -463,12 +595,13 @@ def create_collection(body: CollectionCreate, session: DB, key: Key):
     return serialize(item)
 
 
-@app.get("/v1/collections/{collection_id}")
+@app.get("/v1/collections/{collection_id}", responses=responses.returns(responses.CollectionDetail))
 def get_collection(collection_id: str, session: DB, key: Key):
     return collection_detail(session, owned(session, Collection, collection_id, key.project_id))
 
 
-@app.patch("/v1/collections/{collection_id}")
+@app.patch("/v1/collections/{collection_id}",
+           responses=responses.returns(responses.CollectionDetail))
 def update_collection(collection_id: str, body: CollectionUpdate, session: DB, key: Key):
     item = owned(session, Collection, collection_id, key.project_id)
     item.name = body.name
@@ -479,6 +612,8 @@ def update_collection(collection_id: str, body: CollectionUpdate, session: DB, k
 
 @app.delete("/v1/collections/{collection_id}", status_code=204)
 def delete_collection(collection_id: str, session: DB, key: Key):
+    from si.agents import ACTIVE_RUN_STATUSES
+
     item = session.scalar(select(Collection).where(
         Collection.id == collection_id, Collection.project_id == key.project_id
     ).with_for_update())
@@ -489,6 +624,21 @@ def delete_collection(collection_id: str, session: DB, key: Key):
         if item.id in (agent.collection_ids or []))
     if users:
         raise HTTPException(409, "Collection is used by agents: " + ", ".join(users[:10]))
+    if labelled := releases.labelled_users(session, key.project_id, item.id):
+        raise HTTPException(
+            409, "Collection is used by labelled agent releases: " + ", ".join(labelled[:10]))
+    pinned = session.execute(
+        select(Agent.name, AgentRelease.config)
+        .join(AgentRelease, AgentRelease.agent_id == Agent.id)
+        .join(Run, (Run.agent_id == AgentRelease.agent_id)
+              & (Run.release_version == AgentRelease.version))
+        .where(Agent.project_id == key.project_id, Run.status.in_(ACTIVE_RUN_STATUSES))
+    )
+    run_users = sorted({name for name, config in pinned
+                        if item.id in ((config or {}).get("collection_ids") or [])})
+    if run_users:
+        raise HTTPException(
+            409, "Collection is used by active runs of: " + ", ".join(run_users[:10]))
     # Chunks reference documents, which reference the collection.
     session.execute(delete(Chunk).where(Chunk.collection_id == item.id))
     session.execute(delete(Document).where(Document.collection_id == item.id))
@@ -497,7 +647,33 @@ def delete_collection(collection_id: str, session: DB, key: Key):
     session.commit()
 
 
-@app.get("/v1/collections/{collection_id}/documents")
+@app.post("/v1/collections/{collection_id}/reembed",
+          responses=responses.returns(responses.Reembedded))
+async def reembed_collection(
+    collection_id: str, session: DB, key: Key, redis: RedisDep,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 256,
+):
+    """Embed chunks of another model again; repeat until ``remaining`` is 0."""
+    from si.agents.runtime import ProjectGateway
+    from si.rag import RAGService, stale_condition
+    owned(session, Collection, collection_id, key.project_id)
+    # Release the validation snapshot and pooled connection before waiting on the lock.
+    session.commit()
+    try:
+        done = await RAGService(session, ProjectGateway(session, key.project_id, redis)).reembed(
+            key.project_id, collection_id, limit)
+    except ValueError as exc:
+        status = 404 if str(exc) == "Collection not found in project" else 422
+        raise HTTPException(status, str(exc)) from exc
+    remaining = session.scalar(select(func.count()).select_from(Chunk).where(
+        Chunk.collection_id == collection_id, stale_condition())) or 0
+    audit(session, key, "collection.reembed", collection_id)
+    session.commit()
+    return {"reembedded": done, "remaining": remaining}
+
+
+@app.get("/v1/collections/{collection_id}/documents",
+         responses=responses.returns(list[responses.Document]))
 def documents(collection_id: str, session: DB, key: Key):
     item = owned(session, Collection, collection_id, key.project_id)
     return [serialize(document) for document in session.scalars(
@@ -505,7 +681,8 @@ def documents(collection_id: str, session: DB, key: Key):
         .order_by(Document.created_at.desc(), Document.id.desc()))]
 
 
-@app.post("/v1/collections/{collection_id}/documents")
+@app.post("/v1/collections/{collection_id}/documents",
+          responses=responses.returns(responses.Ingested))
 async def ingest_document(collection_id: str, file: UploadFile, session: DB, key: Key, redis: RedisDep):
     from si.agents.runtime import ProjectGateway
     from si.rag import RAGService
@@ -567,12 +744,12 @@ async def search_collection(collection_id: str, body: Search, session: DB, key: 
     return result
 
 
-@app.get("/v1/agents")
+@app.get("/v1/agents", responses=responses.returns(list[responses.Agent]))
 def agents(session: DB, key: Key):
     return list_owned(session, Agent, key.project_id)
 
 
-@app.get("/v1/agents/{agent_id}")
+@app.get("/v1/agents/{agent_id}", responses=responses.returns(responses.Agent))
 def get_agent(agent_id: str, session: DB, key: Key):
     return serialize(owned(session, Agent, agent_id, key.project_id))
 
@@ -588,6 +765,11 @@ def delete_agent(agent_id: str, session: DB, key: Key):
         Run.agent_id == item.id, Run.status.in_(ACTIVE_RUN_STATUSES)))
     if active:
         raise HTTPException(409, f"Agent has {active} active run(s); cancel them first")
+    pending = session.scalar(select(func.count()).select_from(Run).where(
+        Run.agent_id == item.id, Run.status.in_(("completed", "failed", "interrupted")),
+        Run.followup_processed.is_(False)))
+    if pending:
+        raise HTTPException(409, f"Agent has {pending} run(s) with pending follow-ups")
     # Spans copy run transcripts, so they go with the runs they describe.
     session.execute(delete(Span).where(
         Span.project_id == key.project_id,
@@ -601,6 +783,16 @@ def delete_agent(agent_id: str, session: DB, key: Key):
             OnlineEvalRule.agent_id == item.id)),
         OnlineEvalClaim.run_id.in_(select(Run.id).where(Run.agent_id == item.id)))))
     session.execute(delete(OnlineEvalRule).where(OnlineEvalRule.agent_id == item.id))
+    session.execute(delete(AutomationMatch).where(or_(
+        AutomationMatch.rule_id.in_(select(AutomationRule.id).where(
+            AutomationRule.agent_id == item.id)),
+        AutomationMatch.run_id.in_(select(Run.id).where(Run.agent_id == item.id)))))
+    session.execute(delete(AutomationRule).where(AutomationRule.agent_id == item.id))
+    session.execute(delete(AgentLabel).where(AgentLabel.agent_id == item.id))
+    session.execute(delete(AgentRelease).where(AgentRelease.agent_id == item.id))
+    session.execute(delete(WebhookDelivery).where(
+        WebhookDelivery.run_id.in_(select(Run.id).where(Run.agent_id == item.id)),
+        WebhookDelivery.status == "delivered"))
     session.execute(delete(Run).where(Run.agent_id == item.id))
     session.delete(item)
     audit(session, key, "agent.delete", item.id)
@@ -717,15 +909,7 @@ def remember(body: MemoryCreate, session: DB, key: Key):
 
 
 def check_collections(session: Session, project_id: str, ids: list[str]):
-    if not ids:
-        return
-    found = set(session.scalars(
-        select(Collection.id)
-        .where(Collection.project_id == project_id, Collection.id.in_(set(ids)))
-        .order_by(Collection.id)
-        .with_for_update()
-    ))
-    if found != set(ids):
+    if not releases.lock_collections(session, project_id, ids):
         raise HTTPException(404, "Resource not found")
 
 
@@ -736,7 +920,7 @@ def check_tools(names: list[str]) -> None:
         raise HTTPException(422, "Unknown tools: " + ", ".join(unknown))
 
 
-@app.post("/v1/agents", status_code=201)
+@app.post("/v1/agents", status_code=201, responses=responses.returns(responses.Agent, 201))
 def create_agent(body: AgentCreate, session: DB, key: Key):
     check_collections(session, key.project_id, body.collection_ids)
     check_tools(body.tools)
@@ -748,9 +932,9 @@ def create_agent(body: AgentCreate, session: DB, key: Key):
     return serialize(item)
 
 
-@app.patch("/v1/agents/{agent_id}")
+@app.patch("/v1/agents/{agent_id}", responses=responses.returns(responses.Agent))
 def update_agent(agent_id: str, body: AgentPatch, session: DB, key: Key):
-    item = owned(session, Agent, agent_id, key.project_id)
+    item = lock_agent(session, agent_id, key.project_id)
     values = body.model_dump(exclude_unset=True)
     if any(value is None for value in values.values()):
         raise HTTPException(422, "Fields cannot be null")
@@ -763,6 +947,100 @@ def update_agent(agent_id: str, body: AgentPatch, session: DB, key: Key):
     return serialize(item)
 
 
+# Releases: frozen agent configurations, promoted and rolled back by moving a label.
+
+def lock_agent(session: Session, agent_id: str, project_id: str) -> Agent:
+    """Serialize version and label changes of one agent."""
+    agent = session.scalar(select(Agent).where(
+        Agent.id == agent_id, Agent.project_id == project_id).with_for_update())
+    if agent is None:
+        raise HTTPException(404, "Resource not found")
+    return agent
+
+
+def find_release(session: Session, agent_id: str, ref: str) -> AgentRelease:
+    release = releases.resolve(session, agent_id, ref)
+    if release is None:
+        raise HTTPException(404, "Agent release not found")
+    return release
+
+
+def release_views(session: Session, agent_id: str, items: list[AgentRelease]) -> list[dict[str, Any]]:
+    labels: dict[int, list[str]] = {}
+    for item in session.scalars(select(AgentLabel).where(
+            AgentLabel.agent_id == agent_id).order_by(AgentLabel.label)):
+        labels.setdefault(item.version, []).append(item.label)
+    return [{**serialize(item), "labels": labels.get(item.version, [])} for item in items]
+
+
+@app.get("/v1/agents/{agent_id}/releases",
+         responses=responses.returns(list[responses.AgentRelease]))
+def agent_releases(agent_id: str, session: DB, key: Key):
+    owned(session, Agent, agent_id, key.project_id)
+    return release_views(session, agent_id, list(session.scalars(select(AgentRelease).where(
+        AgentRelease.agent_id == agent_id).order_by(AgentRelease.version.desc()))))
+
+
+@app.post("/v1/agents/{agent_id}/releases", status_code=201,
+          responses=responses.returns(responses.AgentRelease, 201))
+def create_agent_release(agent_id: str, body: AgentReleaseCreate, session: DB, key: Key):
+    """Freeze the agent's current configuration as its next release."""
+    agent = lock_agent(session, agent_id, key.project_id)
+    version = session.scalar(select(func.max(AgentRelease.version)).where(
+        AgentRelease.agent_id == agent.id)) or 0
+    item = AgentRelease(project_id=key.project_id, agent_id=agent.id, version=version + 1,
+                        config=releases.config(agent), notes=body.notes)
+    session.add(item)
+    session.flush()
+    audit(session, key, "agent.release", item.id)
+    session.commit()
+    return {**serialize(item), "labels": []}
+
+
+@app.get("/v1/agents/{agent_id}/releases/{ref}",
+         responses=responses.returns(responses.AgentRelease))
+def get_agent_release(agent_id: str, ref: str, session: DB, key: Key):
+    owned(session, Agent, agent_id, key.project_id)
+    return release_views(session, agent_id, [find_release(session, agent_id, ref)])[0]
+
+
+@app.post("/v1/agents/{agent_id}/labels", responses=responses.returns(responses.AgentLabel))
+def set_agent_label(agent_id: str, body: PromptLabelSet, session: DB, key: Key):
+    """Point a label at a release; pointing it at an earlier one is a rollback."""
+    if body.label == "latest":
+        raise HTTPException(422, "\"latest\" always means the newest version")
+    agent = lock_agent(session, agent_id, key.project_id)
+    release = find_release(session, agent.id, str(body.version))
+    # The draft may have dropped a collection or tool that this release still needs.
+    check_collections(session, key.project_id, release.config["collection_ids"])
+    check_tools(release.config["tools"])
+    item = session.scalar(select(AgentLabel).where(
+        AgentLabel.agent_id == agent.id, AgentLabel.label == body.label))
+    if item is None:
+        item = AgentLabel(project_id=key.project_id, agent_id=agent.id, label=body.label,
+                          version=body.version)
+        session.add(item)
+    else:
+        item.version = body.version
+        item.updated_at = now()
+    session.flush()
+    audit(session, key, "agent.label", item.id)
+    session.commit()
+    return serialize(item)
+
+
+@app.delete("/v1/agents/{agent_id}/labels/{label}", status_code=204)
+def delete_agent_label(agent_id: str, label: str, session: DB, key: Key):
+    agent = lock_agent(session, agent_id, key.project_id)
+    item = session.scalar(select(AgentLabel).where(
+        AgentLabel.agent_id == agent.id, AgentLabel.label == label))
+    if item is None:
+        raise HTTPException(404, "Resource not found")
+    session.delete(item)
+    audit(session, key, "agent.unlabel", item.id)
+    session.commit()
+
+
 async def enqueue_run(run_id: str):
     try:
         await run_queue().enqueue_job("execute_agent", run_id, _job_id=f"run:{run_id}:{new_id()}")
@@ -770,7 +1048,8 @@ async def enqueue_run(run_id: str):
         raise HTTPException(503, "Worker queue unavailable; run remains queued for recovery") from exc
 
 
-@app.post("/v1/agents/{agent_id}/runs", status_code=201)
+@app.post("/v1/agents/{agent_id}/runs", status_code=201,
+          responses=responses.returns(responses.Run, 201))
 async def create_run(agent_id: str, body: RunCreate, session: DB, key: Key, redis: RedisDep):
     from si.agents import execute_run
     owned(session, Agent, agent_id, key.project_id)
@@ -781,7 +1060,14 @@ async def create_run(agent_id: str, body: RunCreate, session: DB, key: Key, redi
             raise HTTPException(422, "Browser session not found; open one first") from exc
         except BrowserError as exc:
             raise HTTPException(exc.status, exc.detail) from exc
-    run = Run(project_id=key.project_id, agent_id=agent_id, input=body.input,
+    # A label is resolved once, so moving it later does not change this run.
+    release = None
+    if body.release:
+        lock_agent(session, agent_id, key.project_id)
+        frozen = find_release(session, agent_id, body.release)
+        check_collections(session, key.project_id, frozen.config["collection_ids"])
+        release = frozen.version
+    run = Run(project_id=key.project_id, agent_id=agent_id, input=body.input, release_version=release,
               session_id=body.session_id, browser_session_id=body.browser_session_id)
     session.add(run)
     try:
@@ -804,7 +1090,7 @@ RUN_SUMMARY_COLUMNS = [column for column in Run.__table__.columns
                        if column.name not in {"messages", "events", *INTERNAL_COLUMNS}]
 
 
-@app.get("/v1/runs")
+@app.get("/v1/runs", responses=responses.returns(list[responses.RunSummary]))
 def runs(session: DB, key: Key, agent_id: str | None = None, status: RunStatus | None = None,
          session_id: str | None = None, limit: Annotated[int, Query(ge=1, le=200)] = 50):
     query = select(*RUN_SUMMARY_COLUMNS).where(Run.project_id == key.project_id)
@@ -819,12 +1105,12 @@ def runs(session: DB, key: Key, agent_id: str | None = None, status: RunStatus |
             for row in rows.mappings()]
 
 
-@app.get("/v1/runs/{run_id}")
+@app.get("/v1/runs/{run_id}", responses=responses.returns(responses.Run))
 def get_run(run_id: str, session: DB, key: Key):
     return serialize(owned(session, Run, run_id, key.project_id))
 
 
-@app.post("/v1/runs/{run_id}/cancel")
+@app.post("/v1/runs/{run_id}/cancel", responses=responses.returns(responses.Run))
 async def cancel(run_id: str, session: DB, key: Key):
     from si.agents import RunStateError, cancel_run, release_browser
     owned(session, Run, run_id, key.project_id)
@@ -839,7 +1125,7 @@ async def cancel(run_id: str, session: DB, key: Key):
     return serialize(run)
 
 
-@app.post("/v1/runs/{run_id}/resume")
+@app.post("/v1/runs/{run_id}/resume", responses=responses.returns(responses.Run))
 async def resume(run_id: str, session: DB, key: Key, redis: RedisDep,
                  body: RunResume | None = None):
     from si.agents import RunStateError, execute_run, resume_run
@@ -892,7 +1178,7 @@ async def run_events(run_id: str, session: DB, key: Key, request: Request):
     return StreamingResponse(events(), media_type="text/event-stream")
 
 
-@app.post("/v1/runs/{run_id}/approve")
+@app.post("/v1/runs/{run_id}/approve", responses=responses.returns(responses.Run))
 async def approve(run_id: str, body: Approval, session: DB, key: Key, redis: RedisDep):
     from si.agents import RunStateError, approve_run
     run = owned(session, Run, run_id, key.project_id)
@@ -908,7 +1194,8 @@ async def approve(run_id: str, body: Approval, session: DB, key: Key, redis: Red
     return serialize(run)
 
 
-@app.post("/v1/runs/{run_id}/feedback", status_code=201)
+@app.post("/v1/runs/{run_id}/feedback", status_code=201,
+          responses=responses.returns(responses.Feedback, 201))
 def create_feedback(run_id: str, body: FeedbackCreate, session: DB, key: Key):
     run = owned(session, Run, run_id, key.project_id)
     if run.status not in {"completed", "failed", "cancelled"}:
@@ -923,11 +1210,12 @@ def create_feedback(run_id: str, body: FeedbackCreate, session: DB, key: Key):
         session.rollback()
         raise HTTPException(404, "Resource not found") from exc
     audit(session, key, "feedback.create", item.id)
+    automation.apply(session, run, [body.score])
     session.commit()
     return serialize(item)
 
 
-@app.get("/v1/runs/{run_id}/feedback")
+@app.get("/v1/runs/{run_id}/feedback", responses=responses.returns(list[responses.Feedback]))
 def run_feedback(run_id: str, session: DB, key: Key):
     run = owned(session, Run, run_id, key.project_id)
     return [serialize(item) for item in session.scalars(
@@ -935,7 +1223,7 @@ def run_feedback(run_id: str, session: DB, key: Key):
         .order_by(Feedback.created_at.desc(), Feedback.id.desc()))]
 
 
-@app.get("/v1/feedback")
+@app.get("/v1/feedback", responses=responses.returns(list[responses.FeedbackWithRun]))
 def feedback(session: DB, key: Key, agent_id: str | None = None,
              limit: Annotated[int, Query(ge=1, le=500)] = 100):
     statement = (
@@ -1010,7 +1298,7 @@ def analytics(session: DB, key: Key, days: Annotated[int, Query(ge=1, le=365)] =
     }
 
 
-@app.get("/v1/traces")
+@app.get("/v1/traces", responses=responses.returns(list[responses.Span]))
 def traces(session: DB, key: Key, run_id: str | None = None,
            kind: Annotated[str | None, Query(max_length=50)] = None,
            before: Annotated[str | None, Query(max_length=36)] = None,
@@ -1060,13 +1348,13 @@ def resolve_prompt(session: Session, project_id: str, name: str, ref: str) -> Pr
     return item
 
 
-@app.get("/v1/prompts")
+@app.get("/v1/prompts", responses=responses.returns(list[responses.LabelledPrompt]))
 def prompts(session: DB, key: Key):
     return labelled(session, key.project_id, list(session.scalars(
         select(PromptVersion).where(PromptVersion.project_id == key.project_id))))
 
 
-@app.post("/v1/prompts", status_code=201)
+@app.post("/v1/prompts", status_code=201, responses=responses.returns(responses.PromptVersion, 201))
 def create_prompt(body: PromptCreate, session: DB, key: Key):
     # Lock the project to serialize version assignment across concurrent requests.
     from si.db import Project
@@ -1085,21 +1373,21 @@ def create_prompt(body: PromptCreate, session: DB, key: Key):
     return serialize(item)
 
 
-@app.get("/v1/prompts/{name}/versions")
+@app.get("/v1/prompts/{name}/versions", responses=responses.returns(list[responses.LabelledPrompt]))
 def prompt_versions(name: str, session: DB, key: Key):
     return labelled(session, key.project_id, list(session.scalars(select(PromptVersion).where(
         PromptVersion.project_id == key.project_id, PromptVersion.name == name
     ).order_by(PromptVersion.version))), name)
 
 
-@app.get("/v1/prompts/{name}/labels")
+@app.get("/v1/prompts/{name}/labels", responses=responses.returns(list[responses.PromptLabel]))
 def prompt_labels(name: str, session: DB, key: Key):
     return [serialize(item) for item in session.scalars(select(PromptLabel).where(
         PromptLabel.project_id == key.project_id, PromptLabel.name == name
     ).order_by(PromptLabel.label))]
 
 
-@app.post("/v1/prompts/{name}/labels")
+@app.post("/v1/prompts/{name}/labels", responses=responses.returns(responses.PromptLabel))
 def set_prompt_label(name: str, body: PromptLabelSet, session: DB, key: Key):
     if body.label == "latest":
         raise HTTPException(422, "\"latest\" always means the newest version")
@@ -1148,7 +1436,7 @@ def render_template(template: str, variables: dict[str, Any]) -> str:
         raise HTTPException(422, "Invalid template or missing variable") from exc
 
 
-@app.post("/v1/prompts/{name}/{version}/render")
+@app.post("/v1/prompts/{name}/{version}/render", responses=responses.returns(responses.Rendered))
 def render_prompt(name: str, version: Annotated[str, PathParam(max_length=50)], body: Render,
                   session: DB, key: Key):
     """Render a version number, ``latest``, or a label such as ``production``."""
@@ -1159,19 +1447,111 @@ def render_prompt(name: str, version: Annotated[str, PathParam(max_length=50)], 
     return {"name": name, "version": item.version, "rendered": rendered}
 
 
-@app.get("/v1/evals")
+def find_template(template: str | None, scorer: str | None) -> Any:
+    from si.evals.templates import TEMPLATES
+    if (template is None) == (scorer is None):
+        raise HTTPException(422, "Specify exactly one scorer or template")
+    if template is not None and template not in TEMPLATES:
+        raise HTTPException(422, "Unknown evaluator template: " + template)
+    return TEMPLATES[template] if template else None
+
+
+@app.get("/v1/evaluator-templates", responses=responses.returns(list[responses.EvaluatorTemplate]))
+def evaluator_templates(key: Key):
+    from si.evals.templates import catalogue
+    return catalogue()
+
+
+@app.get("/v1/evals", responses=responses.returns(list[responses.Eval]))
 def evals(session: DB, key: Key):
     return [serialize(item) for item in session.scalars(
         select(EvalRun).where(EvalRun.project_id == key.project_id)
         .order_by(EvalRun.created_at.desc().nulls_last(), EvalRun.id))]
 
 
-@app.get("/v1/evals/{eval_id}")
+@app.get("/v1/evals/{eval_id}", responses=responses.returns(responses.Eval))
 def get_eval(eval_id: str, session: DB, key: Key):
     return serialize(owned(session, EvalRun, eval_id, key.project_id))
 
 
-@app.post("/v1/evals", status_code=201)
+@app.get("/v1/evals/{eval_id}/compare/{baseline_id}",
+         responses=responses.returns(responses.EvalComparison))
+def compare_evals(eval_id: str, baseline_id: str, session: DB, key: Key):
+    """Per-case score changes from a baseline evaluation of the same cases."""
+    from si.evals.compare import regressions
+    candidate = owned(session, EvalRun, eval_id, key.project_id)
+    baseline = owned(session, EvalRun, baseline_id, key.project_id)
+    if {candidate.status, baseline.status} != {"completed"}:
+        raise HTTPException(409, "Both evaluations must be completed")
+    names = ("scorer", "template", "threshold")
+    if any(candidate.config.get(name) != baseline.config.get(name) for name in names):
+        raise HTTPException(422, "Both evaluations must use the same scorer and threshold")
+    if (candidate.config.get("scorer") == "llm_judge"
+            and candidate.config.get("model") != baseline.config.get("model")):
+        raise HTTPException(422, "Both llm_judge evaluations must use the same judge model")
+    try:
+        result = regressions(baseline.results, candidate.results)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {"eval_id": candidate.id, "baseline_id": baseline.id, "score": candidate.score,
+            "baseline_score": baseline.score, "delta": candidate.score - baseline.score, **result}
+
+
+@app.post("/v1/evals/{eval_id}/pairwise", status_code=201,
+          responses=responses.returns(responses.Eval, 201))
+async def pairwise_eval(eval_id: str, body: PairwiseCreate, session: DB, key: Key, redis: RedisDep):
+    """Have a model pick the better answer per case; makes two model calls per case."""
+    from si.agents.runtime import ProjectGateway
+    from si.evals.compare import DEFAULT_CRITERIA, pairs, pairwise
+    candidate = owned(session, EvalRun, eval_id, key.project_id)
+    baseline = owned(session, EvalRun, body.baseline_id, key.project_id)
+    if {candidate.status, baseline.status} != {"completed"}:
+        raise HTTPException(409, "Both evaluations must be completed")
+    try:
+        cases = pairs(baseline.results, candidate.results)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    criteria = body.criteria or DEFAULT_CRITERIA
+    config = {"scorer": "pairwise", "model": body.model, "criteria": criteria,
+              "candidate_id": candidate.id, "baseline_id": baseline.id, "cases": len(cases)}
+    item = EvalRun(project_id=key.project_id, status="running", results=[], score=0, config=config)
+    session.add(item)
+    audit(session, key, "eval.pairwise", candidate.id)
+    session.commit()
+    gateway = ProjectGateway(session, key.project_id, redis)
+    points = {"candidate": 1.0, "tie": 0.5, "baseline": 0.0}
+    results: list[dict[str, Any]] = []
+    for before, after in cases:
+        result: dict[str, Any] = {"index": after["index"], "input": after["input"]}
+        try:
+            if "output" not in before or "output" not in after:
+                raise ValueError("One evaluation has no answer for this case")
+            winner, reasons = await pairwise(gateway, body.model, criteria, after["input"],
+                                             before["output"], after["output"])
+            result.update(winner=winner, reasons=reasons, score=points[winner],
+                          passed=winner != "baseline")
+        except Exception as exc:  # noqa: BLE001 - a failing case is recorded, not fatal
+            session.rollback()
+            result.update(score=0.0, passed=False, error=str(exc)[:2000])
+        results.append(result)
+        item.results = list(results)
+        session.commit()
+    judged = [result for result in results if "winner" in result]
+    # Failed judgements say nothing about either answer, so they do not count as losses.
+    item.score = sum(result["score"] for result in judged) / len(judged) if judged else 0
+    item.config = {**config, "judged": len(judged), **{
+        f"{side}_wins" if side != "tie" else "ties":
+        sum(result["winner"] == side for result in judged) for side in points}}
+    item.status = "completed" if judged else "failed"
+    queued = events.queue_event(session, key.project_id, "eval.completed", {
+        "eval_id": item.id, "score": item.score, "status": item.status, "config": item.config})
+    session.commit()
+    if queued:
+        await events.nudge()
+    return serialize(item)
+
+
+@app.post("/v1/evals", status_code=201, responses=responses.returns(responses.Eval, 201))
 async def create_eval(body: EvalCreate, session: DB, key: Key, redis: RedisDep):
     from si.evals import evaluate
     if bool(body.agent_id) == bool(body.prompt_name):
@@ -1182,12 +1562,23 @@ async def create_eval(body: EvalCreate, session: DB, key: Key, redis: RedisDep):
         raise HTTPException(422, "Specify prompt_version or prompt_label, not both")
     if body.prompt_label and not body.prompt_name:
         raise HTTPException(422, "Prompt label requires prompt name")
+    template = find_template(body.template, body.scorer)
+    if template and template.uses_context and not body.agent_id:
+        raise HTTPException(422, "This evaluator needs an agent that retrieves context")
+    if body.agent_release and not body.agent_id:
+        raise HTTPException(422, "Agent release requires agent_id")
     if body.agent_id:
         owned(session, Agent, body.agent_id, key.project_id)
     if body.dataset_version is not None and not body.dataset_id:
         raise HTTPException(422, "Dataset version requires dataset_id")
-    options = body.model_dump(exclude={"dataset_id", "prompt_label", "dataset_version"})
+    options = body.model_dump(exclude={
+        "dataset_id", "prompt_label", "dataset_version", "agent_release"})
+    if template:
+        options["scorer"] = template.scorer
     metadata: dict[str, Any] = {}
+    if body.agent_id and body.agent_release:
+        options["release_version"] = find_release(session, body.agent_id, body.agent_release).version
+        metadata["agent_release"] = body.agent_release
     if body.dataset_id:
         saved = owned(session, Dataset, body.dataset_id, key.project_id)
         cases, version = list(saved.items), saved.version
@@ -1206,17 +1597,26 @@ async def create_eval(body: EvalCreate, session: DB, key: Key, redis: RedisDep):
         metadata["prompt_label"] = body.prompt_label
     if metadata:
         options["metadata"] = metadata
+    queued = False
+
+    def finish_evaluation(item: EvalRun) -> None:
+        nonlocal queued
+        audit(session, key, "eval.create")
+        queued = bool(events.queue_event(session, key.project_id, "eval.completed", {
+            "eval_id": item.id, "score": item.score, "status": item.status,
+            "config": item.config}))
+
     try:
-        result = await evaluate(session, key.project_id, options, redis=redis)
+        result = await evaluate(
+            session, key.project_id, options, redis=redis, on_complete=finish_evaluation)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    if isinstance(result, EvalRun):
+        if queued:
+            await events.nudge()
+        return serialize(result)
     audit(session, key, "eval.create")
     session.commit()
-    if isinstance(result, EvalRun):
-        await events.emit(session, key.project_id, "eval.completed", {
-            "eval_id": result.id, "score": result.score, "status": result.status,
-            "config": result.config})
-        return serialize(result)
     return result
 
 
@@ -1230,7 +1630,7 @@ def snapshot(session: Session, item: Dataset) -> None:
                                version=item.version, items=list(item.items or [])))
 
 
-@app.get("/v1/datasets")
+@app.get("/v1/datasets", responses=responses.returns(list[responses.DatasetSummary]))
 def datasets(session: DB, key: Key):
     rows = session.execute(
         select(Dataset.id, Dataset.project_id, Dataset.name, Dataset.description, Dataset.version,
@@ -1244,7 +1644,7 @@ def datasets(session: DB, key: Key):
             for identity, project_id, name, description, version, created_at, updated_at, item_count in rows]
 
 
-@app.post("/v1/datasets", status_code=201)
+@app.post("/v1/datasets", status_code=201, responses=responses.returns(responses.Dataset, 201))
 def create_dataset(body: DatasetCreate, session: DB, key: Key):
     item = Dataset(project_id=key.project_id, name=body.name, description=body.description,
                    items=[case.model_dump() for case in body.items], version=1)
@@ -1256,12 +1656,12 @@ def create_dataset(body: DatasetCreate, session: DB, key: Key):
     return serialize(item)
 
 
-@app.get("/v1/datasets/{dataset_id}")
+@app.get("/v1/datasets/{dataset_id}", responses=responses.returns(responses.Dataset))
 def get_dataset(dataset_id: str, session: DB, key: Key):
     return serialize(owned(session, Dataset, dataset_id, key.project_id))
 
 
-@app.patch("/v1/datasets/{dataset_id}")
+@app.patch("/v1/datasets/{dataset_id}", responses=responses.returns(responses.Dataset))
 def update_dataset(dataset_id: str, body: DatasetPatch, session: DB, key: Key):
     item = owned(session, Dataset, dataset_id, key.project_id)
     values = body.model_dump(exclude_unset=True)
@@ -1281,7 +1681,7 @@ def update_dataset(dataset_id: str, body: DatasetPatch, session: DB, key: Key):
     return serialize(item)
 
 
-@app.post("/v1/datasets/{dataset_id}/items")
+@app.post("/v1/datasets/{dataset_id}/items", responses=responses.returns(responses.DatasetSummary))
 def append_dataset_items(dataset_id: str, body: DatasetAppend, session: DB, key: Key):
     """Add cases, for example a run's input with its reviewed output as expected."""
     item = session.scalar(select(Dataset).where(
@@ -1302,13 +1702,16 @@ def append_dataset_items(dataset_id: str, body: DatasetAppend, session: DB, key:
 @app.delete("/v1/datasets/{dataset_id}", status_code=204)
 def delete_dataset(dataset_id: str, session: DB, key: Key):
     item = owned(session, Dataset, dataset_id, key.project_id)
+    session.refresh(item, with_for_update=True)
+    delete_automations(session, AutomationRule.target_id == item.id)
     session.execute(delete(DatasetVersion).where(DatasetVersion.dataset_id == item.id))
     session.delete(item)
     audit(session, key, "dataset.delete", item.id)
     session.commit()
 
 
-@app.get("/v1/datasets/{dataset_id}/versions")
+@app.get("/v1/datasets/{dataset_id}/versions",
+         responses=responses.returns(list[responses.DatasetVersionSummary]))
 def dataset_versions(dataset_id: str, session: DB, key: Key):
     dataset_exists = session.scalar(select(Dataset.id).where(
         Dataset.id == dataset_id, Dataset.project_id == key.project_id))
@@ -1325,7 +1728,8 @@ def dataset_versions(dataset_id: str, session: DB, key: Key):
             for identity, version, item_count, created_at in rows]
 
 
-@app.get("/v1/datasets/{dataset_id}/versions/{version}")
+@app.get("/v1/datasets/{dataset_id}/versions/{version}",
+         responses=responses.returns(responses.DatasetVersion))
 def dataset_version(dataset_id: str, version: int, session: DB, key: Key):
     item = owned(session, Dataset, dataset_id, key.project_id)
     found = session.scalar(select(DatasetVersion).where(
@@ -1335,7 +1739,8 @@ def dataset_version(dataset_id: str, version: int, session: DB, key: Key):
     return serialize(found)
 
 
-@app.post("/v1/datasets/{dataset_id}/versions/{version}/restore")
+@app.post("/v1/datasets/{dataset_id}/versions/{version}/restore",
+          responses=responses.returns(responses.DatasetSummary))
 def restore_dataset_version(dataset_id: str, version: int, session: DB, key: Key):
     """Make an earlier snapshot current again, as a new version."""
     item = session.scalar(select(Dataset).where(
@@ -1368,7 +1773,7 @@ def queue_counts(session: Session, queue_ids: list[str]) -> dict[str, dict[str, 
     return counts
 
 
-@app.get("/v1/annotation-queues")
+@app.get("/v1/annotation-queues", responses=responses.returns(list[responses.AnnotationQueue]))
 def annotation_queues(session: DB, key: Key):
     queues = list(session.scalars(select(AnnotationQueue).where(
         AnnotationQueue.project_id == key.project_id)
@@ -1377,7 +1782,8 @@ def annotation_queues(session: DB, key: Key):
     return [{**serialize(queue), "counts": counts[queue.id]} for queue in queues]
 
 
-@app.post("/v1/annotation-queues", status_code=201)
+@app.post("/v1/annotation-queues", status_code=201,
+          responses=responses.returns(responses.AnnotationQueue, 201))
 def create_annotation_queue(body: AnnotationQueueCreate, session: DB, key: Key):
     queue = AnnotationQueue(project_id=key.project_id, name=body.name,
                             description=body.description)
@@ -1388,7 +1794,7 @@ def create_annotation_queue(body: AnnotationQueueCreate, session: DB, key: Key):
     return {**serialize(queue), "counts": {"pending": 0, "done": 0, "skipped": 0}}
 
 
-@app.get("/v1/annotation-queues/{queue_id}")
+@app.get("/v1/annotation-queues/{queue_id}", responses=responses.returns(responses.AnnotationQueue))
 def get_annotation_queue(queue_id: str, session: DB, key: Key):
     queue = owned(session, AnnotationQueue, queue_id, key.project_id)
     return {**serialize(queue), "counts": queue_counts(session, [queue.id])[queue.id]}
@@ -1397,13 +1803,15 @@ def get_annotation_queue(queue_id: str, session: DB, key: Key):
 @app.delete("/v1/annotation-queues/{queue_id}", status_code=204)
 def delete_annotation_queue(queue_id: str, session: DB, key: Key):
     queue = owned(session, AnnotationQueue, queue_id, key.project_id)
+    session.refresh(queue, with_for_update=True)
+    delete_automations(session, AutomationRule.target_id == queue.id)
     session.execute(delete(AnnotationItem).where(AnnotationItem.queue_id == queue.id))
     session.delete(queue)
     audit(session, key, "annotation_queue.delete", queue.id)
     session.commit()
 
 
-@app.post("/v1/annotation-queues/{queue_id}/items")
+@app.post("/v1/annotation-queues/{queue_id}/items", responses=responses.returns(responses.Enqueued))
 def enqueue_annotations(queue_id: str, body: AnnotationEnqueue, session: DB, key: Key):
     queue = owned(session, AnnotationQueue, queue_id, key.project_id)
     wanted = list(dict.fromkeys(body.run_ids))
@@ -1433,7 +1841,8 @@ def annotation_view(item: AnnotationItem, run: Run) -> dict[str, Any]:
         "output": run.output, "error": run.error, "created_at": jsonable_encoder(run.created_at)}}
 
 
-@app.get("/v1/annotation-queues/{queue_id}/items")
+@app.get("/v1/annotation-queues/{queue_id}/items",
+         responses=responses.returns(list[responses.AnnotationTask]))
 def annotation_items(queue_id: str, session: DB, key: Key,
                      status: Literal["pending", "done", "skipped"] | None = None,
                      limit: Annotated[int, Query(ge=1, le=500)] = 100):
@@ -1446,7 +1855,8 @@ def annotation_items(queue_id: str, session: DB, key: Key,
         statement.order_by(AnnotationItem.created_at, AnnotationItem.id).limit(limit))]
 
 
-@app.get("/v1/annotation-queues/{queue_id}/next")
+@app.get("/v1/annotation-queues/{queue_id}/next",
+         responses=responses.returns(responses.NextAnnotation))
 def next_annotation(queue_id: str, session: DB, key: Key):
     """The oldest pending item, or ``item: null`` when the queue is done."""
     queue = owned(session, AnnotationQueue, queue_id, key.project_id)
@@ -1458,11 +1868,25 @@ def next_annotation(queue_id: str, session: DB, key: Key):
     return {"item": annotation_view(*row) if row else None, "pending": pending}
 
 
-@app.post("/v1/annotation-queues/{queue_id}/items/{item_id}")
+@app.post("/v1/annotation-queues/{queue_id}/items/{item_id}",
+          responses=responses.returns(responses.AnnotationItem))
 def submit_annotation(queue_id: str, item_id: str, body: AnnotationSubmit, session: DB, key: Key):
     """Score (or skip) a queued run. Scores are also saved as run feedback."""
     if not body.skip and body.score is None:
         raise HTTPException(422, "Provide a score, or skip")
+    run_id = session.scalar(select(AnnotationItem.run_id).where(
+        AnnotationItem.id == item_id, AnnotationItem.queue_id == queue_id,
+        AnnotationItem.project_id == key.project_id))
+    if run_id is None:
+        raise HTTPException(404, "Resource not found")
+    run = session.scalar(select(Run).where(
+        Run.id == run_id, Run.project_id == key.project_id)
+        .with_for_update(key_share=True).execution_options(populate_existing=True))
+    if run is None:
+        raise HTTPException(404, "Resource not found")
+    rules = (automation.matching_rules(session, run, [body.score])
+             if not body.skip and body.score is not None else [])
+    automation.lock_targets(session, rules, source_queue=(key.project_id, queue_id))
     item = session.scalar(select(AnnotationItem).where(
         AnnotationItem.id == item_id, AnnotationItem.queue_id == queue_id,
         AnnotationItem.project_id == key.project_id).with_for_update())
@@ -1478,9 +1902,73 @@ def submit_annotation(queue_id: str, item_id: str, body: AnnotationSubmit, sessi
     if not body.skip and body.score is not None:
         session.add(Feedback(project_id=key.project_id, run_id=item.run_id, key_id=key.id,
                              score=body.score, comment=body.comment, source="annotation"))
+        automation.apply(session, run, prepared_rules=rules)
     audit(session, key, "annotation.submit", item.id)
     session.commit()
     return serialize(item)
+
+
+# Automation: send failed or low-scoring runs to a review queue or a dataset.
+
+def delete_automations(session: Session, *conditions: Any) -> None:
+    session.execute(delete(AutomationMatch).where(
+        AutomationMatch.rule_id.in_(select(AutomationRule.id).where(*conditions))))
+    session.execute(delete(AutomationRule).where(*conditions))
+
+
+@app.get("/v1/automations", responses=responses.returns(list[responses.AutomationWithCounts]))
+def automations(session: DB, key: Key):
+    rules = list(session.scalars(select(AutomationRule).where(
+        AutomationRule.project_id == key.project_id)
+        .order_by(AutomationRule.created_at.desc(), AutomationRule.id)))
+    counts: dict[str, dict[str, int]] = {
+        rule.id: {"added": 0, "present": 0, "full": 0} for rule in rules}
+    for rule_id, outcome, total in session.execute(
+            select(AutomationMatch.rule_id, AutomationMatch.outcome, func.count())
+            .where(AutomationMatch.rule_id.in_(list(counts)))
+            .group_by(AutomationMatch.rule_id, AutomationMatch.outcome)):
+        counts[rule_id][outcome] = total
+    return [{**serialize(rule), "counts": counts[rule.id]} for rule in rules]
+
+
+@app.post("/v1/automations", status_code=201,
+          responses=responses.returns(responses.Automation, 201))
+def create_automation(body: AutomationCreate, session: DB, key: Key):
+    if body.agent_id is not None:
+        owned(session, Agent, body.agent_id, key.project_id)
+    target = AnnotationQueue if body.action == "annotation_queue" else Dataset
+    # Hold the target so it cannot be deleted before the rule that names it is stored.
+    if session.scalar(select(target.id).where(
+            target.id == body.target_id, target.project_id == key.project_id)
+            .with_for_update()) is None:
+        raise HTTPException(404, "Resource not found")
+    rule = AutomationRule(project_id=key.project_id, **body.model_dump())
+    session.add(rule)
+    session.flush()
+    audit(session, key, "automation.create", rule.id)
+    session.commit()
+    return serialize(rule)
+
+
+@app.patch("/v1/automations/{rule_id}", responses=responses.returns(responses.Automation))
+def update_automation(rule_id: str, body: AutomationPatch, session: DB, key: Key):
+    rule = owned(session, AutomationRule, rule_id, key.project_id)
+    values = body.model_dump(exclude_unset=True)
+    if any(value is None for value in values.values()):
+        raise HTTPException(422, "Fields cannot be null")
+    for name, value in values.items():
+        setattr(rule, name, value)
+    audit(session, key, "automation.update", rule.id)
+    session.commit()
+    return serialize(rule)
+
+
+@app.delete("/v1/automations/{rule_id}", status_code=204)
+def delete_automation(rule_id: str, session: DB, key: Key):
+    rule = owned(session, AutomationRule, rule_id, key.project_id)
+    delete_automations(session, AutomationRule.id == rule.id)
+    audit(session, key, "automation.delete", rule_id)
+    session.commit()
 
 
 # Online evaluation: score a sample of live runs as they complete.
@@ -1502,7 +1990,7 @@ def check_online_rule(scorer: str, expected: Any) -> None:
             raise HTTPException(422, f"Invalid JSON schema: {str(exc)[:200]}") from exc
 
 
-@app.get("/v1/online-evals")
+@app.get("/v1/online-evals", responses=responses.returns(list[responses.OnlineEvalWithStats]))
 def online_evals(session: DB, key: Key, agent_id: str | None = None):
     statement = select(OnlineEvalRule).where(OnlineEvalRule.project_id == key.project_id)
     if agent_id:
@@ -1521,11 +2009,20 @@ def online_evals(session: DB, key: Key, agent_id: str | None = None):
     return result
 
 
-@app.post("/v1/online-evals", status_code=201)
+@app.post("/v1/online-evals", status_code=201,
+          responses=responses.returns(responses.OnlineEval, 201))
 def create_online_eval(body: OnlineEvalCreate, session: DB, key: Key):
     owned(session, Agent, body.agent_id, key.project_id)
-    check_online_rule(body.scorer, body.expected)
-    rule = OnlineEvalRule(project_id=key.project_id, **body.model_dump())
+    template = find_template(body.template, body.scorer)
+    values = body.model_dump()
+    if template:
+        if template.uses_reference:
+            raise HTTPException(422, "Live runs have no expected answer; use this in evaluations")
+        if body.expected is not None:
+            raise HTTPException(422, "Templates define their own expected value")
+        values.update(scorer=template.scorer, expected=template.expected)
+    check_online_rule(values["scorer"], values["expected"])
+    rule = OnlineEvalRule(project_id=key.project_id, **values)
     session.add(rule)
     session.flush()
     audit(session, key, "online_eval.create", rule.id)
@@ -1533,13 +2030,15 @@ def create_online_eval(body: OnlineEvalCreate, session: DB, key: Key):
     return serialize(rule)
 
 
-@app.patch("/v1/online-evals/{rule_id}")
+@app.patch("/v1/online-evals/{rule_id}", responses=responses.returns(responses.OnlineEval))
 def update_online_eval(rule_id: str, body: OnlineEvalPatch, session: DB, key: Key):
     rule = owned(session, OnlineEvalRule, rule_id, key.project_id)
     values = body.model_dump(exclude_unset=True)
     if any(value is None for name, value in values.items() if name not in ("expected", "model")):
         raise HTTPException(422, "Fields cannot be null")
     if "expected" in values:
+        if rule.template:
+            raise HTTPException(422, "Templates define their own expected value")
         check_online_rule(rule.scorer, values["expected"])
     for name, value in values.items():
         setattr(rule, name, value)
@@ -1557,7 +2056,8 @@ def delete_online_eval(rule_id: str, session: DB, key: Key):
     session.commit()
 
 
-@app.get("/v1/online-evals/{rule_id}/results")
+@app.get("/v1/online-evals/{rule_id}/results",
+         responses=responses.returns(list[responses.Feedback]))
 def online_eval_results(rule_id: str, session: DB, key: Key,
                         limit: Annotated[int, Query(ge=1, le=500)] = 100):
     rule = owned(session, OnlineEvalRule, rule_id, key.project_id)
@@ -1580,13 +2080,14 @@ def assign_variant(experiment: Experiment, subject: str) -> dict[str, Any]:
     return experiment.variants[-1]
 
 
-@app.get("/v1/experiments")
+@app.get("/v1/experiments", responses=responses.returns(list[responses.Experiment]))
 def experiments(session: DB, key: Key):
     return [serialize(item) for item in session.scalars(select(Experiment).where(
         Experiment.project_id == key.project_id).order_by(Experiment.created_at.desc()))]
 
 
-@app.post("/v1/experiments", status_code=201)
+@app.post("/v1/experiments", status_code=201,
+          responses=responses.returns(responses.Experiment, 201))
 def create_experiment(body: ExperimentCreate, session: DB, key: Key):
     names = [variant.name for variant in body.variants]
     if len(set(names)) != len(names):
@@ -1602,12 +2103,12 @@ def create_experiment(body: ExperimentCreate, session: DB, key: Key):
     return serialize(item)
 
 
-@app.get("/v1/experiments/{experiment_id}")
+@app.get("/v1/experiments/{experiment_id}", responses=responses.returns(responses.Experiment))
 def get_experiment(experiment_id: str, session: DB, key: Key):
     return serialize(owned(session, Experiment, experiment_id, key.project_id))
 
 
-@app.patch("/v1/experiments/{experiment_id}")
+@app.patch("/v1/experiments/{experiment_id}", responses=responses.returns(responses.Experiment))
 def update_experiment(experiment_id: str, body: ExperimentPatch, session: DB, key: Key):
     item = owned(session, Experiment, experiment_id, key.project_id)
     item.status = body.status
@@ -1625,7 +2126,8 @@ def delete_experiment(experiment_id: str, session: DB, key: Key):
     session.commit()
 
 
-@app.post("/v1/experiments/{experiment_id}/render")
+@app.post("/v1/experiments/{experiment_id}/render",
+          responses=responses.returns(responses.ExperimentRendering))
 def render_experiment(experiment_id: str, body: ExperimentRender, session: DB, key: Key):
     """Assign the subject to a variant, render that prompt, and record the exposure."""
     item = owned(session, Experiment, experiment_id, key.project_id)
@@ -1659,7 +2161,8 @@ def render_experiment(experiment_id: str, body: ExperimentRender, session: DB, k
             "ref": variant["ref"], "version": prompt.version, "rendered": rendered}
 
 
-@app.post("/v1/experiments/{experiment_id}/exposures/{exposure_id}/outcome")
+@app.post("/v1/experiments/{experiment_id}/exposures/{exposure_id}/outcome",
+          responses=responses.returns(responses.Exposure))
 def experiment_outcome(experiment_id: str, exposure_id: str, body: ExposureOutcome,
                        session: DB, key: Key):
     exposure = owned(session, ExperimentExposure, exposure_id, key.project_id)
@@ -1671,21 +2174,53 @@ def experiment_outcome(experiment_id: str, exposure_id: str, body: ExposureOutco
     return serialize(exposure)
 
 
-@app.get("/v1/experiments/{experiment_id}/results")
-def experiment_results(experiment_id: str, session: DB, key: Key):
+@app.get("/v1/experiments/{experiment_id}/results",
+         responses=responses.returns(responses.ExperimentResults))
+def experiment_results(
+    experiment_id: str,
+    session: DB,
+    key: Key,
+    min_samples: Annotated[int, Query(ge=stats.MIN_SAMPLES, le=1_000_000)] = stats.MIN_SAMPLES,
+    minimum_effect: Annotated[float, Query(gt=0, le=1)] = 0.05,
+):
+    """Averages per variant and whether their differences are statistically significant."""
     item = owned(session, Experiment, experiment_id, key.project_id)
-    rows = {variant: (exposures, scored, average) for variant, exposures, scored, average in
-            session.execute(
-                select(ExperimentExposure.variant, func.count(), func.count(ExperimentExposure.score),
-                       func.avg(ExperimentExposure.score))
-                .where(ExperimentExposure.experiment_id == item.id)
-                .group_by(ExperimentExposure.variant))}
+    exposures: dict[str, int] = {}
+    scored: dict[str, int] = {}
+    versions: dict[str, int] = {}
+    for variant, total, with_score, distinct in session.execute(
+            select(ExperimentExposure.variant, func.count(), func.count(ExperimentExposure.score),
+                   func.count(ExperimentExposure.version.distinct()))
+            .where(ExperimentExposure.experiment_id == item.id)
+            .group_by(ExperimentExposure.variant)):
+        exposures[variant], scored[variant], versions[variant] = total, with_score, distinct
+    # The subject is the independent unit: one that saw several versions counts once.
+    scores: dict[str, list[float]] = {variant["name"]: [] for variant in item.variants}
+    for name, average in session.execute(
+            select(ExperimentExposure.variant, func.avg(ExperimentExposure.score))
+            .where(ExperimentExposure.experiment_id == item.id,
+                   ExperimentExposure.score.is_not(None))
+            .group_by(ExperimentExposure.variant, ExperimentExposure.subject)):
+        if name in scores:
+            scores[name].append(float(average))
     variants = []
     for variant in item.variants:
-        exposures, scored, average = rows.get(variant["name"], (0, 0, None))
-        variants.append({**variant, "exposures": exposures, "scored": scored,
-                         "average_score": round(float(average), 4) if average is not None else None})
-    return {"experiment": serialize(item), "variants": variants}
+        name = variant["name"]
+        sample = stats.Sample.of(scores[name])
+        interval = stats.mean_interval(sample)
+        variants.append({
+            **variant, "exposures": exposures.get(name, 0), "scored": scored.get(name, 0),
+            "average_score": sample.mean if scores[name] else None,
+            "scored_subjects": len(scores[name]),
+            "confidence_interval": list(interval) if interval else None})
+    significance = stats.analyze(scores, min_samples=min_samples, minimum_effect=minimum_effect)
+    if any(scored.get(name, 0) < count for name, count in exposures.items()):
+        significance["caveats"].append("Some exposures have no outcome. If missing outcomes "
+                                       "differ between variants, the comparison is biased.")
+    if any(count > 1 for count in versions.values()):
+        significance["caveats"].append("A variant's label moved during the experiment, so its "
+                                       "scores mix several prompt versions.")
+    return {"experiment": serialize(item), "variants": variants, "significance": significance}
 
 
 # Webhooks and alerts.
@@ -1694,13 +2229,14 @@ def webhook_view(hook: Webhook) -> dict[str, Any]:
     return {name: value for name, value in serialize(hook).items() if name != "secret"}
 
 
-@app.get("/v1/webhooks")
+@app.get("/v1/webhooks", responses=responses.returns(list[responses.Webhook]))
 def webhooks(session: DB, key: Admin):
     return [webhook_view(hook) for hook in session.scalars(select(Webhook).where(
         Webhook.project_id == key.project_id).order_by(Webhook.created_at.desc()))]
 
 
-@app.post("/v1/webhooks", status_code=201)
+@app.post("/v1/webhooks", status_code=201,
+          responses=responses.returns(responses.CreatedWebhook, 201))
 def create_webhook(body: WebhookCreate, session: DB, key: Admin):
     try:
         events.check_url(body.url)
@@ -1716,7 +2252,7 @@ def create_webhook(body: WebhookCreate, session: DB, key: Admin):
     return {**webhook_view(hook), "secret": hook.secret}
 
 
-@app.patch("/v1/webhooks/{webhook_id}")
+@app.patch("/v1/webhooks/{webhook_id}", responses=responses.returns(responses.Webhook))
 def update_webhook(webhook_id: str, body: WebhookPatch, session: DB, key: Admin):
     hook = owned(session, Webhook, webhook_id, key.project_id)
     values = body.model_dump(exclude_unset=True)
@@ -1736,13 +2272,20 @@ def update_webhook(webhook_id: str, body: WebhookPatch, session: DB, key: Admin)
 
 @app.delete("/v1/webhooks/{webhook_id}", status_code=204)
 def delete_webhook(webhook_id: str, session: DB, key: Admin):
-    hook = owned(session, Webhook, webhook_id, key.project_id)
+    hook = session.scalar(select(Webhook).where(
+        Webhook.id == webhook_id, Webhook.project_id == key.project_id,
+    ).with_for_update())
+    if hook is None:
+        raise HTTPException(404, "Resource not found")
+    # Lock the webhook before its deliveries, matching attempt_delivery's lock order and
+    # preventing concurrent inserts from passing the deliveries' webhook foreign key.
+    session.execute(delete(WebhookDelivery).where(WebhookDelivery.webhook_id == hook.id))
     session.delete(hook)
     audit(session, key, "webhook.delete", hook.id)
     session.commit()
 
 
-@app.post("/v1/webhooks/{webhook_id}/test")
+@app.post("/v1/webhooks/{webhook_id}/test", responses=responses.returns(responses.WebhookTest))
 async def test_webhook(webhook_id: str, session: DB, key: Admin):
     """Deliver a ``webhook.test`` event now and report the receiver's response."""
     hook = owned(session, Webhook, webhook_id, key.project_id)
@@ -1750,6 +2293,55 @@ async def test_webhook(webhook_id: str, session: DB, key: Admin):
     session.commit()
     delivered = await events.deliver(session, hook, "webhook.test", {"webhook_id": hook.id})
     return {"delivered": delivered, "status": hook.last_status, "error": hook.last_error}
+
+
+def delivery_view(delivery: WebhookDelivery) -> dict[str, Any]:
+    view = {name: value for name, value in serialize(delivery).items() if name != "body"}
+    if delivery.status != "pending":
+        view["next_attempt_at"] = None
+    return view
+
+
+@app.get("/v1/webhook-deliveries", responses=responses.returns(list[responses.WebhookDelivery]))
+def webhook_deliveries(
+    session: DB,
+    key: Admin,
+    webhook_id: Annotated[str | None, Query(max_length=36)] = None,
+    status: Literal["pending", "delivered", "dead"] | None = None,
+    before: Annotated[str | None, Query(max_length=36)] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+):
+    """Recent deliveries, newest first; ``status=dead`` lists the ones SI gave up on."""
+    statement = select(WebhookDelivery).where(WebhookDelivery.project_id == key.project_id)
+    if webhook_id:
+        statement = statement.where(WebhookDelivery.webhook_id == webhook_id)
+    if status:
+        statement = statement.where(WebhookDelivery.status == status)
+    if before:
+        cursor = owned(session, WebhookDelivery, before, key.project_id)
+        statement = statement.where(or_(
+            WebhookDelivery.created_at < cursor.created_at,
+            and_(WebhookDelivery.created_at == cursor.created_at,
+                 WebhookDelivery.id < cursor.id)))
+    return [delivery_view(item) for item in session.scalars(statement.order_by(
+        WebhookDelivery.created_at.desc(), WebhookDelivery.id.desc()).limit(limit))]
+
+
+@app.post("/v1/webhook-deliveries/{delivery_id}/replay",
+          responses=responses.returns(responses.WebhookDelivery))
+async def replay_delivery(delivery_id: str, session: DB, key: Admin):
+    """Send a finished delivery again with its original event ID and a fresh set of retries."""
+    delivery = owned(session, WebhookDelivery, delivery_id, key.project_id)
+    hook = session.get(Webhook, delivery.webhook_id)
+    if hook is not None and not hook.enabled:
+        raise HTTPException(409, "Webhook is disabled; enable it before replaying")
+    if not events.replay(session, delivery):
+        raise HTTPException(409, "Delivery is already pending")
+    audit(session, key, "webhook.replay", delivery.id)
+    session.commit()
+    await events.nudge()
+    session.refresh(delivery)
+    return delivery_view(delivery)
 
 
 def check_alert_scope(session: Session, project_id: str, metric: str, agent_id: str | None):
@@ -1809,7 +2401,7 @@ async def check_alert(alert_id: str, session: DB, key: Key):
     rule = owned(session, AlertRule, alert_id, key.project_id)
     payload = events.evaluate_alert(session, rule)
     if payload:
-        await events.emit(session, key.project_id, "alert.triggered", payload)
+        await events.nudge()
     return {"value": rule.last_value, "fired": payload is not None, "alert": serialize(rule)}
 
 
@@ -1827,6 +2419,23 @@ def otlp_traces(session: DB, key: Key, run_id: str | None = None,
     return otel.to_otlp(reversed(spans))
 
 
+@app.post("/v1/otel/traces", responses=responses.returns(responses.OtlpAccepted),
+          openapi_extra=responses.OTLP_REQUEST)
+async def receive_otlp_traces(request: Request, session: DB, key: Key):
+    """Record spans from another application's OTLP/HTTP exporter (JSON encoding only)."""
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(415, "Send OTLP as JSON; protobuf is not supported")
+    if request.headers.get("content-encoding", "identity").lower() != "identity":
+        raise HTTPException(415, "Turn off the exporter's compression")
+    try:
+        rejected = otel_ingest.ingest(session, key.project_id, json.loads(await request.body()))
+    except (ValueError, RecursionError) as exc:
+        detail = str(exc) if type(exc) is ValueError else "Request body is not valid JSON"
+        raise HTTPException(400, detail) from exc
+    return {"partialSuccess": {
+        "rejectedSpans": rejected, "errorMessage": "Some spans were malformed"} if rejected else {}}
+
+
 # Single sign-on (OpenID Connect).
 
 @app.get("/v1/auth/sso")
@@ -1836,11 +2445,12 @@ def sso_status():
 
 
 @app.get("/v1/auth/sso/login")
-async def sso_login(redis: RedisDep):
+async def sso_login(redis: RedisDep,
+                    project: Annotated[str | None, Query(max_length=36)] = None):
     if not settings.oidc_enabled:
         raise HTTPException(404, "Single sign-on is not configured")
     try:
-        url, binding = await sso.login_url(redis)
+        url, binding = await sso.login_url(redis, project)
     except (sso.SSOError, httpx2.HTTPError) as exc:
         raise HTTPException(502, "Identity provider unavailable") from exc
     response = RedirectResponse(url, status_code=302)
@@ -1871,16 +2481,21 @@ async def sso_callback(request: Request, session: DB, redis: RedisDep,
     if error or not code or not state:
         return console_redirect({"si_error": "Sign-in was cancelled or rejected"})
     try:
-        email, role = await sso.complete(redis, code, state, request.cookies.get(sso.COOKIE))
+        email, project = await sso.complete(redis, code, state, request.cookies.get(sso.COOKIE))
     except sso.SSOError as exc:
         return console_redirect({"si_error": str(exc)})
     except httpx2.HTTPError:
         return console_redirect({"si_error": "Identity provider unavailable"})
     if session.get(Project, settings.oidc_project) is None:
         return console_redirect({"si_error": "SSO project does not exist"})
+    try:
+        user, member = members.admit(session, email, settings.oidc_project, project)
+    except sso.SSOError as exc:
+        session.rollback()
+        return console_redirect({"si_error": str(exc)})
     raw = issue_key()
-    key = APIKey(project_id=settings.oidc_project, name=f"SSO: {email}"[:200], role=role,
-                 key_hash=hash_key(raw),
+    key = APIKey(project_id=member.project_id, name=f"SSO: {email}"[:200], role=member.role,
+                 key_hash=hash_key(raw), user_id=user.id,
                  expires_at=now() + timedelta(hours=settings.oidc_session_hours))
     session.add(key)
     session.flush()

@@ -28,6 +28,15 @@ def test_models_and_chat_stream(client):
     assert client.get("/v1/traces").json()
 
 
+def test_chat_openapi_allows_missing_message_content():
+    from si.main import app
+
+    schema = app.openapi()["paths"]["/v1/chat/completions"]["post"]["requestBody"][
+        "content"]["application/json"]["schema"]["properties"]["messages"]["items"]
+    assert schema["required"] == ["role"]
+    assert "content" in schema["properties"]
+
+
 def test_trace_content_can_be_disabled(client, monkeypatch):
     from dataclasses import replace
 

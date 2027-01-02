@@ -50,7 +50,7 @@ export function Analytics({ api }: { api: Api }) {
   </div>;
 }
 
-const KINDS = [["", "All kinds"], ["model", "Agent model calls"], ["tool", "Agent tool calls"], ["gateway", "Gateway calls"], ["embedding", "Embeddings"], ["request", "API requests"]];
+const KINDS = [["", "All kinds"], ["model", "Agent model calls"], ["tool", "Agent tool calls"], ["gateway", "Gateway calls"], ["embedding", "Embeddings"], ["request", "API requests"], ["external", "Other applications"]];
 const PAGE = 50;
 
 function summary(trace: Row) {

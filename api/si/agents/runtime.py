@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 from si.guardrails import Guardrails
-from si.models import Gateway
+from si.models import Gateway, embedding_model
 from si.models.schemas import IMAGE_TOKENS, image_count, without_images
 from si.quotas import get_redis, reserve
 from si.tracing import record_span
@@ -59,8 +59,8 @@ class ProjectGateway:
         cost = tokens * 0.0001 if os.getenv("EMBEDDING_MODEL") else 0.0
         await reservation.reconcile(tokens, cost)
         record_span(
-            self.session, self.project_id, "embedding", os.getenv("EMBEDDING_MODEL", "local-hash"),
-            inputs={"count": len(texts)}, outputs={"dimensions": 64},
+            self.session, self.project_id, "embedding", embedding_model(),
+            inputs={"count": len(texts)}, outputs={"dimensions": len(vectors[0]) if vectors else 0},
             latency_ms=(time.monotonic() - started) * 1000, tokens=tokens, cost=cost,
         )
         self.session.commit()

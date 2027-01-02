@@ -1,6 +1,6 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 RunStatus = Literal[
     "queued", "running", "waiting_approval", "cancelling",
@@ -17,6 +17,24 @@ class KeyCreate(Input):
     role: Literal["admin", "developer", "viewer"] = "developer"
     # None issues a key that never expires.
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+    # A member the key belongs to; it then has their role and ends with their membership.
+    user_id: str | None = Field(default=None, max_length=36)
+
+    @field_validator("user_id")
+    @classmethod
+    def reject_empty_user_id(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("user_id must not be empty")
+        return value
+
+
+class MemberCreate(Input):
+    email: str = Field(min_length=3, max_length=320, pattern=r"^[^@\s]+@[^@\s]+$")
+    role: Literal["admin", "developer", "viewer"] = "developer"
+
+
+class MemberPatch(Input):
+    role: Literal["admin", "developer", "viewer"]
 
 
 class CollectionCreate(Input):
@@ -63,6 +81,12 @@ class RunCreate(Input):
     # An open browser session (see /v1/browser-sessions) for the computer tool to drive.
     browser_session_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]{1,64}$")
     background: bool = True
+    # A release version, ``latest``, or a label such as ``production``. Omit for the draft.
+    release: str | None = Field(default=None, min_length=1, max_length=50)
+
+
+class AgentReleaseCreate(Input):
+    notes: str = Field(default="", max_length=10000)
 
 
 class BrowserSessionCreate(Input):
@@ -108,14 +132,24 @@ class EvalCreate(Input):
     # Exactly one of an inline dataset or a saved dataset_id.
     dataset: list[EvalItem] | None = Field(default=None, min_length=1, max_length=1000)
     dataset_id: str | None = Field(default=None, min_length=1, max_length=36)
-    scorer: Literal["exact_match", "contains", "regex", "json_schema", "llm_judge"]
+    # Exactly one of a scorer or an evaluator template (see /v1/evaluator-templates).
+    scorer: Literal["exact_match", "contains", "regex", "json_schema", "llm_judge"] | None = None
+    template: str | None = Field(default=None, max_length=50)
     agent_id: str | None = None
+    # A release version or label of the agent; omit to evaluate its draft.
+    agent_release: str | None = Field(default=None, min_length=1, max_length=50)
     prompt_name: str | None = None
     prompt_version: int | None = Field(default=None, ge=1)
     prompt_label: str | None = Field(default=None, pattern=LABEL_PATTERN)
     threshold: float = Field(default=1, ge=0, le=1)
     # A saved dataset's earlier snapshot; defaults to its current cases.
     dataset_version: int | None = Field(default=None, ge=1)
+
+
+class PairwiseCreate(Input):
+    baseline_id: str = Field(max_length=36)
+    model: str = Field(min_length=1, max_length=200)
+    criteria: str | None = Field(default=None, min_length=1, max_length=10000)
 
 
 class PromptLabelSet(Input):
@@ -166,7 +200,9 @@ Scorer = Literal["exact_match", "contains", "regex", "json_schema", "llm_judge"]
 class OnlineEvalCreate(Input):
     agent_id: str = Field(max_length=36)
     name: str = Field(min_length=1, max_length=200)
-    scorer: Scorer
+    # Exactly one of a scorer or an evaluator template (see /v1/evaluator-templates).
+    scorer: Scorer | None = None
+    template: str | None = Field(default=None, max_length=50)
     # Expected value for deterministic scorers; grading criteria for llm_judge.
     expected: Any = None
     model: str | None = Field(default=None, min_length=1, max_length=200)
@@ -179,6 +215,23 @@ class OnlineEvalPatch(Input):
     expected: Any = None
     model: str | None = Field(default=None, min_length=1, max_length=200)
     sample_rate: float | None = Field(default=None, ge=0, le=1)
+    enabled: bool | None = None
+
+
+class AutomationCreate(Input):
+    name: str = Field(min_length=1, max_length=200)
+    agent_id: str | None = Field(default=None, max_length=36)
+    trigger: Literal["run_failed", "low_score"]
+    # low_score matches scores below this value.
+    threshold: float = Field(default=0.5, gt=0, le=1)
+    action: Literal["annotation_queue", "dataset"]
+    target_id: str = Field(max_length=36)
+    enabled: bool = True
+
+
+class AutomationPatch(Input):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    threshold: float | None = Field(default=None, gt=0, le=1)
     enabled: bool | None = None
 
 

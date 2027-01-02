@@ -33,6 +33,8 @@ import jsonschema
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
+from si.db import LOCAL_DIMENSIONS
+
 from .schemas import ChatRequest, ChatResponse, ToolCall, split_image
 
 _DEFAULT_MODELS: dict[str, dict[str, Any]] = {
@@ -196,6 +198,38 @@ def _sample(
         value = min(value, schema.get("maximum", value))
         return int(value) if kind == "integer" else float(value)
     return False if kind == "boolean" else None
+
+
+LOCAL_EMBEDDINGS = "local-hash"
+MAX_EMBEDDING_DIMENSIONS = 16_000
+
+
+def _embedding_target() -> tuple[str, str] | None:
+    model = os.getenv("EMBEDDING_MODEL")
+    if not model:
+        return None
+    return Gateway._resolve(
+        f"compatible:{model}" if ":" not in model and os.getenv("OPENAI_COMPATIBLE_BASE_URL")
+        else model)
+
+
+def embedding_model() -> str:
+    """The configured embedding model as ``provider:name``, or the name of the local mock."""
+    target = _embedding_target()
+    return ":".join(target) if target else LOCAL_EMBEDDINGS
+
+
+def embedding_dimensions() -> int | None:
+    """The configured vector length; None accepts whatever length the model returns."""
+    if not os.getenv("EMBEDDING_MODEL"):
+        return LOCAL_DIMENSIONS
+    value = os.getenv("EMBEDDING_DIMENSIONS")
+    if not value:
+        return None
+    if not value.isdecimal() or not 1 <= int(value) <= MAX_EMBEDDING_DIMENSIONS:
+        raise GatewayError(
+            f"EMBEDDING_DIMENSIONS must be between 1 and {MAX_EMBEDDING_DIMENSIONS}")
+    return int(value)
 
 
 class Gateway:
@@ -681,8 +715,8 @@ class Gateway:
     async def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        model = os.getenv("EMBEDDING_MODEL")
-        if not model:
+        target = _embedding_target()
+        if target is None:
             vectors = []
             for text in texts:
                 digest = hashlib.shake_256(text.encode()).digest(128)
@@ -690,26 +724,32 @@ class Gateway:
                 norm = math.sqrt(sum(value * value for value in vector))
                 vectors.append([value / norm for value in vector])
             return vectors
-        provider, name = self._resolve(
-            f"compatible:{model}" if ":" not in model and os.getenv("OPENAI_COMPATIBLE_BASE_URL") else model
-        )
+        provider, name = target
+        dimensions = embedding_dimensions()
         if provider not in ("openai", "compatible"):
             raise GatewayError("Embeddings require an OpenAI-compatible provider")
         url, headers = self._endpoint(provider, name)
         url = url.removesuffix("/chat/completions") + "/embeddings"
         try:
             async with httpx2.AsyncClient(transport=self.transport, timeout=self.timeout) as client:
-                response = await client.post(url, headers=headers, json={
-                    "model": name, "input": texts, "dimensions": 64,
-                })
+                body: dict[str, Any] = {"model": name, "input": texts}
+                if dimensions:
+                    # Only sent when asked for: many models have one fixed length and reject it.
+                    body["dimensions"] = dimensions
+                response = await client.post(url, headers=headers, json=body)
                 response.raise_for_status()
                 data = sorted(response.json()["data"], key=lambda row: row["index"])
                 vectors = [row["embedding"] for row in data]
                 if len(vectors) != len(texts) or [row["index"] for row in data] != list(range(len(texts))):
                     raise GatewayError("Embedding response count or indexes are invalid")
-                if any(len(v) != 64 or any(not isinstance(x, (int, float)) or not math.isfinite(x) for x in v)
-                       for v in vectors):
-                    raise GatewayError("Embedding vectors must contain 64 finite numbers")
+                expected = dimensions or len(vectors[0])
+                if not 1 <= expected <= MAX_EMBEDDING_DIMENSIONS or any(
+                        len(v) != expected
+                        or any(not isinstance(x, (int, float)) or not math.isfinite(x) for x in v)
+                        for v in vectors):
+                    raise GatewayError(
+                        f"Embedding vectors must contain {expected} finite numbers; check that "
+                        "the model supports EMBEDDING_DIMENSIONS")
                 return vectors
         except (httpx2.HTTPError, ValueError, KeyError, TypeError) as exc:
             raise GatewayError("Embedding provider request failed") from exc

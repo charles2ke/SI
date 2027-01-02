@@ -65,6 +65,34 @@ class APIKey(Base, Scoped):
     )
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The person a key belongs to; empty for service keys. Its role follows their membership.
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id"), nullable=True, index=True
+    )
+
+
+class User(Base, Identified):
+    """A person, identified by email across projects."""
+
+    __tablename__ = "users"
+    email: Mapped[str] = mapped_column(String(320), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Membership(Base, Scoped):
+    """A user's role in one project. Removed members keep an inactive row, so that single
+    sign-on does not let them straight back in."""
+
+    __tablename__ = "memberships"
+    __table_args__ = (UniqueConstraint("project_id", "user_id"),)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    role: Mapped[str] = mapped_column(String(20))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # "sso": decided by the SI_OIDC_* settings at each sign-in; "manual": set by an admin.
+    source: Mapped[str] = mapped_column(String(10), default="manual")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
 class Agent(Base, Scoped):
@@ -75,6 +103,29 @@ class Agent(Base, Scoped):
     tools: Mapped[list[str]] = mapped_column(JSON, default=list)
     collection_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
     max_steps: Mapped[int] = mapped_column(Integer, default=8)
+
+
+class AgentRelease(Base, Scoped):
+    """An immutable copy of an agent's configuration; labels point at one of these."""
+
+    __tablename__ = "agent_releases"
+    __table_args__ = (UniqueConstraint("agent_id", "version"),)
+    agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id", ondelete="CASCADE"))
+    version: Mapped[int] = mapped_column(Integer)
+    config: Mapped[dict[str, Any]] = mapped_column(JSON)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class AgentLabel(Base, Scoped):
+    """A movable name such as ``production`` for one release of an agent."""
+
+    __tablename__ = "agent_labels"
+    __table_args__ = (UniqueConstraint("agent_id", "label"),)
+    agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id", ondelete="CASCADE"))
+    label: Mapped[str] = mapped_column(String(50))
+    version: Mapped[int] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
 class Collection(Base, Scoped):
@@ -93,6 +144,10 @@ class Document(Base, Scoped):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+# Length of the built-in mock vectors, and of every vector stored before migration 0014.
+LOCAL_DIMENSIONS = 64
+
+
 class Chunk(Base, Scoped):
     __tablename__ = "chunks"
     collection_id: Mapped[str] = mapped_column(ForeignKey("collections.id"), index=True)
@@ -101,7 +156,11 @@ class Chunk(Base, Scoped):
         ForeignKey("documents.id"), nullable=True, index=True
     )
     text: Mapped[str] = mapped_column(Text)
-    embedding: Mapped[Any] = mapped_column(JSON().with_variant(Vector(64), "postgresql"))
+    # Vectors of any length share this column; searches only compare those of the current model.
+    embedding: Mapped[Any] = mapped_column(JSON().with_variant(Vector(), "postgresql"))
+    embedding_dimensions: Mapped[int] = mapped_column(Integer, default=LOCAL_DIMENSIONS)
+    # Null for chunks embedded before models were recorded (migration 0014).
+    embedding_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
 
 class Memory(Base, Scoped):
@@ -115,11 +174,21 @@ class Memory(Base, Scoped):
 
 class Run(Base, Scoped):
     __tablename__ = "runs"
-    __table_args__ = (Index("ix_runs_project_created", "project_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_runs_project_created", "project_id", "created_at"),
+        Index("ix_runs_recovery_status_lease", "status", "lease_expires_at", "created_at"),
+        Index("ix_runs_followup_pending_created", "created_at",
+              postgresql_where=text(
+                  "followup_processed IS FALSE AND status IN ('completed', 'failed', 'interrupted')"),
+              sqlite_where=text(
+                  "followup_processed IS 0 AND status IN ('completed', 'failed', 'interrupted')")),
+    )
     agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), index=True)
     session_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
     # Browser session the computer tool drives; empty uses a session named after the run.
     browser_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The agent release this run uses; empty uses the agent's current draft.
+    release_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     input: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(30), default="queued")
     output: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -130,6 +199,14 @@ class Run(Base, Scoped):
     pending_tool: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     # Token of the latest executor claim; only that executor may update the run.
     claim_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # The executor renews this while it works; once it passes, any worker may recover the run.
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    followup_processed: Mapped[bool] = mapped_column(Boolean, default=False)
+    followup_attempted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
@@ -222,6 +299,8 @@ class OnlineEvalRule(Base, Scoped):
     name: Mapped[str] = mapped_column(String(200))
     scorer: Mapped[str] = mapped_column(String(30))
     expected: Mapped[Any] = mapped_column(JSON, nullable=True)
+    # The evaluator template this rule was created from, if any.
+    template: Mapped[str | None] = mapped_column(String(50), nullable=True)
     model: Mapped[str | None] = mapped_column(String(200), nullable=True)
     sample_rate: Mapped[float] = mapped_column(Float, default=1.0)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -241,6 +320,39 @@ class OnlineEvalClaim(Base):
     token: Mapped[str] = mapped_column(String(36))
     claimed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     completed: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class AutomationRule(Base, Scoped):
+    """Sends failed or low-scoring runs to an annotation queue or dataset."""
+
+    __tablename__ = "automation_rules"
+    name: Mapped[str] = mapped_column(String(200))
+    # Empty applies the rule to every agent in the project.
+    agent_id: Mapped[str | None] = mapped_column(
+        ForeignKey("agents.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    trigger: Mapped[str] = mapped_column(String(20))
+    threshold: Mapped[float] = mapped_column(Float, default=0.5)
+    action: Mapped[str] = mapped_column(String(20))
+    # An annotation queue or dataset ID, depending on the action.
+    target_id: Mapped[str] = mapped_column(String(36), index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class AutomationMatch(Base):
+    """A run a rule has already handled, so it is never routed twice."""
+
+    __tablename__ = "automation_matches"
+    rule_id: Mapped[str] = mapped_column(
+        ForeignKey("automation_rules.id", ondelete="CASCADE"), primary_key=True
+    )
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    # "added", "present" (already in the queue) or "full" (the dataset is at its limit).
+    outcome: Mapped[str] = mapped_column(String(20))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
 class Experiment(Base, Scoped):
@@ -282,6 +394,36 @@ class Webhook(Base, Scoped):
     last_delivery_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class WebhookDelivery(Base, Scoped):
+    """One event for one webhook: retried until it is delivered or dead."""
+
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (
+        UniqueConstraint("webhook_id", "event_id"),
+        Index("ix_webhook_deliveries_due", "status", "next_attempt_at"),
+        Index("ix_webhook_deliveries_project_created", "project_id", "created_at"),
+    )
+    webhook_id: Mapped[str] = mapped_column(ForeignKey("webhooks.id", ondelete="CASCADE"))
+    # Sent as the payload's "id" on every attempt, so receivers can discard duplicates.
+    event_id: Mapped[str] = mapped_column(String(36))
+    event: Mapped[str] = mapped_column(String(40))
+    # The exact bytes sent; it can hold run content, so the API never returns it.
+    body: Mapped[str] = mapped_column(Text)
+    # Pending payloads can outlive their run so delivery retries are preserved.
+    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer)
+    # When the next attempt is due, or when the current attempt's claim expires.
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 

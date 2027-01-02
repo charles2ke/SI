@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import httpx2
-from sqlalchemy import Integer, select, update
+from sqlalchemy import Integer, or_, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -55,6 +55,8 @@ def _attribute(key: str, value: Any) -> dict[str, Any]:
 
 def trace_id(span: Span) -> str:
     """Spans of one run share a trace; other spans are their own trace."""
+    if span.kind == "external":
+        return str(span.inputs["trace_id"])
     return hashlib.md5((span.run_id or span.id).encode(), usedforsecurity=False).hexdigest()
 
 
@@ -90,6 +92,11 @@ def to_otlp_span(span: Span) -> dict[str, Any]:
         "status": {"code": 2, "message": str(span.outputs["error"])[:500]} if failed
         else {"code": 1},
     }
+    if span.kind == "external":
+        # Received spans keep the identity and parent their application gave them.
+        otlp.update(spanId=span.inputs["span_id"], name=span.name)
+        if span.inputs["parent_span_id"]:
+            otlp["parentSpanId"] = span.inputs["parent_span_id"]
     return otlp
 
 
@@ -163,13 +170,31 @@ async def push(session: Session, redis: Any, transport: Any = None) -> int:
         raise ValueError("OTLP push requires a dedicated session with no active transaction")
     sent = 0
     async with httpx2.AsyncClient(timeout=10, transport=transport) as client:
+        try:
+            if not _lock_exporter(session):
+                session.rollback()
+                return 0
+            session.execute(
+                update(Span).where(
+                    Span.otlp_exported.is_(False),
+                    Span.kind == "request",
+                    Span.name == "POST /v1/otel/traces",
+                ).values(otlp_exported=True)
+            )
+            # Commit filtered spans even when there is nothing else to export.
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
         for _ in range(MAX_BATCHES):
             try:
                 if not _lock_exporter(session):
                     session.rollback()
                     break
                 spans = session.scalars(
-                    select(Span).where(Span.otlp_exported.is_(False))
+                    select(Span).where(
+                        Span.otlp_exported.is_(False),
+                        or_(Span.kind != "request", Span.name != "POST /v1/otel/traces"))
                     .order_by(Span.created_at, Span.id).limit(BATCH)
                 ).all()
                 if not spans:

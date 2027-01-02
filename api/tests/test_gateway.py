@@ -4,7 +4,15 @@ from typing import Any
 import httpx2
 import pytest
 
-from si.models import ChatRequest, Gateway, GatewayError, Message, ToolCall, ToolSpec
+from si.models import (
+    ChatRequest,
+    Gateway,
+    GatewayError,
+    Message,
+    ToolCall,
+    ToolSpec,
+    embedding_model,
+)
 
 
 def request(**kwargs):
@@ -14,7 +22,7 @@ def request(**kwargs):
 @pytest.fixture(autouse=True)
 def clear_credentials(monkeypatch):
     for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
-                "OPENAI_COMPATIBLE_BASE_URL", "OPENAI_COMPATIBLE_API_KEY", "EMBEDDING_MODEL",
+                "OPENAI_COMPATIBLE_BASE_URL", "OPENAI_COMPATIBLE_API_KEY", "EMBEDDING_MODEL", "EMBEDDING_DIMENSIONS",
                 "OPENAI_MODEL", "ANTHROPIC_MODEL", "GEMINI_MODEL", "OPENAI_COMPATIBLE_MODEL",
                 "ERGO_API_KEY", "ERGO_BASE_URL", "ERGO_MODEL", "ERGO_REASONING_EFFORT",
                 "ANTHROPIC_BASE_URL", "SI_ALLOWED_PROVIDERS"):
@@ -389,9 +397,12 @@ async def test_real_stream_payload_and_deltas(monkeypatch, provider):
 async def test_compatible_embedding_dimensions_and_order(monkeypatch):
     monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "https://local.example/v1")
     monkeypatch.setenv("EMBEDDING_MODEL", "compatible:embed")
+    monkeypatch.setenv("EMBEDDING_DIMENSIONS", "64")
+    requests = []
     def handle(req):
         assert str(req.url) == "https://local.example/v1/embeddings"
         assert json.loads(req.content)["dimensions"] == 64
+        requests.append(req)
         return httpx2.Response(200, json={"data": [
             {"index": 1, "embedding": [1.0] * 64}, {"index": 0, "embedding": [0.0] * 64},
         ]})
@@ -645,10 +656,31 @@ async def test_allowlist_without_allowed_fallback_fails_closed(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("embedding_model", ["openai:text-embedding-3-small", "text-embedding-3-small"])
-async def test_allowlist_blocks_embeddings_outside_it(monkeypatch, embedding_model):
+async def test_embeddings_accept_the_models_own_length(monkeypatch):
+    monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "https://local.example/v1")
+    monkeypatch.setenv("EMBEDDING_MODEL", "nomic-embed-text")
+    monkeypatch.delenv("EMBEDDING_DIMENSIONS", raising=False)
+    rows = [[0.5] * 768, [0.1] * 768]
+
+    def handle(req):
+        assert "dimensions" not in json.loads(req.content)
+        return httpx2.Response(200, json={"data": [
+            {"index": index, "embedding": row} for index, row in enumerate(rows)]})
+    gateway = Gateway(transport=httpx2.MockTransport(handle))
+    assert [len(vector) for vector in await gateway.embed(["a", "b"])] == [768, 768]
+    assert embedding_model() == "compatible:nomic-embed-text"
+    rows[1] = [0.1] * 767
+    with pytest.raises(GatewayError, match="768 finite"):
+        await gateway.embed(["a", "b"])
+    monkeypatch.setenv("EMBEDDING_DIMENSIONS", "20000")
+    with pytest.raises(GatewayError, match="between 1 and 16000"):
+        await gateway.embed(["a", "b"])
+
+
+@pytest.mark.parametrize("configured_model", ["openai:text-embedding-3-small", "text-embedding-3-small"])
+async def test_allowlist_blocks_embeddings_outside_it(monkeypatch, configured_model):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("EMBEDDING_MODEL", embedding_model)
+    monkeypatch.setenv("EMBEDDING_MODEL", configured_model)
     monkeypatch.setenv("SI_ALLOWED_PROVIDERS", "anthropic,compatible")
     def unexpected_network(req):
         raise AssertionError(f"Unexpected provider call to {req.url.host}")

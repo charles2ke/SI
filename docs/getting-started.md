@@ -23,6 +23,36 @@ If the API stops while executing a run itself (`background: false` or an approva
 the run stays `running` or `cancelling` until the worker restarts and recovers it.
 Use `docker compose down` to stop without deleting persisted data.
 
+## Upgrading from before run leases
+
+Before upgrading a deployment whose database has not applied migration `0012_run_leases`,
+pause API traffic, including run submissions, approvals, resumes and evaluations. Stop old
+workers from claiming queued work, and drain in-flight runs, evaluations and tool calls on
+every old worker and API instance, including synchronous runs. Confirm those executors have
+stopped before starting any new worker or running the migration. Queued runs can remain queued.
+
+Start the new API to apply migrations, then start the new workers and resume traffic.
+Do not run old API or worker executors alongside the new recovery workers: old executors
+do not renew leases, and recovery can interrupt their runs while tools are still executing.
+The migration's ten-minute grace applies only to runs already active when it runs; it
+does not make a rolling upgrade safe.
+
+## Upgrading from before durable follow-ups
+
+Before applying migration `0017_durable_run_followups`, pause API traffic and drain
+queued and in-flight run executions and evaluations on the old API and workers first,
+so they cannot enqueue more follow-up work. Keep old workers
+available until every queued, deferred, retrying and in-flight `process_run` job has
+successfully finished its online evaluations, automation routing and webhook persistence.
+Verify that none of those jobs remain before stopping the old workers and starting the
+new API to migrate. Do not upgrade while a follow-up is unfinished or failing.
+
+The migration marks existing terminal runs processed to avoid replaying historical
+evaluations and notifications. It cannot determine which Redis jobs are still pending;
+new workers skip jobs for those processed runs, and recovery cannot reconstruct them.
+Draining run executions alone is therefore insufficient. Persisted webhook deliveries
+can remain pending: the new delivery worker continues sending them after upgrade.
+
 ## REST example
 
 ```sh
@@ -66,8 +96,11 @@ infrastructure, such as an AWS AI Factory, see
 transport tests; live paid-provider behavior requires credentials and a separate
 smoke test.
 
-Keep embeddings fixed for each collection. The default mock embedding is suitable
-only for this deterministic demo. Re-ingest after changing the embedding backend.
+The default mock embedding is suitable only for this deterministic demo; set `EMBEDDING_MODEL`
+for semantic search. After changing it, [re-embed](../README.md#changing-the-embedding-model) the
+stored documents. Legacy vectors created before migration `0014` have an unknown model identity;
+setting `EMBEDDING_DIMENSIONS=64` alone does not make them current or safe for semantic search.
+You must re-embed those passages with the configured model.
 
 ## Knowledge documents
 
@@ -164,6 +197,15 @@ listings include `created_at`, `last_used_at` (updated at most every five minute
 `expires_at`; keys issued before migration `0005` have no creation time. The console
 sorts active keys first and labels expired and revoked ones.
 
+Migration `0016` revokes legacy SSO keys only when a matching `sso.login` audit entry
+confirms their provenance. It leaves keys without that evidence unchanged, even if their
+name starts with `SSO: `: service keys can use that name too. Before relying on member
+removal or role changes, an operator must identify and revoke any remaining legacy SSO
+keys without audit evidence using `/v1/api-keys` or `si key revoke`; those keys are not
+linked to memberships and otherwise retain access until they expire. Inspect each key
+before revoking it. An earlier upgrade may already have revoked keys based on their names;
+replace any service key revoked in error rather than re-enabling it.
+
 ## Approvals and outbound tools
 
 Only allow public hosts you trust with `HTTP_ALLOWED_HOSTS`. Sensitive HTTP, Python
@@ -214,7 +256,7 @@ approval. This MVP does not launch stdio servers or implement OAuth discovery.
 - Project API keys are returned once; admins revoke them through the API, the
   console's **Settings** tab, or `si key revoke`.
 - Redis quotas/cache/jobs and Postgres application records have separate persistent
-  volumes. Back up both for durable run state; Redis data is not the audit source.
+  volumes. See [Backup and restore](backup.md).
 - Changing Postgres credentials after initialization also requires rotating them
   inside Postgres. Environment changes alone do not change the existing DB user.
 - CORS permits the configured console origin and exposes `Retry-After` and

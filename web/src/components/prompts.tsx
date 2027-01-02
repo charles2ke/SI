@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import type { Api, Row } from "@/lib/api";
-import { ConfirmButton, ErrorBox, Notice, ResourceStatus, StatusBadge, placeholders, plural, rows, score, segment, time, useAction, useResource } from "@/components/common";
+import { ConfirmButton, ErrorBox, Notice, ResourceStatus, StatusBadge, placeholders, plural, rows, segment, time, useAction, useResource } from "@/components/common";
 
 const labelsOf = (row: Row | undefined) => Array.isArray(row?.labels) ? row.labels.map(String) : [];
 
@@ -224,22 +224,44 @@ function Experiments({ api, entries }: { api: Api; entries: { name: string; vers
   </section>;
 }
 
+const signed = (value: unknown) => typeof value === "number" ? `${value > 0 ? "+" : ""}${Number(value.toPrecision(4))}` : "—";
+const precise = (value: unknown) => typeof value === "number" ? String(value) : "—";
+const interval = (value: unknown, format = precise) => Array.isArray(value) ? `${format(value[0])} to ${format(value[1])}` : "—";
+
 function ExperimentResults({ api, experiment }: { api: Api; experiment: Row }) {
   const results = useResource(api, `/v1/experiments/${segment(experiment.id)}/results`);
-  const variants = results.value && typeof results.value === "object" ? rows((results.value as Row).variants) : [];
-  const best = Math.max(...variants.map(item => typeof item.average_score === "number" ? item.average_score : -1));
+  const value = results.value && typeof results.value === "object" ? results.value as Row : {};
+  const variants = rows(value.variants);
+  const significance = value.significance && typeof value.significance === "object" ? value.significance as Row : null;
+  const winner = significance?.winner ?? null;
   return <div role="region" aria-label={`Results for ${String(experiment.name)}`}>
     <ResourceStatus {...results} />
     {variants.length > 0 && <table className="nested">
-      <thead><tr><th>Variant</th><th className="fit">Reference</th><th className="fit">Weight</th><th className="fit">Exposures</th><th className="fit">Scored</th><th className="fit">Average</th></tr></thead>
+      <thead><tr><th>Variant</th><th className="fit">Reference</th><th className="fit">Weight</th><th className="fit">Exposures</th><th className="fit">Scored subjects</th><th className="fit">Average</th><th className="fit">95% interval</th></tr></thead>
       <tbody>{variants.map(item => <tr key={String(item.name)}>
-        <td>{String(item.name)}{best >= 0 && item.average_score === best && <> <span className="badge status-completed">Leading</span></>}</td>
+        <td>{String(item.name)}{winner !== null && item.name === winner && <> <span className="badge status-completed">Winner</span></>}</td>
         <td className="fit">{/^\d+$/.test(String(item.ref)) ? `v${String(item.ref)}` : String(item.ref)}</td>
         <td className="fit">{String(item.weight)}</td>
         <td className="fit">{Number(item.exposures) || 0}</td>
-        <td className="fit">{Number(item.scored) || 0}</td>
-        <td className="fit">{score(item.average_score)}</td>
+        <td className="fit">{Number(item.scored_subjects) || 0}</td>
+        <td className="fit">{precise(item.average_score)}</td>
+        <td className="fit">{interval(item.confidence_interval)}</td>
       </tr>)}</tbody>
     </table>}
+    {significance && <section className="run-section" aria-label="Significance">
+      <p><strong>{winner !== null ? `${String(winner)} is significantly better than every other variant.` : significance.status === "insufficient_data" ? "Not enough data to name a winner." : "No significant winner."}</strong></p>
+      {rows(significance.comparisons).length > 0 && <table className="nested">
+        <thead><tr><th>Comparison</th><th className="fit">Difference</th><th className="fit">95% interval</th><th className="fit">p-value</th><th className="fit">Significant</th></tr></thead>
+        <tbody>{rows(significance.comparisons).map(item => <tr key={`${String(item.baseline)}/${String(item.variant)}`}>
+          <td>{String(item.variant)} vs {String(item.baseline)}</td>
+          <td className="fit">{signed(item.difference)}</td>
+          <td className="fit">{interval(item.confidence_interval, signed)}</td>
+          <td className="fit">{typeof item.p_value === "number" ? item.p_value < 0.001 ? "< 0.001" : item.p_value.toFixed(3) : "—"}</td>
+          <td className="fit">{item.significant ? "Yes" : "No"}</td>
+        </tr>)}</tbody>
+      </table>}
+      <p className="muted">{String(significance.method)}. Needs at least {plural(Number(significance.min_samples) || 0, "scored subject")} per variant{typeof significance.recommended_samples === "number" ? `; about ${significance.recommended_samples.toLocaleString()} to detect a difference of ${String(significance.minimum_effect)}` : ""}.</p>
+      {Array.isArray(significance.caveats) && <ul className="muted">{significance.caveats.map(item => <li key={String(item)}>{String(item)}</li>)}</ul>}
+    </section>}
   </div>;
 }
